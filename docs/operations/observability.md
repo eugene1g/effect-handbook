@@ -4,7 +4,7 @@ _Effect ships structured logging, spans, and metrics as first-class runtime citi
 
 This page covers instrumentation. Getting signals out of the process — OTLP, Prometheus, DevTools, and the OpenTelemetry SDK bridge — is on [Telemetry Export](telemetry-export).
 
-> **Official examples:** Effect's release-matched [`ai-docs` observability examples](https://github.com/Effect-TS/effect/tree/effect%404.1.4/ai-docs/src/08_observability) cover production logging and OTLP tracing.
+> **Official examples:** Effect's release-matched [`ai-docs` observability examples](https://github.com/Effect-TS/effect/tree/effect%404.2.0/ai-docs/src/08_observability) cover production logging and OTLP tracing.
 
 ## Designing signals
 
@@ -437,6 +437,8 @@ const handleHrisWebhook = processHrisEvent.pipe(
 )
 ```
 
+**An external span only identifies a parent or link; nothing records on it.** Above, `processHrisEvent` runs inside the local `hris.webhook` span, whose parent is the external one. Code run under `Effect.withParentSpan(bridgedSpan)` without a span of its own is different: there `Effect.currentSpan` fails, `Effect.annotateCurrentSpan` does nothing, and `Logger.tracerLogger` records no event. Open a local span with `Effect.withSpan` beneath the external parent to get one that records.
+
 **Keep identifiers out of span names.** `"merit.calculateIncrease"` stays one operation in every backend view, while the employee and cycle ids above travel as attributes; a name such as `` `merit.calculate ${employeeId}` `` would create one operation per employee (see [Cardinality](#cardinality-names-and-attribute-sets-are-bounded)). Span attributes are still exported data, so the [privacy allow-list](#privacy-allow-list-fields-before-they-are-buffered) applies to them too.
 
 ### What ends up on a span
@@ -488,6 +490,8 @@ const applyMeritIncrease = Effect.fn("CompService.applyMeritIncrease")(
 )
 ```
 
+`Effect.fn` captures the call site's stack frame on every invocation so failures point at the caller. On a hot path where that cost matters, pass `{ captureStackTrace: false }` as the options argument (`Effect.fn("name", { captureStackTrace: false })(...)`): the definition location and, for a named function, the span are kept.
+
 ### Span links — fan-in across approval steps
 
 ```ts
@@ -526,8 +530,8 @@ Series can also be removed: `Metric.remove(metric)` (unstable) deletes the serie
 | `Metric.gauge` | `number \| bigint` | Instantaneous values: budget remaining, active review workflows |
 | `Metric.histogram` | `number` | Distributions with pre-defined buckets: merit-calc latency, raise amounts |
 | `Metric.timer` | `Duration` | A histogram of durations in milliseconds, tagged `time_unit: milliseconds`, with exponential default boundaries — the natural target of `Effect.trackDuration` |
-| `Metric.summary` | `number` | Rolling-window quantiles (p50/p99) without bucket pre-definition. Quantiles are computed per process over `maxAge`/`maxSize` and cannot be merged across instances — prefer a histogram for fleet-wide latency |
-| `Metric.frequency` | `string` | String occurrence counts over a **finite** vocabulary: performance ratings, approval outcomes |
+| `Metric.summary` | `number` | Rolling-window quantiles (p50/p99) without bucket pre-definition. Quantiles are computed per process over `maxAge`/`maxSize` and cannot be merged across instances — prefer a histogram for fleet-wide latency. Each requested quantile must lie in `[0, 1]`; anything else, including `NaN`, throws when the summary is first used (its state is created lazily) |
+| `Metric.frequency` | `string` | String occurrence counts over a **finite** vocabulary: performance ratings, approval outcomes. The `occurrences` map returned by `Metric.value` / `Metric.snapshot` is a copy, so it does not change as later updates arrive |
 
 **`Metric.update` and `Metric.modify` differ only where it matters most.** For a counter both add the input. For a gauge, `update` *sets* the level and `modify` *adds* a delta — so budget drawdown and in-flight counts use `modify`, while "current queue depth as just measured" uses `update`.
 

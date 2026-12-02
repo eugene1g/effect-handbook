@@ -334,7 +334,7 @@ Schema.decodeUnknownSync(MeritBudgetsJson)([["eng", "100"]]) // HashMap with "en
 | --- | --- |
 | `Schema.Option(A)` | `{ _tag: "None" }` or `{ _tag: "Some", value }` |
 | `Schema.Result(A, E)` | `{ _tag: "Success", success }` or `{ _tag: "Failure", failure }` |
-| `Schema.Exit(A, E, D)` | `{ _tag: "Success", value }` or `{ _tag: "Failure", cause: [...] }`, where `cause` is a flat array of reasons such as `{ _tag: "Fail", error }` and `{ _tag: "Die", defect }`; `Schema.Defect()` revives error-like defects as `{ name, message }`. `Schema.Cause` encodes each reason to exactly these wire fields, so strict encoding (`onExcessProperty: "error"`) yields the same output |
+| `Schema.Exit(A, E, D)` | `{ _tag: "Success", value }` or `{ _tag: "Failure", cause: [...] }`, where `cause` is a flat array of reasons such as `{ _tag: "Fail", error }` and `{ _tag: "Die", defect }`; `Schema.Defect()` revives error-like defects as `{ name, message }`, and the `Schema.CauseReasonIso` type (the iso form of a reason) declares the same `defect` field on its `Die` variant. `Schema.Cause` encodes each reason to exactly these wire fields, so strict encoding (`onExcessProperty: "error"`) yields the same output |
 | `ReadonlySet` / `HashSet` | array of items |
 | `ReadonlyMap` / `HashMap` | array of `[key, value]` entries |
 | `Schema.Duration` | `{ _tag: "Millis", value }`, `{ _tag: "Nanos", value: "<digits>" }`, or an infinity tag, so infinite and sub-millisecond durations survive |
@@ -362,7 +362,7 @@ The general lesson: when the encoded carrier is narrower than the `Type`, either
 | Network (unstable) | `Schema.IpAddressFromString`, `Ipv4AddressFromString`, `Ipv6AddressFromString`, `IpNetworkFromString`, `InetAddressFromString`, `MacAddressFromString` | text to `effect/net` values; malformed text fails with a specific message |
 | Versions (unstable) | `Schema.SemVer`, `Schema.SemVerFromString`, `Schema.SemVerRange`, `Schema.SemVerRangeFromString` | strict SemVer 2.0.0 and npm-style ranges; see [SemVer](functional-toolkit#semver) |
 | Crypto keys (unstable) | `Schema.AeadKey`, `MacKey`, `SignaturePrivateKey`, … with `*FromBytes` / `*FromFormat` codecs | opaque key values for the `effect/crypto` services; the byte and format codecs for secret or private keys only decode unless constructed with `{ allowEncode: true }` — see [Cryptography](../interfaces/cryptography) |
-| HTTP (unstable) | `Schema.UrlParams`, `Schema.Headers`, `Schema.Cookies`, `Schema.RecordFromUrlParams`, `Schema.RecordFromCookies`, `Schema.JsonFromUrlParamsField(field)`, `Schema.DateTimeUtcFromHttpDate`, `Schema.RetryAfterFromString` | live in `effect/Schema`, not the HTTP modules; usage lives with [UrlParams](../interfaces/http-server#urlparams) |
+| HTTP (unstable) | `Schema.UrlParams`, `Schema.Headers`, `Schema.Cookies`, `Schema.RecordFromUrlParams`, `Schema.RecordFromCookies`, `Schema.JsonFromUrlParamsField(field)`, `Schema.DateTimeUtcFromHttpDate`, `Schema.RetryAfterFromString`, `Schema.LinkHeaderFromString` | live in `effect/Schema`, not the HTTP modules; usage lives with [UrlParams](../interfaces/http-server#urlparams). `LinkHeaderFromString` decodes an RFC 8288 `Link` header into `{ target, rel, params }` entries and never fails on a string, because its parser is lenient; for reading links from a response see [HttpClientResponse](../interfaces/http-client#httpclientresponse) |
 
 Official guide: [Effect Data Types](https://effect.website/docs/v4/schema/effect-data-types).
 

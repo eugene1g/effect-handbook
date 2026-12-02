@@ -4,7 +4,7 @@ Describe the API once as data: groups of endpoints, each with Schema-typed path 
 
 > **Tip:** Keep the API *definition* (`HttpApi`, groups, endpoints, error schemas, middleware interfaces) in a module with **no server code**. The server implements handlers against it; clients derive from it. This lets a frontend import the exact same contract the backend serves, with zero server code crossing the boundary.
 
-> **Official example:** Effect's release-matched [`ai-docs` HttpApi server example](https://github.com/Effect-TS/effect/tree/effect%404.1.4/ai-docs/src/51_http-server) connects a schema-first contract, handlers, middleware, serving, and a generated client.
+> **Official example:** Effect's release-matched [`ai-docs` HttpApi server example](https://github.com/Effect-TS/effect/tree/effect%404.2.0/ai-docs/src/51_http-server) connects a schema-first contract, handlers, middleware, serving, and a generated client.
 
 ![Diagram: an HttpApi request passes middleware and decoding, then the handler; invalid input is a 400, declared errors use their declared status, defects and encoding failures are 500s, and a disconnect interrupts the request fiber](/diagrams/httpapi-request-lifecycle.svg)
 
@@ -63,6 +63,8 @@ const searchBands = HttpApiEndpoint.query("searchBands", "/comp-bands/search", {
 ```
 
 A literal suffix after a path parameter stays literal: `/merit-cycles/:id:close` binds `id` and keeps `:close` as literal path text. The server router, the derived client and `urlBuilder`, and the OpenAPI path (`/merit-cycles/{id}:close`) all agree on that shape.
+
+A closed `params` schema (a struct without index signatures) must name every `:param` that starts a path segment, including those a group `.prefix()` adds. A missing one is a compile error at the endpoint (`"~missing path params"`) and, for paths the compiler cannot see, an `Error` thrown when the endpoint is built or prefixed (`missing path parameter ":id" in params schema`) — before, the placeholder was silently treated as literal text and the route never matched. Keys are compared on the schema's encoded side, so a renamed key must use the wire name. Omitting `params` entirely is still allowed and leaves the placeholders for a raw handler to read through `HttpRouter.RouteContext`.
 
 > **Warning:** **Put the rule on the contract, not in the handler.** A permissive endpoint schema (`id: Schema.String`) with the real pattern, range, or brand check repeated inside the handler hides the rule from the derived client, the OpenAPI document, and contract tests, and it lets invalid input reach downstream work before anything rejects it. Put checks and brands on `params`, `query`, `headers`, and `payload`; the handler then only ever sees decoded values. HttpApi answers a request that fails decoding with an empty `400` and an unmatched request `Content-Type` with `415`, both before the handler runs — [HttpApiTest](#httpapitest) shows how to prove it. Schema mechanics (checks, brands, transformations) live in [Schema](../data/schema#schema).
 
@@ -157,7 +159,9 @@ export class RaisesApi2 extends HttpApi.make("raises").add(
   .annotate(HttpApi.HeadersParseOptions, {}) {}
 ```
 
-`HttpApi.RedactedNames` handles values that are only *sometimes* secret: query parameters and headers you do not want to model as `Redacted`, but that must not appear in traces. Annotate the API, a group, or an endpoint with `.annotate(HttpApi.RedactedNames, { query?, headers? })`. Names are wire names after encoding, matched like `Headers.CurrentRedactedNames` (strings case-insensitively, regular expressions by test), and a string query name also covers bracketed nested keys such as `buildargs[NPM_TOKEN]`. For that endpoint they extend `UrlParams.CurrentRedactedNames` and `Headers.CurrentRedactedNames` in the `HttpApiClient` request span and the `HttpApiBuilder` server span, including failures from middleware and request decoding. The API, group, and endpoint lists are combined; the values sent and decoded are unchanged.
+`HttpApi.RedactedNames` handles values that are only *sometimes* secret: query parameters and headers you do not want to model as `Redacted`, but that must not appear in traces. Annotate the API, a group, or an endpoint with `.annotate(HttpApi.RedactedNames, { query?, headers?, params? })`. Names are wire names after encoding, matched like `Headers.CurrentRedactedNames` (strings case-insensitively, regular expressions by test), and a string query name also covers bracketed nested keys such as `buildargs[NPM_TOKEN]`. For that endpoint they extend `UrlParams.CurrentRedactedNames` and `Headers.CurrentRedactedNames` in the `HttpApiClient` request span and the `HttpApiBuilder` server span, including failures from middleware and request decoding. The API, group, and endpoint lists are combined; the values sent and decoded are unchanged. `params` lists path parameter names, matched exactly: on the server they become the route's [`redactedParams`](http-server#httprouter), so with `params: ["token"]` the server span and the `HttpMiddleware.logger` line record `/webhooks/:token` as `/webhooks/REDACTED`, and on the client they redact the path in the request span and in `HttpClientError` messages.
+
+You do not need to list values the schema already declares secret: a `params`, `query`, or `headers` field (or a payload field of a bodyless method such as `GET`) whose schema holds a `Redacted` — `Schema.Redacted(Schema.String)`, also inside an optional, union, or array — is redacted in client and server spans and in client errors automatically. When the slot's wire names cannot be known (a key-renaming or non-struct schema holding a `Redacted`), every name in that slot is redacted. `RedactedNames` is for values that are only *sometimes* secret or that you do not want to model as `Redacted`.
 
 ```ts
 import { Schema } from "effect"
@@ -173,7 +177,7 @@ export const exportPayroll = HttpApiEndpoint.get("exportPayroll", "/payroll/expo
 })
 ```
 
-Two limits: `HttpApi.addHttpApi` copies the added API's annotations onto its groups like any other annotation, so a group that sets its own `RedactedNames` replaces the API's list instead of extending it — repeat the names on the group; and only URL and header span attributes use them, so `user_agent.original` and span error messages are recorded as is.
+Three limits: `HttpApi.addHttpApi` copies the added API's annotations onto its groups like any other annotation, so a group that sets its own `RedactedNames` replaces the API's list instead of extending it — repeat the names on the group; only URL and header span attributes use them, so `user_agent.original` and span error messages are recorded as is; and `HttpApiBuilder.endpoint` returns a handler without a route, so set `redactedParams` yourself on the route you mount it with.
 
 **Reach for it when** assembling groups into the one definition that drives server, client, and docs.
 
@@ -491,6 +495,23 @@ export const AuthorizationLayer = Layer.effect(
 )
 ```
 
+On the client, `HttpApiMiddleware.layerClientSecurity(Middleware, key, credential)` implements a `requiredForClient` middleware from its own declaration: it runs the `credential` effect for every request and encodes the result the way the security scheme named `key` says — `Authorization: Bearer …`, `Basic …`, or the declared API-key header, query parameter, or cookie — so the client never repeats the scheme's name or location. The credential effect may fail only with the middleware's client error, and its requirements become the layer's. For anything conditional (no credential while signed out, a token refresh first), write `layerClient` yourself and call `HttpApiClient.securityEncode(request, Middleware.security.bearer, token)` to apply the same encoding. Two cautions: browser `fetch` forbids setting a `Cookie` header, so cookie-located keys work only outside browsers, and a custom API-key header name must be added to `Headers.CurrentRedactedNames` to stay out of traces.
+
+```ts
+import { Context, Effect, Redacted } from "effect"
+import { HttpApiMiddleware, HttpApiSecurity } from "effect/http-api"
+
+class PayrollAuth extends HttpApiMiddleware.Service<PayrollAuth>()("comp/PayrollAuth", {
+  requiredForClient: true,
+  security: { apiKey: HttpApiSecurity.apiKey({ key: "x-payroll-key", in: "header" }) }
+}) {}
+
+class PayrollKey extends Context.Service<PayrollKey, Redacted.Redacted<string>>()("comp/PayrollKey") {}
+
+// Sends `x-payroll-key: <key>` on every request, exactly where the declaration says.
+export const PayrollAuthClient = HttpApiMiddleware.layerClientSecurity(PayrollAuth, "apiKey", PayrollKey)
+```
+
 ### Authentication is not authorization
 
 The `AuthorizationLayer` above compares the token with a literal to keep the wiring visible. A real one answers two questions, with two owners and two statuses. **Authentication** ("who is calling?") belongs to the middleware and fails with `401`. **Authorization** ("may this actor do this, to this resource, in this tenant?") belongs to the use case and fails with `403`. Holding a valid token, reaching a route, or appearing in the OpenAPI document authorizes nothing.
@@ -739,10 +760,15 @@ Options and per-call controls worth knowing:
 | Stricter or exhaustive decoding of responses | the same [`HttpApi.ParseOptions`](#httpapi) annotation (or its per-slot variants) the server reads also configures the client's request encoders and response decoders |
 | Decode a raw response later, for example after `responseMode: "response-only"` | `HttpApiClient.decodeResponse(Api, { group, endpoint })` builds a reusable decoder that applies the endpoint's declared success and error schemas (undeclared statuses fail with a `DecodeError` described as `undeclared status code`); build it once and run it inside the scope that owns the response |
 | A larger SSE event budget for one `StreamSse` endpoint | `sseOptions: { maxEventSize }` in that call's request object; the default cap is 10 MiB per pending event |
+| A client for one `HttpApiGroup` that no `HttpApi` declares (a shared group, a third-party contract) | `HttpApiClient.fromGroup(Group, { baseUrl?, transformClient?, transformResponse? })` returns the group's methods directly (`client.run()`, not `client.group.run()`); building it requires `HttpClient` and any required client middleware, while its methods need only their schemas' services |
+| Credentials for a `requiredForClient` middleware without hand-encoding them | [`HttpApiMiddleware.layerClientSecurity`](#httpapimiddleware), or `HttpApiClient.securityEncode` inside your own `layerClient` |
+| Find an endpoint's calls in traces | each call's client span is named after the method and declared path, group prefix included (`GET /comp/employees/:id`), and records that path as `url.template` |
 
 The client decodes JSON, text, bytes, and form-urlencoded responses according to the endpoint's declared encoding. Request values are encoded through the endpoint schemas *before* anything is sent, so a value that violates a check fails locally with `SchemaError`: **a typed client cannot produce malformed wire input**, which is why boundary tests need a raw request ([HttpApiTest](#httpapitest)).
 
 Path parameters equal to `.` or `..` are rejected so they cannot rewrite the request path through URL normalization, and path-parameter regex constraints are not emitted into client URLs or OpenAPI paths.
+
+**Migration:** client spans used to be named after the method alone (`GET`). Update dashboards, alerts, and sampling rules to the `GET /comp/employees/:id` form or to `url.template`, or provide `HttpClient.SpanNameGenerator` with `(request) => request.method` to keep the old names ([HTTP client tracing](http-client#tracing-span-names-and-baggage)).
 
 **Reach for it when** consuming an `HttpApi` from another service or frontend and wanting a typed client that can never silently drift from the server.
 
@@ -800,7 +826,7 @@ const SwaggerRoute = HttpApiSwagger.layer(Api, { path: "/docs" })
 
 Same idea as Swagger, rendered with [Scalar's](https://github.com/scalar/scalar) modern API reference UI. `HttpApiScalar.layer(Api, { path: "/docs" })` bundles the Scalar script inline; `HttpApiScalar.layerCdn(Api, { path, version })` loads it from a CDN. Both serve the generated OpenAPI spec.
 
-Scalar configuration supports `authentication.preferredSecurityScheme` (a scheme name, alternatives, nested combinations, or `null`) to choose the initially selected authentication UI. It changes the explorer's preference, not the API's security requirements or the server's credential verification.
+Scalar configuration (the `scalar` option of either layer) supports `authentication.preferredSecurityScheme` (a scheme name, alternatives, nested combinations, or `null`) to choose the initially selected authentication UI. It changes the explorer's preference, not the API's security requirements or the server's credential verification. `agent: { disabled: true }` hides Scalar's Ask AI controls. `customFetch` is a string of browser JavaScript (a function expression) that Scalar uses for documents and test requests; it is written into the page unescaped, so build it only from trusted constants. The bundled script's request examples carry only the headers the document declares, with no implicit `Accept: */*`.
 
 ```ts
 import { HttpApiScalar } from "effect/http-api"

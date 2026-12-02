@@ -28,6 +28,8 @@ const pageDescriptions = {
   "interfaces/platform-runtime-hosts.md": "Node, Bun, Deno, browser, Cloudflare, filesystem, path, terminal, worker, runtime services, and exit codes.",
   "interfaces/cryptography.md": "Cryptography services: secure randomness, digests, MACs, signatures, AEAD and ciphers, key derivation, agreement, wrapping, key formats, the WebCrypto backend, and JOSE keys, JWS, JWE, JWTs, and JWKS key sets.",
   "systems/reactivity-atom.md": "Effect's reactive Atom graph, registries, hydration, typed clients, and framework bindings.",
+  "systems/ui.md": "Building user interfaces with effect/ui: components, views, commands, queries, routing, the HTML host, server rendering and hydration, headless kit components, testing, and DevTools.",
+  "systems/chat.md": "Chat bots with effect/chat: adapters for Slack, Discord, Microsoft Teams, Telegram, and WhatsApp, events, threads, handlers, interactive messages, streamed Markdown, and conformance testing.",
   "systems/ai-language-models.md": "Language models, tools, toolkits, chat, prompts, embeddings, decisions, telemetry, errors, provider integrations including Amazon Bedrock, workload identity, and AG-UI frontends.",
   "systems/mcp.md": "Model Context Protocol: MCP wire schemas, protocol adapters, McpServer over stdio and streamable HTTP, Skills, tracing, McpClient, and in-memory McpTest.",
   "systems/workflows-durable-execution.md": "Durable workflows, activities, retries, interruption, persistence, and operational recovery.",
@@ -98,11 +100,11 @@ const pageRelated = Object.freeze({
 
 export const handbookRelease = Object.freeze({
   package: "effect",
-  version: "4.1.4",
-  tag: "effect@4.1.4",
-  commit: "289a53f7b1fc40049219c6e69022db2fb859c356",
-  publishedAt: "2026-11-11T04:54:17.791Z",
-  auditedAt: "2026-11-19"
+  version: "4.2.0",
+  tag: "effect@4.2.0",
+  commit: "b16fde22dd9ade441a56c0b05006b171cf3a31a8",
+  publishedAt: "2026-12-02T04:38:43.171Z",
+  auditedAt: "2026-12-02"
 })
 
 function upstreamUrl(kind: "blob" | "tree", pathname: string): string {
@@ -212,7 +214,9 @@ export const handbookGroups = [
     text: "Application Systems",
     items: [
       page("Reactivity & Atom", "systems/reactivity-atom.md"),
+      page("User Interfaces with effect/ui", "systems/ui.md"),
       page("AI & Language Models", "systems/ai-language-models.md"),
+      page("Chat Bots", "systems/chat.md"),
       page("MCP Servers", "systems/mcp.md"),
       page("Workflows & Durable Execution", "systems/workflows-durable-execution.md"),
       page("Cluster & Sharding", "systems/cluster-sharding.md"),
@@ -332,6 +336,7 @@ export const agentBundles = [
     "interfaces/platform-runtime-hosts.md",
     "interfaces/cryptography.md",
     "systems/reactivity-atom.md",
+    "systems/ui.md",
     "recipes/schema-httpapi-sql-boundary.md",
     "recipes/request-cancellation-through-a-host.md"
   ]),
@@ -362,6 +367,7 @@ export const agentBundles = [
     "operations/telemetry-export.md",
     "systems/ai-language-models.md",
     "systems/mcp.md",
+    "systems/chat.md",
     "recipes/production-observability.md"
   ])
 ]

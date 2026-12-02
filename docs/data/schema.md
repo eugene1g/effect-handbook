@@ -4,7 +4,7 @@ Effect v4 rebuilt Schema around a single `Codec` abstraction: a two-way, validat
 
 **This page covers the everyday codec work** (sections 1–9 below). [Schema in Depth](schema-in-depth) continues with annotations, serialization, recursion, parse options, optional fields, and effectful schemas; [Schema Tooling & Internals](schema-tooling) covers the AST, compilers, issues, JSON Schema, and `TestSchema`.
 
-> **Official companion:** Effect's release-matched [comprehensive Schema guide](https://github.com/Effect-TS/effect/blob/effect%404.1.4/packages/effect/SCHEMA.md) goes substantially deeper into codecs, constraints, transformations, serialization, generated tooling, integrations, and migration.
+> **Official companion:** Effect's release-matched [comprehensive Schema guide](https://github.com/Effect-TS/effect/blob/effect%404.2.0/packages/effect/SCHEMA.md) goes substantially deeper into codecs, constraints, transformations, serialization, generated tooling, integrations, and migration.
 >
 > **Official guides:** [Introduction to Effect Schema](https://effect.website/docs/v4/schema/introduction) (its parse-option and `transformOrFail` spellings are stale — see the sections below); section-specific guides are linked where they apply. These track Effect's `main` branch rather than this edition's audited release, so where they differ, this page and the tagged source win.
 
@@ -18,7 +18,7 @@ The core module: declare data shape and validation; get back a value that is sim
 
 **Prerequisites and naming.** Schema assumes `strict: true`. **Turn on `exactOptionalPropertyTypes` too**, because `Schema.optionalKey(S)` means "absent, or present as an `S`": with the flag off TypeScript accepts `{ key: undefined }` and the decoder then rejects it at runtime. Library names follow one rule worth copying for your own codecs: a bare name (`Schema.Date`, `Schema.Trimmed`) only validates, so `Encoded` equals `Type`; `TFromE` (`DateFromString`) or a verb (`Trim`) transforms. In generic code, extract types with `Schema.Schema.Type<S>`, `Schema.Codec.Encoded<S>`, `Schema.Codec.DecodingServices<S>`, and `Schema.Codec.EncodingServices<S>`.
 
-> **Numeric boundary warning:** `Schema.Number` intentionally accepts `NaN`, `Infinity`, and `-Infinity` (their JSON encoding uses strings). `Schema.NumberFromString` can decode them too. For money, percentages, coordinates, scores, and most domain quantities, use `Schema.Finite` / `Schema.FiniteFromString`; add `Schema.Int`, `Schema.Natural`, range checks, or brands when the domain is narrower. Use bare `Number` only when non-finite IEEE-754 values are genuinely part of the model.
+> **Numeric boundary warning:** `Schema.Number` intentionally accepts `NaN`, `Infinity`, and `-Infinity` (their JSON encoding uses strings). `Schema.NumberFromString` can decode them too. `NumberFromString` and `FiniteFromString` encode negative zero as `"-0"`, so the sign survives a round trip. For money, percentages, coordinates, scores, and most domain quantities, use `Schema.Finite` / `Schema.FiniteFromString`; add `Schema.Int`, `Schema.Natural`, range checks, or brands when the domain is narrower. Use bare `Number` only when non-finite IEEE-754 values are genuinely part of the model.
 
 `Schema.Natural` means a non-negative safe integer, including zero. `Schema.Date` accepts only valid `Date` instances (an `Invalid Date` fails); use `DateFromString` or `DateFromMillis` for ISO text or safe-integer epoch milliseconds, and both reject transformations that produce an invalid date. `Schema.Void` is for ignored return values: it accepts any present runtime value and decodes it to `undefined`; use `Schema.Undefined` when the boundary must contain literal `undefined`.
 
@@ -247,7 +247,7 @@ Schema.decodeUnknownSync(VendorRaise)({ amount: 5 })                 // { amount
 Schema.encodeUnknownSync(VendorRaise)({ _tag: "Raise", amount: 5 }) // { amount: 5 }
 ```
 
-**Template literals and open-ended shapes.** `Schema.TemplateLiteral(parts)` only validates a string against a template; `Schema.TemplateLiteralParser(parts)` decodes the same string into a typed tuple and encodes it back, replacing regex-plus-split code. `TemplateLiteral` throws at construction when a part carries an encoding (`FiniteFromString`), so transformed parts belong in the parser. Since `onExcessProperty: "preserve"` no longer exists, properties beyond the declared fields survive decoding only when the schema models them.
+**Template literals and open-ended shapes.** `Schema.TemplateLiteral(parts)` only validates a string against a template; `Schema.TemplateLiteralParser(parts)` decodes the same string into a typed tuple and encodes it back, replacing regex-plus-split code. `TemplateLiteral` throws at construction when a part carries an encoding (`FiniteFromString`), so transformed parts belong in the parser. `Schema.Enum` parts work in both. Since `onExcessProperty: "preserve"` no longer exists, properties beyond the declared fields survive decoding only when the schema models them.
 
 ```ts
 import { Schema } from "effect"

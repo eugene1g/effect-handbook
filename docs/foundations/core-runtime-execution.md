@@ -4,7 +4,7 @@
 
 **This page covers building and combining Effects.** How they run — `Exit` and `Cause`, fibers and their handles, `Scope`, the scheduler and clock, `Deferred`, `Latch`, and `ManagedRuntime` — is on [Fibers, Scopes & Runtimes](fibers-scopes-runtimes).
 
-> **Official examples:** The release-matched `ai-docs` corpus has runnable examples for [Effect basics](https://github.com/Effect-TS/effect/tree/effect%404.1.4/ai-docs/src/01_effect/01_basics), [resource safety](https://github.com/Effect-TS/effect/tree/effect%404.1.4/ai-docs/src/01_effect/05_resources), [running programs](https://github.com/Effect-TS/effect/tree/effect%404.1.4/ai-docs/src/01_effect/06_running), and [ManagedRuntime integration](https://github.com/Effect-TS/effect/tree/effect%404.1.4/ai-docs/src/04_integration).
+> **Official examples:** The release-matched `ai-docs` corpus has runnable examples for [Effect basics](https://github.com/Effect-TS/effect/tree/effect%404.2.0/ai-docs/src/01_effect/01_basics), [resource safety](https://github.com/Effect-TS/effect/tree/effect%404.2.0/ai-docs/src/01_effect/05_resources), [running programs](https://github.com/Effect-TS/effect/tree/effect%404.2.0/ai-docs/src/01_effect/06_running), and [ManagedRuntime integration](https://github.com/Effect-TS/effect/tree/effect%404.2.0/ai-docs/src/04_integration).
 
 > **Official guides:** [Creating Effects](https://effect.website/docs/v4/getting-started/creating-effects), [Running Effects](https://effect.website/docs/v4/getting-started/running-effects) (its `runFork` text still names a `RuntimeFiber` return type; `Effect.runFork` returns `Fiber`). These guides track Effect's `main` branch rather than this edition's audited release, so where they differ, this page and the tagged source win.
 
@@ -83,7 +83,7 @@ const awaitPayrollAck = Effect.callback<string>((resume) => {
 })
 ```
 
-`Effect.callback` details: only the first `resume(...)` counts (later calls are ignored, so a multi-event source needs a `Queue` or [`Stream.callback`](../concurrency/streaming-channels) instead); the register function also receives an `AbortSignal` as its second argument; and the type parameters usually have to be written out because nothing in the body lets TypeScript infer them. Adapters that must be cancellable are covered in [section 8](#8-cancellable-adapters-for-promises-and-callbacks).
+`Effect.callback` details: only the first `resume(...)` counts (later calls are ignored, so a multi-event source needs a `Queue` or [`Stream.callback`](../concurrency/streaming-channels) instead); the register function also receives an `AbortSignal` as its second argument; and the type parameters usually have to be written out because nothing in the body lets TypeScript infer them. An optional second argument, `{ blockedOn }`, names the object the waiting fiber is blocked on for a [Supervisor](fibers-scopes-runtimes#supervisor); pass it only when the program itself completes the wait, as in a custom synchronization primitive, and leave it out for I/O, timers, and promises. Adapters that must be cancellable are covered in [section 8](#8-cancellable-adapters-for-promises-and-callbacks).
 
 **Deferring construction with `Effect.suspend`.** Three situations need it: an expression that would otherwise be captured once while building (a counter, a mutable lookup); a recursive function that would build its whole tree of effects before anything runs; and a function whose branches return differently typed effects, which `suspend` unifies into one `Effect<A, E, R>`.
 
@@ -127,7 +127,7 @@ export const drawDownBudget = Effect.fn("drawDownBudget")(
 )
 ```
 
-> **Tip:** **gen vs. fn vs. fnUntraced.** Use `Effect.gen` for one-off inline composition. Use `Effect.fn("name")` for any function called from elsewhere — the span name is valuable in traces. Drop to `Effect.fnUntraced` only on genuinely hot paths where per-call span overhead shows up in a profile. Like `Effect.fn`, `Effect.fnUntraced` (and `fnUntracedEager`) accepts `{ self }` before the generator body to bind `this` for a method defined as a class field.
+> **Tip:** **gen vs. fn vs. fnUntraced.** Use `Effect.gen` for one-off inline composition. Use `Effect.fn("name")` for any function called from elsewhere — the span name is valuable in traces. Drop to `Effect.fnUntraced` only on genuinely hot paths where per-call span overhead shows up in a profile. In between, `Effect.fn("name", { captureStackTrace: false })` (or `Effect.fn({ captureStackTrace: false })` for the unnamed form) skips capturing the call-site stack on every call — the costly part on a hot path — while keeping the definition location and, for a named function, the span. Like `Effect.fn`, `Effect.fnUntraced` (and `fnUntracedEager`) accepts `{ self }` before the generator body to bind `this` for a method defined as a class field.
 
 **Pipeline combinators have different jobs.** Each is dual, so `Effect.map(self, f)`, `pipe(self, Effect.map(f))`, and `self.pipe(Effect.map(f))` are the same thing. Use a pipeline when every step can be named inline, and switch to `Effect.gen` once several intermediate values are needed — the execution model is identical.
 

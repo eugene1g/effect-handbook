@@ -229,7 +229,7 @@ program.pipe(
 )
 ```
 
-`FileSystem.stream` is lazy and scoped by the stream run. The platform implementation closes its handle when the stream completes, fails, or is interrupted.
+`FileSystem.stream` is lazy and scoped by the stream run. The platform implementation closes its handle when the stream completes, fails, or is interrupted. It reads sequentially from the current position, so the same source works on a pipe, FIFO, or `/dev/stdin` as on a regular file.
 
 **Contextual — HTTP response source:**
 

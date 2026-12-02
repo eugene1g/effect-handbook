@@ -2,7 +2,7 @@
 
 Effect's test services make time, console output, randomness, and dependencies deterministic; `@effect/vitest` integrates those services with a test runner. The repository's documentation tools then compile and validate examples so docs can be treated like code rather than inert prose.
 
-> **Official companions:** Browse the release-matched authored [AI documentation source](https://github.com/Effect-TS/effect/tree/effect%404.1.4/ai-docs/src) for executable examples across Effect. [`LLMS.md`](https://github.com/Effect-TS/effect/blob/effect%404.1.4/LLMS.md) is its generated single-file aggregate and begins with Effect's coding conventions.
+> **Official companions:** Browse the release-matched authored [AI documentation source](https://github.com/Effect-TS/effect/tree/effect%404.2.0/ai-docs/src) for executable examples across Effect. [`LLMS.md`](https://github.com/Effect-TS/effect/blob/effect%404.2.0/LLMS.md) is its generated single-file aggregate and begins with Effect's coding conventions.
 
 > **Official guides:** [Devtools](https://effect.website/docs/v4/getting-started/devtools). These track Effect's `main` branch rather than this edition's audited release, so where they differ, this page and the tagged source win.
 
@@ -12,6 +12,7 @@ Effect's test services make time, console output, randomness, and dependencies d
 | --- | --- | --- |
 | A delay, timeout, retry spacing, or TTL behaves as specified | [`TestClock`](#testclock) inside `it.effect` | that a real driver, socket, or OS timer honors the same timing |
 | A program writes the expected `Console.*` output | [`TestConsole`](#testconsole) | anything about `Effect.log*` records — capture those with a test `Logger` |
+| A prompt or interactive command reads the expected keys and displays the expected text | [`TestTerminal`](#testterminal) | that a real terminal renders the ANSI output the same way |
 | A rule holds for every valid input | [`Arbitrary`](#arbitrary) via `it.effect.prop` | rejection of malformed wire input — generators produce valid decoded values |
 | A codec decodes, encodes, and round-trips | [`TestSchema`](#testschema) | cross-field business rules the schema does not state |
 | Orchestration, typed failures, interruption, cleanup | `it.effect` plus replacement Layers | the real adapter's behavior — a fake is not an adapter |
@@ -29,7 +30,9 @@ A virtual clock that replaces the real clock inside Effect. `TestClock.adjust("1
 
 > **Tip:** Because a sleeping fiber semantically blocks, you must fork the work first, then advance the clock, then join. Advancing after joining a sleeping fiber will deadlock.
 
-Key APIs: TestClock.adjust(duration), TestClock.setTime(timestamp), TestClock.withLive(effect), TestClock.layer(options?), TestClock.make(options?)
+Key APIs: TestClock.adjust(duration), TestClock.setTime(timestamp), TestClock.withLive(effect), TestClock.layer(options?), TestClock.make(options?), TestClock.testClockWith(f)
+
+`clock.stateUnsafe()` on the service (reach it with `TestClock.testClockWith`) returns a fresh snapshot `{ timestamp, sleeps }`, with each pending sleep's deadline listed soonest first. Use it to assert that a fiber *has registered* its sleep before advancing, or to explain a hanging test; it is a diagnostic read, not a synchronization primitive.
 
 `@effect/vitest` automatically provides `TestClock.layer()` (plus `TestConsole.layer`) inside every `it.effect` block. Use `it.live` for the real clock.
 
@@ -217,9 +220,9 @@ const _ = [program, FixedDigest]
 
 `effect/testing/TestConsole` — unstable
 
-A test implementation of the Effect `Console` service that captures output instead of printing it. All calls through `Console.log`, `Console.error`, etc. are recorded in memory for deterministic assertion via `TestConsole.logLines` and `TestConsole.errorLines`.
+A test implementation of the Effect `Console` service that captures output instead of printing it. All calls through `Console.log`, `Console.error`, etc. are recorded in memory for deterministic assertion. Readers exist for six methods: `TestConsole.logLines`, `errorLines`, `warnLines`, `infoLines`, `debugLines`, and `traceLines`; calls to other methods (`table`, `group`, `time`, …) are recorded but have no reader.
 
-**Mental model.** `logLines` / `errorLines` return a flat array of every argument passed across all calls of that method. Three `Console.log` calls each passing one value yield a three-element array. `it.effect` provides `TestConsole.layer` automatically.
+**Mental model.** Each reader returns a flat array of every argument passed across all calls of that one method, in call order — `warnLines` never includes `Console.error` output. Three `Console.log` calls each passing one value yield a three-element array. `it.effect` provides `TestConsole.layer` automatically.
 
 ```ts
 import { assert, it } from "@effect/vitest"
@@ -252,6 +255,51 @@ it.effect("captures comp-service audit logs for assertions", () =>
 > **Warning:** `TestConsole` is the wrong seam for `Effect.log*`. The default logger prints *through* the `Console` service, so under `it.effect` a call such as `Effect.logInfo("raise approved")` does land in `logLines` — as a rendered prefix string such as `"[00:00:00.000] INFO (#1):"` followed by the message parts and the annotations object. That prefix renders the virtual time in the machine's local time zone and includes a fiber id, so asserting on it is brittle. Capture log records with a test `Logger` instead; [Test logs without scraping stdout](../deep-dives/testing-an-effect-application#test-logs-without-scraping-stdout) shows the helper.
 
 Use when Effect code emits structured diagnostics via `Console.*` and you want to assert on output without parsing stdout or suppressing CI noise.
+
+## TestTerminal
+
+`effect/testing/TestTerminal` — unstable
+
+A scripted `Terminal` service for testing [prompts](./cli-framework#prompt) and interactive commands without a TTY. A test queues key events with `TestTerminal.inputText(text)` (one key per character, `\n` as `enter`) and `TestTerminal.inputKey(name, { ctrl?, meta?, shift? })` (named keys such as `"down"`, `"enter"`, `"escape"`), and reads everything the program displayed, in order, with `TestTerminal.output`. `TestTerminal.layer(options?)` provides a fresh terminal as the `Terminal` service; it is not part of the `it.effect` test services, so provide it yourself.
+
+**Mental model.** The script is finite by default. Input may be queued before or while a prompt reads; each reader consumes what is queued and returns what it leaves unread, so one script can feed several prompts in a row. When a prompt still needs input after the script runs out, it fails with `Terminal.QuitError` instead of hanging — the test fails loudly. Escape, Ctrl+C, and Ctrl+D are delivered and then end input for the current reader, as they do on the Node terminal. Pass `{ open: true }` to keep input open until `TestTerminal.endInput`, for a test that forks a prompt and types into it later; `columns` and `rows` (default 80 × 24) fix the reported size.
+
+```ts
+import { assert, it } from "@effect/vitest"
+import { Effect, Exit, FileSystem, Layer, Path } from "effect"
+import { Prompt } from "effect/cli"
+import { TestTerminal } from "effect/testing"
+
+// Prompt.run also requires FileSystem and Path (for file prompts); stub them here.
+const PromptTest = Layer.mergeAll(TestTerminal.layer(), FileSystem.layerNoop({}), Path.layer)
+
+const ratingPrompt = Prompt.Select({
+  message: "Performance rating",
+  choices: [
+    { title: "Exceeds expectations", value: "exceeds" },
+    { title: "Meets expectations", value: "meets" }
+  ]
+})
+
+it.effect("selects the second rating with the arrow keys", () =>
+  Effect.gen(function*() {
+    yield* TestTerminal.inputKey("down")
+    yield* TestTerminal.inputKey("enter")
+    assert.strictEqual(yield* Prompt.run(ratingPrompt), "meets")
+    assert.isTrue((yield* TestTerminal.output).length > 0) // ANSI frames, in display order
+  }).pipe(Effect.provide(PromptTest)))
+
+it.effect("a prompt that outlives its script fails instead of hanging", () =>
+  Effect.gen(function*() {
+    yield* TestTerminal.inputText("e-4") // no enter
+    const exit = yield* Effect.exit(Prompt.run(Prompt.String({ message: "Employee ID" })))
+    assert.isTrue(Exit.hasFails(exit)) // Terminal.QuitError
+  }).pipe(Effect.provide(PromptTest)))
+```
+
+Assert on the prompt's *result*, not on the frames: `output` is the raw chunks passed to `display`, including cursor and erase escapes. To drive a `Flag.withFallbackPrompt` through [`Command.runWith`](./cli-framework#testing-a-command), also provide `TerminalCapabilities` with `canPrompt: true`; the default is detected from the test process, whose stdin is usually not a TTY, so the fallback is skipped and the run fails with `ShowHelp` carrying `MissingOption`.
+
+Use when the claim is "this interactive flow asks for these values and returns this result".
 
 ## Arbitrary
 
@@ -305,11 +353,13 @@ const report = Effect.gen(function*() {
 const _ = [samples, report]
 ```
 
-`checkEffect` accepts a pure predicate or an Effectful property. Returning `false` and failing the Effect are both shrinkable falsifications (a typed failure is preserved in `Falsified.failure`); **defects and interruption are not converted** and continue through the returned Effect. `Arbitrary.formatCheckFailure(result)` renders a non-passing result for a custom reporter. Everything is bounded: `maxDiscards` caps rejected candidates (reported as `Exhausted`, or `SampleError` when sampling), and `maxShrinks` caps the shrink search, returning the best input found so far.
+`checkEffect` accepts a pure predicate or an Effectful property. Returning `false` and failing the Effect are both shrinkable falsifications (a typed failure is preserved in `Falsified.failure`); **defects and interruption are not converted** and continue through the returned Effect. `Arbitrary.formatCheckFailure(result)` renders a non-passing result for a custom reporter. Everything is bounded: `maxDiscards` caps rejected candidates (reported as `Exhausted`, or `SampleError` when sampling), and `maxShrinks` caps the shrink search, returning the best input found so far. `Exhausted` and `SampleError` carry the effective `seed` (pass it back to reproduce the run) and a `diagnostics` array of generation limits met along the way — today `UnsupportedPattern` entries naming a regex that could not guide construction and its schema `path` — which `formatCheckFailure` prints.
 
 Generation is **size-scaled**. `size` is a local complexity budget that a check grows toward as runs complete, and at the default an *unconstrained* `Schema.Int` stays within roughly ±100 and an unconstrained `Schema.String` within about ten characters. Explicit Schema bounds are always honored regardless of size. So if a bug only appears for large values, say so in the schema (`isBetween`, `isMinLength`) or raise `size` — more `runs` alone will not reach it.
 
-Three rules keep properties trustworthy. Treat generated values as **immutable** — the runner does not clone them, so mutation corrupts shrinking and replay. Make the property **deterministic for a given input**, because it may be evaluated repeatedly; a stateful property should acquire and release its own fixture inside each evaluation. And record a failure as an **explicit regression test**: a `replay` token reproduces the current failure, but it is an unstable-module artifact that is not guaranteed across upgrades, and it is unrelated to fast-check seeds and paths. Array shrinking drops prefixes and interior blocks while keeping the order of what remains, and composed values keep shrink candidates where possible. `BigInt` and `BigDecimal` generation covers a wide range of magnitude, precision, and exponent, with shrinking toward numeric boundaries.
+Three rules keep properties trustworthy. Treat generated values as **immutable** — the runner does not clone them, so mutation corrupts shrinking and replay. Make the property **deterministic for a given input**, because it may be evaluated repeatedly; a stateful property should acquire and release its own fixture inside each evaluation. And record a failure as an **explicit regression test**: a `replay` token reproduces the current failure, but it is an unstable-module artifact that is not guaranteed across upgrades, and it is unrelated to fast-check seeds and paths. Array shrinking drops prefixes and interior blocks while keeping the order of what remains, string shrinking deletes characters anywhere in the string, shrinking work starts only once a property fails, and composed values keep shrink candidates where possible. `BigInt` and `BigDecimal` generation covers a wide range of magnitude, precision, and exponent, with shrinking toward numeric boundaries.
+
+> **Migration:** `Arbitrary.SampleError` and `Arbitrary.Exhausted` have a required `diagnostics` field. A hand-built value — a fake reporter input, a test double for `sampleEffect` or `checkEffect` — must include it; pass `diagnostics: []` when there are none. String counterexamples now shrink by deleting characters anywhere, so a stored `replay` token for a property over strings may no longer reproduce its failure and can report `ReplayMismatch`: re-record it from a fresh failing run, and keep the shrunk input as an explicit regression example. [Testing schemas with TestSchema](../data/schema-tooling#testing-schemas-with-testschema) covers the same changes from the Schema side.
 
 `concurrency` (a positive integer, default `1`) evaluates up to that many generated cases at once. Results are still processed in generation order, so for deterministic generators and independent, repeatable properties the outcome — failure, run and discard counts, shrinks, replay token — does not change with it; later cases may run speculatively and are interrupted before shrinking, which stays sequential, as does replay. Concurrent evaluations share the provided services, so they must not depend on shared mutable state.
 
@@ -432,7 +482,7 @@ it.effect.prop(
 
 `prop` accepts either an array of schemas/arbitraries (positional) or an object record (named destructuring). Prefer a constructive check such as `Schema.isBetween` over an opaque `Schema.makeFilter` predicate for generated domains: an opaque filter works, but only as a bounded residual filter that can exhaust its discard budget.
 
-> **Migrating from the fast-check bridge:** replace `Schema.toArbitrary(schema)(FastCheck)` with `Arbitrary.schema(schema)`; `FastCheck.sample` with `Arbitrary.sampleEffect` (`numRuns` → `count`); `FastCheck.assert(FastCheck.property(...))` with `Arbitrary.checkEffect` and handle the result (`numRuns` → `runs`, `path` → `replay`, `maxSkipsPerRun` → `maxDiscards`, `endOnFailure` → `maxShrinks: 0`); and `{ fastCheck: { numRuns } }` with `{ arbitrary: { runs } }`. Raw fast-check arbitraries are no longer accepted by `@effect/vitest`. Seeds, distributions, and shrink results are not compatible, so re-record any saved failure. If a test truly needs fast-check, install it yourself and use it directly with Vitest. Effect's release-matched [Arbitrary guide](https://github.com/Effect-TS/effect/blob/effect%404.1.4/packages/effect/ARBITRARY.md) goes deeper.
+> **Migrating from the fast-check bridge:** replace `Schema.toArbitrary(schema)(FastCheck)` with `Arbitrary.schema(schema)`; `FastCheck.sample` with `Arbitrary.sampleEffect` (`numRuns` → `count`); `FastCheck.assert(FastCheck.property(...))` with `Arbitrary.checkEffect` and handle the result (`numRuns` → `runs`, `path` → `replay`, `maxSkipsPerRun` → `maxDiscards`, `endOnFailure` → `maxShrinks: 0`); and `{ fastCheck: { numRuns } }` with `{ arbitrary: { runs } }`. Raw fast-check arbitraries are no longer accepted by `@effect/vitest`. Seeds, distributions, and shrink results are not compatible, so re-record any saved failure. If a test truly needs fast-check, install it yourself and use it directly with Vitest. Effect's release-matched [Arbitrary guide](https://github.com/Effect-TS/effect/blob/effect%404.2.0/packages/effect/ARBITRARY.md) goes deeper.
 
 Use when testing pure transformations, codecs, data-structure invariants, or any function where the claim is "this holds for all valid inputs."
 
@@ -740,7 +790,7 @@ Three consequences follow from how the helper is built:
 
 - **The shared Layer is constructed on the virtual clock.** By default `layer(L)` builds `L` with the test services provided, so a fixture that sleeps, polls for readiness, or applies an `Effect.timeout` while it *acquires* waits on a clock nobody advances, and the block hangs until the hook timeout. A Layer that only allocates in-memory state is unaffected.
 - **The `it` handed to the block has no `live` tester.** It offers `effect`, `prop`, `flakyTest`, and `layer`. Choose the clock for the whole block with `excludeTestServices`, or for one effect with `TestClock.withLive`.
-- **A shared Layer that fails to build fails the suite, not the tests.** The construction error is converted with `Effect.orDie` inside the block's setup hook; Vitest then reports one failed suite and marks the block's tests as *skipped*. Read the suite failure — a per-test count alone shows nothing red.
+- **A shared Layer that fails to build in a named block fails the suite, not the tests.** The construction error is converted with `Effect.orDie` inside the block's setup hook; Vitest then reports one failed suite and marks the block's tests as *skipped*. Read the suite failure — a per-test count alone shows nothing red. An anonymous `layer(L)((it) => …)` block builds lazily around its first test instead, so each of its tests fails with the same build error.
 
 ```ts
 import { assert, layer } from "@effect/vitest"
@@ -831,7 +881,7 @@ Several modules ship their own test harness. Each removes one piece of infrastru
 
 ## Effect language service (@effect/tsgo)
 
-`@effect/tsgo` — external package ([Effect-TS/tsgo](https://github.com/Effect-TS/tsgo)), versioned separately from `effect`; this handbook validates with `0.70.0`
+`@effect/tsgo` — external package ([Effect-TS/tsgo](https://github.com/Effect-TS/tsgo)), versioned separately from `effect`; this handbook validates with `0.74.1`
 
 A build of TypeScript-Go with the Effect language service embedded. It reports Effect-specific mistakes — a floating Effect, an unprovided requirement, error handling on an Effect that cannot fail, two copies of `effect` in one program — as diagnostics, and offers quick fixes and refactors for them. The same rules run in the editor, in `tsc`, and in a dedicated CLI, which is what makes them usable in CI and by coding agents: the feedback arrives before any test runs.
 
@@ -938,7 +988,7 @@ The assertion transform handles a complete expression statement or a single init
 
 **Other repository tools.**
 
-- **@effect/openapi-generator** — Public tool. Given an OpenAPI spec file, generates Effect Schema type definitions, typed HTTP clients, or full `HttpApi` module skeletons. CLI: `openapigen --spec api.yaml`. Accepts JSON Patch files to pre-process the spec before generation; reports warnings to stderr. Output goes to stdout.
+- **@effect/openapi-generator** — Public tool. Given an OpenAPI spec file, generates Effect Schema type definitions, typed HTTP clients, or full `HttpApi` module skeletons. CLI: `openapigen --spec api.yaml`. Accepts JSON Patch files to pre-process the spec before generation; reports warnings to stderr. Output goes to stdout. Programmatic use goes through the `OpenApiGenerator` service, whose required `format` option selects `httpclient`, `httpclient-type-only`, or `httpapi` output. **Migration:** the `OpenApiTransformer` module was removed; generated `HttpApi` groups name endpoints without the group prefix (`balance.read` becomes `read`, the OpenAPI operation id stays qualified); and regenerated clients take numeric, boolean, and array path parameters directly instead of strings.
 
 - **@effect/ai-codegen** — Code-generation framework used internally to produce AI provider bindings (OpenAI, Anthropic, etc.) inside `packages/ai`. Wraps `@effect/openapi-generator` with provider-specific discovery, patching, and post-processing. Not intended for external use. CLI: `effect-ai-codegen`.
 

@@ -151,17 +151,17 @@ const program = pipe(
 
 | Direction | Function | Cost and sharing |
 | --- | --- | --- |
-| In | `Chunk.fromIterable(xs)` | Materialises a non-array iterable once; **an array input is wrapped as-is, not copied**, and a `Chunk` input is returned unchanged |
-| In | `Chunk.fromArrayUnsafe(xs)` / `fromNonEmptyArrayUnsafe(xs)` | Wraps the array without copying — the explicit spelling of the same sharing |
+| In | `Chunk.fromIterable(xs)` | Copies its input (arrays included) into a fresh backing array; a `Chunk` input is returned unchanged |
+| In | `Chunk.fromArrayUnsafe(xs)` / `fromNonEmptyArrayUnsafe(xs)` | Wraps the array without copying, so the chunk shares it |
 | In | `Chunk.make(...)` / `Chunk.of(a)` | Fresh `NonEmptyChunk` |
 | Out | `Chunk.toReadonlyArray(chunk)` | Returns the (cached) backing array; no copy once materialised |
 | Out | `Chunk.toArray(chunk)` | A mutable copy you own |
 
-**A chunk built from an array aliases that array**, so mutating the source afterwards changes the chunk (`xs[0] = 99` shows up in both forms above). Copy first (`Chunk.fromIterable([...xs])`) when the source outlives the call and may still be written to. Both `toArray` and `toReadonlyArray` keep non-emptiness in the type: a `NonEmptyChunk<A>` converts to a non-empty array type. Chunks compare by value — `Equal.equals(Chunk.make(1, 2), Chunk.make(1, 2))` is `true` — and count arguments (`take`, `drop`, ...) follow the normalisation rule described under [Array](#array). `Chunk.get` floors a fractional index and treats `NaN` or an infinite index as out of bounds (`Option.none()`); `getUnsafe` throws for those.
+**Only the `Unsafe` constructors alias.** A chunk from `fromIterable` is unaffected by later writes to the source array; one from `fromArrayUnsafe` sees them, so use it only when you own the array and will not mutate it again. Both `toArray` and `toReadonlyArray` keep non-emptiness in the type: a `NonEmptyChunk<A>` converts to a non-empty array type. Chunks compare by value — `Equal.equals(Chunk.make(1, 2), Chunk.make(1, 2))` is `true` — and count arguments (`take`, `drop`, ...) follow the normalisation rule described under [Array](#array). `Chunk.get` floors a fractional index and treats `NaN` or an infinite index as out of bounds (`Option.none()`); `getUnsafe` throws for those.
 
 Use when accumulating many small pieces and avoiding repeated array copies — especially in stream processing, recursive algorithms, or custom collectors.
 
-Official guide: [Chunk](https://effect.website/docs/v4/data-types/chunk) (it says `fromIterable` copies its input; that is only true for non-array iterables).
+Official guide: [Chunk](https://effect.website/docs/v4/data-types/chunk).
 
 ## HashMap
 
@@ -227,6 +227,8 @@ const updated = HashMap.mutate(meritBudgets, (draft) => {
 ```
 
 > **Tip:** Plain objects already work as keys. Implement both `[Equal.symbol]` and `[Hash.symbol]` (see [Equal](./functional-toolkit#equal)) when only some fields define identity, and keep the law: equal values must always produce the same hash.
+
+A custom `[Hash.symbol]` may return any number; the HAMT normalises it to 32 bits, so large, fractional, or negative hashes are safe keys.
 
 > **Warning:** Hashes are cached per object, so **a key must not change after it has been hashed**. Mutating a field of an object that is already a `HashMap` key or `HashSet` member strands the entry: a structurally equal lookup no longer finds it. Treat anything you put in a hash collection as frozen.
 
@@ -353,6 +355,8 @@ const engApprovers = Arr.fromIterable(Trie.keysWithPrefix(approvalTrie, "eng"))
 ```
 
 Key APIs: `map`, `filter`, `filterMap`, `reduce`, `forEach`, `modify`, `insert`, `remove`, `insertMany`, `removeMany`.
+
+`keysWithPrefix`, `valuesWithPrefix`, and `entriesWithPrefix` descend to the prefix first and walk only that subtree, so their cost follows the size of the match, not of the whole trie.
 
 The empty string is an ordinary key: `Trie.insert(trie, "", value)` stores it, `get`, `modify`, `remove`, and iteration see it, and `longestPrefixOf` returns it when no longer stored key is a prefix of the query. An iterator obtained from a trie continues from its current position when iterated again rather than restarting.
 
@@ -675,7 +679,7 @@ Use with fixed-arity tuples for type-safe manipulation — common in codegen out
 
 `effect/Struct` — stable
 
-Helpers for typed plain objects: `pick` / `omit` fields, `evolve` individual values, `assign` additional fields, `renameKeys`, and derive structural `Equivalence` and `Order` from per-field comparators. All return new plain objects — no mutation, no class wrapping.
+Helpers for typed plain objects: `pick` / `omit` fields, `evolve` individual values, `assign` additional fields, `renameKeys`, and derive structural `Equivalence` and `Order` from per-field comparators. All return new plain objects — no mutation, no class wrapping. They traverse own enumerable string and symbol keys, the same keys object spread copies; non-enumerable and inherited properties are skipped, while `Struct.keys` lists only own enumerable string keys. Comparator field maps passed to `makeEquivalence` / `makeOrder` must be plain object types, not `interface`-typed values (see the migration note under [Order](./functional-toolkit#order)).
 
 **Mental model.** Object surgery kit. Where `Record` iterates all values homogenously, `Struct` operates on known, typed fields. `evolve` takes a partial transformer map; only listed fields are changed; the rest pass through with correct types preserved.
 

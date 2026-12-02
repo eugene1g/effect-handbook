@@ -4,7 +4,7 @@ Effect treats failure as a typed value, not an exception. `Option` models absenc
 
 `Option<A>`, `Result<A, E>`, and `Effect<A, E, R>`'s `E` channel are the same idea at increasing power levels. Learn to move between them fluently.
 
-> **Official examples:** Effect's release-matched [`ai-docs` error-handling examples](https://github.com/Effect-TS/effect/tree/effect%404.1.4/ai-docs/src/01_effect/04_errors) cover tagged errors, `catchTag`/`catchTags`, and reason-based errors.
+> **Official examples:** Effect's release-matched [`ai-docs` error-handling examples](https://github.com/Effect-TS/effect/tree/effect%404.2.0/ai-docs/src/01_effect/04_errors) cover tagged errors, `catchTag`/`catchTags`, and reason-based errors.
 
 > **Official guides:** [Expected Errors](https://effect.website/docs/v4/error-management/expected-errors), [Two Types of Errors](https://effect.website/docs/v4/error-management/two-error-types). These track Effect's `main` branch rather than this edition's audited release, so where they differ, this page and the tagged source win.
 
@@ -536,6 +536,8 @@ const program = Effect.gen(function*() {
 })
 ```
 
+> **Migration:** A serialized `Result.Success` carries its value under `success`, matching the property, in `toJSON`, `JSON.stringify`, and Node inspection output — `{"_id":"Result","_tag":"Success","success":1}`. Code or snapshots that read `value` from a serialized `Result` must read `success`; see [Inspectable](../data/functional-toolkit#inspectable).
+
 Use when you need a pure, eager "did it work?" value — validation logic, eligibility checks, or inspecting an effect's outcome before branching.
 
 ### Transforming and combining Results
@@ -648,7 +650,7 @@ const isNumber = Filter.toPredicate(Filter.number)
 isNumber(42) // true
 ```
 
-`Filter.tagged("Tag")` is the ready-made filter for one member of a `_tag` union; pass it to `Effect.catchFilter` as shown in [Selective recovery beyond one tag](#selective-recovery-beyond-one-tag).
+`Filter.map(filter, f)` transforms the passing value and leaves failures unchanged — for example `Filter.fromPredicate(Predicate.isNotUndefined<number | undefined>).pipe(Filter.map((n) => n * 2))` keeps and doubles the defined numbers (give a generic refinement its input type, or the mapper receives `unknown`); `Filter.mapFail` transforms the failure side instead. `Filter.tagged("Tag")` is the ready-made filter for one member of a `_tag` union; pass it to `Effect.catchFilter` as shown in [Selective recovery beyond one tag](#selective-recovery-beyond-one-tag).
 
 Use when you need a reusable, composable keep-or-drop rule that also refines types — selective error recovery with `catchFilter`, or validating-and-narrowing untrusted input.
 

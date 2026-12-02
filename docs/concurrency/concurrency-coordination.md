@@ -65,6 +65,22 @@ const program = Effect.gen(function*() {
 })
 ```
 
+**Tracing the wait, not the work.** `Semaphore.withPermitsTraced(sem, permits, spanName, options?)` returns a wrapper like `withPermits` that also records a child span named `spanName` — but only when the acquisition has to queue. The span ends as soon as the permits are acquired (or the wait is interrupted) and never wraps the guarded effect, so a trace shows contention separately from the work. Pass the semaphore returned by `Semaphore.make` / `makeUnsafe`, not a wrapper object that forwards its methods: tracing observes the semaphore's own wait queue.
+
+```ts
+import { Effect, Semaphore } from "effect"
+
+declare const hrisLimit: Semaphore.Semaphore
+declare const callHris: (id: string) => Effect.Effect<{ readonly id: string }>
+
+// "hris.permit-wait" appears in the trace only for calls that had to queue.
+const fetchEmployee = Effect.fn("fetchEmployee")((id: string) =>
+  callHris(id).pipe(Semaphore.withPermitsTraced(hrisLimit, 1, "hris.permit-wait"))
+)
+```
+
+`Semaphore.isSemaphore(u)` narrows an unknown value, for example the object a [Supervisor](../foundations/fibers-scopes-runtimes#supervisor) reports a fiber blocked on.
+
 Use when you need global concurrency limiting — "at most N concurrent fibers" — across many fibers sharing one semaphore.
 
 Official guide: [Semaphore](https://effect.website/docs/v4/concurrency/semaphore).
@@ -98,7 +114,7 @@ const program = Effect.gen(function*() {
 })
 ```
 
-`sem.withPermits(key, n)(effect)` acquires n permits for a key. `withPermitsIfAvailable` remains available for non-blocking checks against the shared pool without a partition key.
+`sem.withPermits(key, n)(effect)` acquires n permits for a key. `withPermitsIfAvailable` remains available for non-blocking checks against the shared pool without a partition key. `PartitionedSemaphore.isPartitionedSemaphore(u)` narrows an unknown value.
 
 > **Note:** The key buys fairness, not isolation. Every partition draws from the same `permits` total, so one tenant can still hold all ten permits while nobody else is waiting. When each tenant needs its own independent ceiling, keep one plain `Semaphore` per key instead.
 
@@ -158,7 +174,7 @@ const program = Effect.gen(function*() {
 | `Queue.peek(q)` | Until one value is available | The head, without removing it |
 | `Queue.collect(q)` | Until the queue ends | Every value until `Cause.Done`; a queue failure fails the effect |
 
-> **Note:** `takeBetween` / `takeN` stay suspended on an open queue until the full `min` is buffered — they never resume early with a partial batch. Once `Queue.end` / `Queue.fail` puts the queue into its closing state, a pending batch take drains whatever remains even if that is fewer than `min`, so a batch consumer of a queue that is winding down still completes instead of hanging. After the queue finishes draining, the next take fails with the terminal error (`Cause.Done` after `end`, or the typed failure after `fail`). **Batch consumers of a queue that can end should still check the returned array's length** rather than assuming it is always `min`..`max`, because the final batch before the terminal error can be short.
+> **Note:** `takeBetween` / `takeN` stay suspended on an open queue until the full `min` is buffered — they never resume early with a partial batch. Once `Queue.end` / `Queue.fail` puts the queue into its closing state, a pending batch take drains whatever remains even if that is fewer than `min`, so a batch consumer of a queue that is winding down still completes instead of hanging. The take that removes the last buffered value of a closing queue returns that value before the queue's `await` waiters are notified, so a fiber reacting to the close cannot interrupt the final take and lose its item. After the queue finishes draining, the next take fails with the terminal error (`Cause.Done` after `end`, or the typed failure after `fail`). **Batch consumers of a queue that can end should still check the returned array's length** rather than assuming it is always `min`..`max`, because the final batch before the terminal error can be short.
 
 `Queue.size(q)` and `Queue.isFull(q)` are snapshots for metrics and tests, not coordination: another fiber can change the answer before you act on it. After `Queue.end`, `size` keeps reporting the buffered values until consumers drain them.
 
@@ -420,7 +436,7 @@ const program = Effect.scoped(Effect.gen(function*() {
 }))
 ```
 
-`PubSub.publishAll(bus, events)` publishes a batch. `PubSub.capacity(bus)` is a plain number, while `PubSub.size(bus)` is an effect that reports messages still held for at least one subscriber. `PubSub.shutdown` interrupts every pending `take`; observe it with `PubSub.isShutdown` or `PubSub.awaitShutdown`. `PubSub.isPubSub(u)` narrows an unknown value. A `capacity` of `Infinity` on `bounded`/`dropping`/`sliding` behaves like `PubSub.unbounded` — it never pushes back. Passing `NaN` or a fractional capacity (e.g. `1.5`) is rejected to prevent nonterminating batch publication; use a positive integer or `Infinity`.
+`PubSub.publishAll(bus, events)` publishes a batch. `PubSub.capacity(bus)` is a plain number, while `PubSub.size(bus)` is an effect that reports messages still held for at least one subscriber. `PubSub.shutdown` interrupts every pending `take`; observe it with `PubSub.isShutdown` or `PubSub.awaitShutdown`. `PubSub.isPubSub(u)` narrows an unknown value, and `PubSub.isSubscription(u)` narrows a subscription. A `capacity` of `Infinity` on `bounded`/`dropping`/`sliding` behaves like `PubSub.unbounded` — it never pushes back. Passing `NaN` or a fractional capacity (e.g. `1.5`) is rejected to prevent nonterminating batch publication; use a positive integer or `Infinity`.
 
 ### Proving a subscription did not leak
 
@@ -522,7 +538,7 @@ const fetchManagerAndReport = (managerId: string, reportId: string) =>
 | `Pool.get(pool)` | Until the surrounding `Scope` closes | `Scope` |
 | `Pool.reserve(pool, item)` | Takes an already-leased item out of shared circulation until the `Scope` closes; only meaningful when `concurrency > 1` | `Scope` |
 
-Both `use` and `get` wait when every item is busy and the pool is at `max`, and fail with the acquisition error `E` when creating a new item fails. After the pool's scope closes they are interrupted. The pool keeps its items in a child of that scope which closes only when the pool itself shuts down, so finalizers registered in the same scope after the pool was made — which run first, in reverse order — can still borrow from it, even when idle items have expired and a fresh one must be acquired.
+Both `use` and `get` wait when every item is busy and the pool is at `max`, and fail with the acquisition error `E` when creating a new item fails. A failed acquisition is delivered to one waiting borrower — the one it was started for — rather than waking every waiter to retry; other waiters keep waiting and trigger a fresh attempt, and when no borrower is still waiting the pool does not start another acquisition. Retrying a failed `get` can therefore repeat the acquisition, so put a retry policy inside `acquire` when a transient failure should not reach the borrower. After the pool's scope closes they are interrupted. The pool keeps its items in a child of that scope which closes only when the pool itself shuts down, so finalizers registered in the same scope after the pool was made — which run first, in reverse order — can still borrow from it, even when idle items have expired and a fresh one must be acquired.
 
 The `concurrency` option allows multiple fibers to share a single pooled item simultaneously — useful for thread-safe libraries where serialization is not needed. Set `targetUtilization` to control how full existing items must be before a new one is created; it defaults to `1` and the implementation clamps it to the inclusive range `0.1`–`1`.
 
@@ -570,7 +586,9 @@ const makeQuery = Effect.gen(function*() {
 
 **Waiters are served in arrival order.** Capacity freed by a release, an ended reservation, a new acquisition, or a strategy reclaim goes to the longest-waiting borrower, so a burst of late arrivals cannot starve a fiber that has been queued longer.
 
-**Sampling occupancy.** `Pool.stats(pool)` (unstable) returns a `Pool.Stats` snapshot `{ idle, used, pending, min, max }` for metrics such as connection-pool gauges. Only successfully acquired items count; an item is `used` while borrowed or reserved, and an invalidated item stays `used` until its last borrower returns it — its replacement is acquired meanwhile, so `idle + used` can briefly exceed `max`. A borrower that has been woken but has not yet taken its item is not counted in `pending`.
+**Sampling occupancy.** `Pool.stats(pool)` (unstable) returns a `Pool.Stats` snapshot `{ idle, used, acquiring, pending, min, max }` for metrics such as connection-pool gauges. `idle` and `used` count only successfully acquired items; an item is `used` while borrowed or reserved, and an invalidated item stays `used` until its last borrower returns it. `acquiring` counts acquisition effects that have started but not yet succeeded, failed, or been interrupted — pre-warming and replacements included — independently of `pending`, which counts waiting borrowers; a borrower waiting on an acquisition counts in both. Because a replacement is acquired while the invalidated item is still borrowed, `idle + used + acquiring` can briefly exceed `max`, and `idle + used + acquiring === 0` means the pool holds and is opening nothing, not that every release finalizer has finished. A borrower that has been woken but has not yet taken its item is not counted in `pending`.
+
+> **Migration:** `Pool.Stats` has a required `acquiring` field. Code that builds a `Pool.Stats` value by hand — a fake pool, a test fixture — must add it (`acquiring: 0` when nothing is being acquired).
 
 ```ts
 import { Effect, Pool } from "effect"
@@ -580,8 +598,8 @@ declare const openSession: Effect.Effect<{ readonly id: string }>
 const program = Effect.scoped(
   Effect.gen(function*() {
     const pool = yield* Pool.make({ acquire: openSession, size: 4 })
-    const { idle, used, pending } = yield* Pool.stats(pool)
-    yield* Effect.log(`hris sessions idle=${idle} used=${used} waiting=${pending}`)
+    const { idle, used, acquiring, pending } = yield* Pool.stats(pool)
+    yield* Effect.log(`hris sessions idle=${idle} used=${used} opening=${acquiring} waiting=${pending}`)
   })
 )
 ```

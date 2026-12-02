@@ -14,7 +14,7 @@ Service interface for filesystem operations: read, write, stat, copy, move, dele
 
 Mental model: typed composable wrapper over `node:fs/promises`, working identically on Bun. Business modules import from `effect/FileSystem`; the entrypoint imports `NodeFileSystem.layer`. Use `FileSystem.layerNoop` to stub in tests.
 
-Common methods: `readFileString` / `writeFileString` (text), `readFile` / `writeFile` (`Uint8Array`), `exists`, `stat`, `makeDirectory`, `copy`, `remove`, `stream` (lazy byte `Stream`, configurable chunk size), and `glob(pattern, { root, exclude, dot })` (it reads subdirectories concurrently, in at most 16 forked fibers per call, and returns results in a stable order). `watch(path)` observes direct children by default; pass `{ recursive: true }` for subdirectories. Scoped helpers `makeTempDirectoryScoped` and `makeTempFileScoped` auto-clean on scope close. An opened `File` is the public handle type; its `seek(offset, from)` takes and returns a plain `bigint` position and rejects a negative result with `BadArgument`, leaving the cursor unchanged (there is no public `FileDescriptor` type).
+Common methods: `readFileString` / `writeFileString` (text), `readFile` / `writeFile` (`Uint8Array`), `exists`, `stat`, `makeDirectory`, `copy`, `remove`, `stream` (lazy byte `Stream`, configurable chunk size), and `glob(input, { root })`, where `input` is a [`PathFilter.Input`](#pathfilter) (it reads subdirectories concurrently, in at most 16 forked fibers per call, and returns results in a stable order). `watch(path)` observes direct children by default; pass `{ recursive: true }` for subdirectories. Scoped helpers `makeTempDirectoryScoped` and `makeTempFileScoped` auto-clean on scope close. An opened `File` is the public handle type; its `seek(offset, from)` takes and returns a plain `bigint` position and rejects a negative result with `BadArgument`, leaving the cursor unchanged (there is no public `FileDescriptor` type).
 
 The service covers the whole `node:fs` surface, so reaching for raw `node:fs` costs typed errors and testability without buying an operation:
 
@@ -22,7 +22,7 @@ The service covers the whole `node:fs` surface, so reaching for raw `node:fs` co
 | --- | --- |
 | Whole-file I/O | `readFile`, `readFileString`, `writeFile`, `writeFileString` (both writes take `flag` and `mode`) |
 | Streams and handles | `stream` (lazy bytes), `sink` (a byte `Sink`; opens with flag `"w"` unless you pass one, so use `{ flag: "a" }` to append), `open` (a scoped `File`: `read`, `readAlloc`, `write`, `writeAll`, `seek`, `truncate`, `sync`, `stat`) |
-| Directories and trees | `makeDirectory` (`recursive`), `readDirectory` (`recursive`), `readDirectoryEntries` (names with a `File.Type`), `glob`, `copy` (like `cp -r`), `rename`, `remove` (`recursive`, `force`) |
+| Directories and trees | `makeDirectory` (`recursive`), `readDirectory` (`recursive`), `readDirectoryEntries` (names with a `File.Type`), `glob`, `copy` (like `cp -r`; relative symlink targets are kept as written), `rename`, `remove` (`recursive`, `force`; without `recursive` a directory must be empty) |
 | Single files and links | `copyFile`, `truncate`, `link`, `symlink`, `readLink`, `realPath` |
 | Metadata and permissions | `exists`, `access` (`readable`, `writable`), `stat`, `lstat` (does not follow a final symlink), `chmod`, `chown`, `utimes` |
 | Temporary paths | `makeTempDirectory`, `makeTempFile`, and the `…Scoped` variants that delete on scope close |
@@ -75,17 +75,33 @@ const program = loadCompBands.pipe(
 )
 ```
 
-`fs.glob(pattern, options)` is one shared implementation on Node, Bun, and Deno, using the [`Glob`](#glob) syntax. Results are `/`-separated paths relative to `root` (default: the working directory), or absolute when the pattern is absolute, visited depth-first with each directory sorted by name. Wildcards skip dotfiles unless the segment starts with `.` or `dot: true`; `**` does not descend through directory symlinks; an `exclude` match drops the path and prunes the directory so it is never read. A missing path yields `[]`, an unreadable directory reached through a wildcard is skipped, and a read failure at `root` or at a leading literal directory fails with `PlatformError`. Patterns use `/` and backslash escapes on every host, and extglobs are not expanded.
+`fs.glob(input, { root? })` is one shared implementation on Node, Bun, and Deno. `input` is anything [`PathFilter`](#pathfilter) accepts: a [`Glob`](#glob) pattern string, a `!`-prefixed exclusion, a list mixing both (`["**/*.ts", "!**/*.test.ts"]`), or a built `PathFilter` such as a parsed `.gitignore`. Results are `/`-separated paths relative to `root` (default: the working directory), files and directories alike, visited depth-first with each directory sorted by name; `root` itself is never a result, so check it with `exists`. Wildcards in selecting strings skip dot-names unless the segment starts with `.`; build the selection with `PathFilter.select(patterns, { dot: true })` to include them. A directory is read only where some rule could keep something inside it, and leading literal names (`src` in `src/**/*.ts`) are looked up rather than listed. `**` and inherited inclusions never follow a link to a directory; a literal or wildcard segment does. A missing `root` yields `[]`, an unreadable directory found by listing is skipped, and a read failure at `root` or at a looked-up directory fails with `PlatformError`.
+
+One absolute pattern on its own (`"/srv/exports/**"`) ignores `root` and returns absolute paths. Anywhere else — inside a list, after `!`, or containing a `..` segment or an escaped `/` — an absolute pattern is a defect, not a typed failure. An input with no selecting string (`[]`, or only `!` exclusions) keeps every path that is not excluded, so `fs.glob([], { root })` lists the whole tree.
 
 ```ts
-import { Effect, FileSystem } from "effect"
+// IgnoreFile is experimental.
+// @effect-diagnostics experimentalApiUsage:off
+import { Effect, FileSystem, IgnoreFile, PathFilter } from "effect"
 
-// Every TypeScript source under ./src, skipping generated code.
+// Every TypeScript source under ./src, skipping tests and generated code.
 export const sources = Effect.gen(function*() {
   const fs = yield* FileSystem.FileSystem
-  return yield* fs.glob("**/*.{ts,tsx}", { root: "src", exclude: ["generated/**"] })
+  return yield* fs.glob(["**/*.{ts,tsx}", "!**/*.test.ts", "!generated/**"], { root: "src" })
+})
+
+// Every path the repository's .gitignore does not ignore, dot-files included.
+export const tracked = Effect.gen(function*() {
+  const fs = yield* FileSystem.FileSystem
+  const ignored = IgnoreFile.gitignore(yield* fs.readFileString(".gitignore"))
+  const everything = PathFilter.select(["**", "!.git"], { dot: true })
+  return yield* fs.glob(PathFilter.restrict(everything, ignored))
 })
 ```
+
+**Migration:** `glob(pattern, { root, exclude, dot })` became `glob(input, { root })`. Move `exclude: ["x/**"]` into the input as `"!x/**"`, and replace `dot: true` with `PathFilter.select(pattern, { dot: true })`.
+
+**Migration:** `remove(directory)` without `recursive` now deletes an empty directory on Node and Bun, and a non-empty one fails with the `SystemError` reason `DirectoryNotEmpty`, a new member of `PlatformError.SystemErrorTag`. An exhaustive `switch` or `Match` over `SystemErrorTag` must add that case.
 
 **Migration:** a custom `FileSystem` passed to `FileSystem.make` must now supply `lstat` and `readDirectoryEntries` (mapping `readDirectory` names to `{ name, type: "Unknown" }` is acceptable; `glob` then falls back to `stat`). `make` derives `glob` and no longer accepts one, so override it afterwards with `FileSystem.of({ ...fs, glob: customGlob })`. Wrappers that rewrite directory listings must change both `readDirectory` and `readDirectoryEntries`.
 
@@ -136,6 +152,69 @@ Glob.match(Glob.make(Glob.escape("band[1].csv")), "band[1].csv") // true
 ```
 
 **Reach for it when** filtering paths you already have (an upload's file list, a zip's entries, a watch event) with the same rules as a file-system search.
+
+## PathFilter
+
+`effect/PathFilter` — unstable
+
+An ordered list of include and exclude rules that decides which `/`-separated, root-relative paths to keep, without touching a disk. It is what [`FileSystem.glob`](#filesystem) walks, and what [`IgnoreFile`](#ignorefile) builds. Rules come from `PathFilter.exclude(pattern, options?)` and `PathFilter.include(pattern, options?)`, where a pattern is a [`Glob`](#glob) string anchored at the rule's `scope` directory (default: the root) or a custom `PathMatcher`. When several rules match, the **last one wins**, and a rule's `subtree` says what matching a directory means for the paths inside it:
+
+| `subtree` | Matching a directory… | Default for |
+| --- | --- | --- |
+| `"barrier"` | excludes everything inside; no later inclusion can bring a path back (Git semantics) | `exclude` |
+| `"inherit"` | passes its result down, but only if it changed the directory's result at that point; later rules can still override it (Docker semantics) | — |
+| `"self"` | decides only the directory; paths inside follow their own rules | `include` |
+
+A path no rule decides gets the filter's `default`. `PathFilter.make(rules)` keeps such paths; `PathFilter.select(patterns, { dot? })` builds a **selection**, which drops them. `fromInput` converts the `Input` union `glob` accepts — a filter, a string, or an iterable of strings and rules — and treats an input with at least one non-`!` string as a selection. Wildcards in selecting strings skip dot-names unless `dot: true`; `!` strings and explicit rules match dot-names unless built with `dot: false`.
+
+Two combinators, deliberately different: `PathFilter.concat(a, b)` appends `b`'s rules after `a`'s (both must have the same default, and neither may be restricted), which is how nested `.gitignore` files layer. `PathFilter.restrict(self, by)` keeps a path only if `self` keeps it **and** `by` does not exclude it, evaluating the two separately, so an ignore file's `!keep.log` line cannot add a path that the selection never chose. Test paths with `excludes(filter, path, { directory? })`, or `match(...)`, which returns the deciding rule (`{ _tag: "None" }` when none does). Both treat every ancestor as a directory, whereas `glob` uses each entry's real type, so a link to a directory never matches a directory-only rule there. Absolute patterns, `..` segments, and an escaped `/` are defects.
+
+```ts
+import { PathFilter } from "effect"
+
+// Exclude dist/, but keep its type declarations.
+const published = PathFilter.make([
+  PathFilter.exclude("dist", { subtree: "inherit" }),
+  PathFilter.include("dist/**/*.d.ts")
+])
+
+PathFilter.excludes(published, "dist/index.js") // true
+PathFilter.excludes(published, "dist/index.d.ts") // false
+
+// A selection: only the .ts sources, minus tests.
+const sources = PathFilter.select(["src/**/*.ts", "!**/*.test.ts"])
+PathFilter.excludes(sources, "README.md") // true: no rule selects it
+```
+
+**Reach for it when** a file search needs more than one pattern — exclusions, re-inclusions, or rules scoped to a subdirectory — or when the same keep/drop decision must apply to paths you already have.
+
+## IgnoreFile
+
+`effect/IgnoreFile` — experimental
+
+Parses ignore-file text you supply into a [`PathFilter`](#pathfilter); it never reads or locates files itself. `IgnoreFile.gitignore(source, { scope? })` follows Git: a line containing a `/` other than a trailing one is anchored to `scope`, otherwise it matches a name at any depth; a trailing `/` matches only directories; `!` re-includes, but never inside an excluded directory; malformed lines match nothing. It always returns a filter. `IgnoreFile.dockerignore(source)` follows BuildKit: patterns are anchored at the build context, `**` may appear anywhere, a trailing `/` is ignored, and `!` can re-include a path inside an excluded directory. It returns a `Result` failing with `IgnoreFile.ParseError` (`line`, `pattern`) where Docker would reject the file or read a pattern as regular-expression syntax.
+
+```ts
+// @effect-diagnostics experimentalApiUsage:off
+import { IgnoreFile, PathFilter, Result } from "effect"
+
+// Nested .gitignore files: lowest precedence first, each with its directory as scope.
+const git = PathFilter.concat(
+  IgnoreFile.gitignore("*.log\nnode_modules/\n"),
+  IgnoreFile.gitignore("!/keep.log\n", { scope: "logs" })
+)
+PathFilter.excludes(git, "logs/keep.log") // false
+PathFilter.excludes(git, "node_modules", { directory: true }) // true
+
+// Docker can re-include inside an excluded directory; Git cannot.
+const docker = Result.getOrThrow(IgnoreFile.dockerignore("node_modules\n!node_modules/keep.txt\n"))
+PathFilter.excludes(docker, "node_modules/keep.txt") // false
+PathFilter.excludes(IgnoreFile.gitignore("node_modules\n!node_modules/keep.txt\n"), "node_modules/keep.txt") // true
+```
+
+For Git, layer the sources from lowest to highest precedence: `core.excludesFile`, `.git/info/exclude`, then each `.gitignore` from the root down. For Docker, use `<Dockerfile>.dockerignore` when it exists, else the context root's `.dockerignore`. Matching is case-sensitive, tracked files are not considered, and non-ASCII names can match `?` and negated classes where Git would not. To *find* files rather than test them, restrict a selection: `fs.glob(PathFilter.restrict("**/*.ts", ignored))`.
+
+**Reach for it when** a tool must honor a project's existing `.gitignore` or `.dockerignore` — a bundler, a file watcher, an archive builder — instead of reimplementing those rules.
 
 ## Path
 
@@ -291,7 +370,7 @@ When to use: streaming CLI tools, stdin byte processing, or typed argv access wi
 Platform-neutral abstraction for a bidirectional socket (TCP, Unix domain, or WebSocket). A `Socket` is **pull-based**: it exposes a scoped `reader` and a scoped `writer`, and nothing is read from the transport until the consumer pulls.
 
 - `socket.reader` — acquiring it *dials the connection*; its scope owns the connection lifetime. It yields a `Reader` whose `pull` returns the next non-empty batch (one buffer for TCP, one entry per WebSocket frame) and whose `upgrade(options?)` wraps a live connection in TLS (STARTTLS) using `TlsUpgradeOptions` (`key`/`cert`/`ca`/`passphrase`/`alpnProtocols`/`requestCert`/`rejectUnauthorized`); an adapter that cannot upgrade in place fails with `SocketUpgradeError`. `Socket.readerBytes(socket)` and `Socket.readerString(socket, encoding?)` acquire a pull already normalized to `Uint8Array` or `string`; `readerString` decodes binary frames with one streaming decoder per acquisition, so a character split across frames is kept intact, and flushes leftover bytes (as U+FFFD) before a text frame or on a 1000 close. Use `readerBytes` and decode each frame yourself when every binary message must be decoded independently.
-- `socket.writer` — acquisition cannot fail. It yields a `Writer` with `write(chunk | CloseEvent)` and `writeAll(chunks)`; both wait for the transport's native drain signal, so a slow peer backpressures the producer. Writes issued while disconnected suspend until the next connection.
+- `socket.writer` — acquisition cannot fail. It yields a `Writer` with `write(chunk | CloseEvent)` and `writeAll(chunks)`; both wait for the transport's native drain signal, so a slow peer backpressures the producer. Writes issued while disconnected suspend until the next connection — except on a socket accepted by a server, which cannot reconnect: once its reader is released, writes fail with `SocketError`.
 
 Mental model: a connection is a scoped read loop. Code placed between acquiring the reader and the first `pull` runs exactly once per (re)connection, which is where a handshake belongs. A `pull` **never completes normally** — every termination, a clean close included, fails with `SocketError` wrapping a `SocketCloseError` (or `SocketReadError`, `SocketWriteError`, `SocketOpenError`, `SocketUpgradeError`). Reconnection is therefore ordinary `Effect.retry` around the scoped loop, not a special socket option.
 
@@ -539,7 +618,19 @@ Mental model: typed bidirectional channel where `I` flows in and `O` flows out. 
 
 Setup: call `NodeWorker.layer(spawnFn)` to provide both `WorkerPlatform` and `Spawner`; acquire a typed `Worker` via `WorkerPlatform.spawn(id)`. The spawn function receives a numeric ID and returns a `WorkerThreads.Worker` or IPC `ChildProcess`.
 
-Lifetime: `run` owns the worker. **A worker that exits or throws — before or after the ready handshake — fails `run`** with a `WorkerError`: the Node adapter reports both exit and error events as `WorkerReceiveError`, the browser adapter reports `error` events the same way (a dedicated browser worker has no parent-visible exit event), and the Bun adapter reports `error` events as `WorkerUnknownError` and does not fail `run` on a plain exit. A worker that dies before signalling readiness does not leave `run` hanging uninterruptibly. When the scope around `run` closes, the Node and Bun adapters send the worker a close message, wait up to five seconds for it to exit, and then call `terminate()` (Node: `kill("SIGKILL")` for an IPC child) — so worker-side finalizers get a bounded chance to run. The browser adapter only sends the close message; it does not terminate a dedicated worker you spawned.
+Lifetime: `run` owns the worker. **A worker that exits or throws — before or after the ready handshake — fails `run`** with a `WorkerError`: the Node adapter reports both exit and error events as `WorkerReceiveError`, the browser adapter reports `error` events the same way (a dedicated browser worker has no parent-visible exit event), and the Bun adapter reports `error` events as `WorkerUnknownError` and does not fail `run` on a plain exit. A worker that dies before signalling readiness does not leave `run` hanging uninterruptibly. When the scope around `run` closes, the Node and Bun adapters send the worker a close message, wait up to `Worker.CloseTimeout` (a `Context.Reference<Duration>`, five seconds by default) for it to exit, and then call `terminate()` (Node: `kill("SIGKILL")` for an IPC child) — so worker-side finalizers get a bounded chance to run. The adapters read `CloseTimeout` when a worker starts running, so provide it where the worker is run or where a worker pool is built, for example to finish well inside a container's shutdown grace period. The browser adapter only sends the close message; it does not terminate a dedicated worker you spawned.
+
+```ts
+import { Duration, Effect } from "effect"
+import { Worker } from "effect/workers"
+
+declare const runWorkers: Effect.Effect<void, never, Worker.WorkerPlatform>
+
+// Give each worker one second to finish its finalizers before it is terminated.
+export const program = runWorkers.pipe(
+  Effect.provideService(Worker.CloseTimeout, Duration.seconds(1))
+)
+```
 
 ```ts
 import { Worker } from "effect/workers"
@@ -626,6 +717,43 @@ Typed error union for worker communication. `WorkerError` wraps one of four reas
 
 Transfer-list support for worker message fields. Annotate fields with `Transferable.schema`; a `Transferable.Collector` records backing `ArrayBuffer`s, `MessagePort`s, or `ImageData` buffers for the platform's `postMessage` transfer list. The surrounding message still passes through Schema encoding and structured clone; only the transferred resources avoid copying. Transferring an ArrayBuffer detaches it from the sender, so do not retain a usable-sender-buffer assumption after sending. Without a Collector the annotation does not collect anything.
 
+## SharedMemory
+
+`effect/workers/SharedMemory` — unstable
+
+Typed arrays backed by a `SharedArrayBuffer`, so a parent and its worker threads read and write the **same** memory instead of copying or transferring it. `SharedMemory.make(Int32Array, length)` allocates a zero-filled shared array (typed as `Shared<Int32Array>`) and throws `SharedMemoryError` when shared memory is unavailable; check `isAvailable()` first where that can happen, and `isShared(view)` to test an existing view. `SharedMemory.schema(Int32Array)` is the field schema for worker messages and RPC payloads: it accepts only an instance of that constructor backed by shared memory and passes it through worker codecs unchanged. Unlike a [`Transferable`](#transferable) buffer, the sender keeps a usable array, and several workers can hold it at once.
+
+```ts
+import { Effect, Schema } from "effect"
+import { Rpc, RpcClient, RpcGroup } from "effect/rpc"
+import { SharedMemory } from "effect/workers"
+
+// Shared contract: each worker fills its own range of one array.
+export const Fill = Rpc.make("Fill", {
+  payload: { data: SharedMemory.schema(Float64Array), from: Schema.Number, to: Schema.Number }
+})
+export const Compute = RpcGroup.make(Fill)
+
+// Parent side, with RpcClient.layerProtocolWorker and the platform worker layer provided.
+export const fillOnWorkers = Effect.gen(function*() {
+  const data = SharedMemory.make(Float64Array, 1_000_000)
+  const client = yield* RpcClient.make(Compute)
+  yield* Effect.forEach(
+    [{ from: 0, to: 500_000 }, { from: 500_000, to: 1_000_000 }],
+    (range) => client.Fill({ data, ...range }),
+    { concurrency: "unbounded" }
+  )
+  return data // the workers' writes are visible here
+})
+```
+
+- Sharing works only between threads of one process: worker threads on Node, Bun, and Deno, and web workers. A child-process worker receives a copy, which the schema rejects.
+- Browsers expose `SharedArrayBuffer` only on a cross-origin isolated page (`Cross-Origin-Opener-Policy: same-origin` plus `Cross-Origin-Embedder-Policy: require-corp`).
+- A field declared as `Schema.Uint8Array` is base64-encoded by worker codecs, so the worker gets a private copy and its writes are lost; use `SharedMemory.schema` for shared fields.
+- Threads writing the same elements race. Give each worker its own range, or coordinate with `Atomics`.
+
+**Reach for it when** several workers must cooperate on one large numeric buffer without copying it per message.
+
 ## ChildProcess
 
 `effect/process/ChildProcess` — unstable
@@ -672,6 +800,19 @@ With the `shell` option the template text *is* the shell script, kept as written
 
 **Migration:** templates that relied on whitespace-only splitting change meaning when they contain quotes, and templates containing shell syntax now throw. `ChildProcess.TemplateExpression` and `ChildProcess.TemplateExpressionItem` moved to `CommandLine`.
 
+**Standard streams and extra descriptors.** `stdin`, `stdout`, and `stderr` take `"pipe"` (the default), `"inherit"`, `"ignore"`, `"overlapped"`, a `Stream` (stdin) or `Sink` (outputs), or a **non-negative integer file descriptor** you already own. A numeric descriptor is handed to the child as is: the spawner never closes it, and it only has to stay open until `spawn` returns. The matching handle stream is then empty (`stdout` / `stderr` contribute nothing to `all`) and `handle.stdin` is a draining sink. `additionalFds` (`{ fd3: { type: "output" } }`, …) accepts a number the same way. Native `DenoChildProcessSpawner` and `NodeChildProcessSpawner.layerProxyProcess` reject numeric descriptors with `BadArgument`. In a `pipeTo` pipeline, a `Sink` on an earlier stage's output that is not forwarded to the next stage runs once in the background, so the stage cannot stall on a full pipe; a failure of that sink fails the pipeline's exit status.
+
+```ts
+import { ChildProcess } from "effect/process"
+import { openSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+// Append the export's stdout straight to a log file; no bytes pass through this process.
+const log = openSync(join(tmpdir(), "payroll-export.log"), "a")
+export const exportToLog = ChildProcess.make("payroll-cli", ["export"], { stdout: log, stderr: log })
+```
+
 When to use: composing commands before running them, separating command description from execution.
 
 ## CommandLine
@@ -704,13 +845,17 @@ Service that executes `ChildProcess.Command` values.
 
 Key APIs: spawner.string(cmd), spawner.lines(cmd), spawner.spawn(cmd)
 
-`string` collects stdout as a single string. `lines` collects stdout as `Array<string>`. `streamString` / `streamLines` are the incremental `Stream` forms, and `exitCode(cmd)` runs a command for its status alone; all five take `{ includeStderr }` except `exitCode`. `spawn` returns a scoped `ChildProcessHandle` with `stdout`, `stderr`, `all` (merged) as byte `Stream`s, and `exitCode` as an Effect waiting for process completion. Exit code is a branded `ExitCode`; compare with `ChildProcessSpawner.ExitCode(0)`.
+`string` collects stdout as a single string. `lines` collects stdout as `Array<string>`. `streamString` / `streamLines` are the incremental `Stream` forms, and `exitCode(cmd)` runs a command for its status alone; all five take `{ includeStderr }` except `exitCode`. `spawn` returns a scoped `ChildProcessHandle` with `stdout`, `stderr`, `all` (merged) as byte `Stream`s, and `exitCode` as an Effect waiting for process completion. Exit code is a branded `ExitCode`; compare with `ChildProcessSpawner.ExitCode(0)`. A child killed by a signal has no exit code, so `exitCode` fails with a `PlatformError` there; `handle.exitStatus` returns a structured `ExitStatus` instead — `{ _tag: "Exited", code }` or `{ _tag: "Signaled", signal }` — for code that must tell a crash from a normal non-zero exit.
+
+**Migration:** `ChildProcessHandle` has a required `exitStatus` member, so a custom spawner that builds handles with `ChildProcessSpawner.makeHandle` (or a hand-written handle in a test double) must supply it.
 
 The collecting helpers never deadlock on an unread pipe: `exitCode` reads and discards stdout and stderr until the process exits, and `string`, `lines`, `streamString`, and `streamLines` discard stderr unless `includeStderr` is set. A failure while reading that output (for example from an output `Sink`) fails the helper. Output sinks configured for `stdout`, `stderr`, or output `additionalFds` only receive data while the matching handle stream is consumed.
 
 Platform implementations: `NodeServices.layer` includes `NodeChildProcessSpawner.layer`; Bun uses `BunServices.layer`.
 
-**Termination waits, and only `forceKillAfter` bounds it.** On Node and Bun, closing the scope around `spawn` (or calling `handle.kill(options?)`) signals the child's whole *process group* with `killSignal` (default `SIGTERM`), then waits for the leader to exit and up to one more second for descendants to disappear. Nothing escalates by default, so a child that ignores `SIGTERM` holds the scope — and therefore your shutdown — open until it exits by itself (probed: a `trap '' TERM; sleep 4` child delayed release by the remaining four seconds). Set `forceKillAfter` on the command (or pass it to `kill`) to send `SIGKILL` to the group at that deadline; the probe then released in 300 ms. The waits use native timers rather than the Effect `Clock`, so they elapse under `TestClock` without `adjust`. The Node and Bun spawners also clean up the group when the leader has already exited, successfully or by a signal, before the scope closes: a grandchild the command left running in the background (`sh -c 'sleep 47 & exit 0'` in the probe) is gone once the scope closes. That cleanup targets a numeric process-group ID, so if the group disappears and the operating system reuses its ID first, an unrelated group can be signalled. On Windows the tree is ended with `taskkill /T /F` and only the leader is awaited; the Deno adapter differs again (see [Platform packages](#platform-packages)).
+**Spawning from a large Node process.** On some Node.js builds on Linux, spawning from a process that holds a lot of memory outside the JavaScript heap (large `Buffer`s, say) stalls the event loop. `NodeChildProcessSpawner.layerProxyProcess(options?)` (from `@effect/platform-node`) provides a `ChildProcessSpawner` that sends each spawn request to a small long-lived proxy process; piped stdio still connects directly to your process over Unix sockets, and signals go straight to the command. Building the layer starts the proxy and fails with `PlatformError` if it cannot start, does not answer within `responseTimeout` (10 seconds), or runs on Windows, so fall back with `Layer.catch(() => NodeChildProcessSpawner.layer)`. Measure a direct spawn on the deployed build before switching. Each call creates its own proxy, so keep the layer in one constant; build it after the process has changed user or group IDs and before it has grown large. It also provides `NodeChildProcessSpawner.ProxyProcess`, whose `currentPid` reports the proxy's process ID. A packaged or single-executable application dispatches a private subcommand to `NodeChildProcessProxy.run` from its entry point and passes that subcommand in the layer's `args`. If the proxy dies, its commands keep running but their `exitCode` and `isRunning` fail, because their exit can no longer be observed.
+
+**Termination waits, and only `forceKillAfter` bounds it.** On Node and Bun, closing the scope around `spawn` (or calling `handle.kill(options?)`) signals the child's whole *process group* with `killSignal` (default `SIGTERM`) — or only the child itself when the command sets `detached: false` — then waits for the leader to exit and up to one more second for descendants to disappear. Nothing escalates by default, so a child that ignores `SIGTERM` holds the scope — and therefore your shutdown — open until it exits by itself (probed: a `trap '' TERM; sleep 4` child delayed release by the remaining four seconds). Set `forceKillAfter` on the command (or pass it to `kill`) to send `SIGKILL` to the group at that deadline; the probe then released in 300 ms. The waits use native timers rather than the Effect `Clock`, so they elapse under `TestClock` without `adjust`. The Node and Bun spawners also clean up the group when the leader has already exited, successfully or by a signal, before the scope closes: a grandchild the command left running in the background (`sh -c 'sleep 47 & exit 0'` in the probe) is gone once the scope closes. That cleanup targets a numeric process-group ID, so if the group disappears and the operating system reuses its ID first, an unrelated group can be signalled. A child released with `handle.unref` is no longer owned by the scope: neither it nor its group is signalled when the scope closes or when it exits non-zero, until you run the `Reref` effect `unref` returned. On Windows the tree is ended with `taskkill /T /F` and only the leader is awaited; the Deno adapter differs again (see [Platform packages](#platform-packages)).
 
 ```ts
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
@@ -813,7 +958,7 @@ program.pipe(
 
 The Deno host package (Deno 2.9.3+) covers FileSystem, Path, `DenoCrypto`, Stdio, Terminal, child processes, HTTP client/server, sockets, workers, `DenoRedis` (unstable, same caveat as `NodeRedis`/`BunRedis`), multipart parsing, key-value storage, and cluster HTTP/socket adapters. `DenoServices.layer` is the standard aggregate (ChildProcessSpawner, FileSystem, Path, Stdio, Terminal); crypto and specialized HTTP/socket/worker layers remain explicit. `DenoRuntime.runMain` installs structured SIGINT/SIGTERM interruption and teardown.
 
-The Deno child-process adapter has narrower process-control semantics than Node: commands using `detached` or `additionalFds` fail as unsupported, and killing a handle terminates only the direct child, not its descendants. Design process-tree cleanup explicitly when Deno is a deployment target.
+The Deno child-process adapter has narrower process-control semantics than Node: commands using `detached`, `additionalFds`, or a numeric file descriptor for a standard stream fail with `BadArgument`, and killing a handle terminates only the direct child, not its descendants. Design process-tree cleanup explicitly when Deno is a deployment target.
 
 ```ts
 import { DenoRuntime, DenoServices } from "@effect/platform-deno"
@@ -832,7 +977,7 @@ program.pipe(
 
 **@effect/platform-cloudflare** — package
 
-Experimental (every module is tagged `@stability experimental`, and its APIs may change in patch releases). It is not a general Workers host adapter with `FileSystem` or `runMain`: it runs [Effect Cluster on Cloudflare Durable Objects](../systems/cluster-sharding#running-on-cloudflare-durable-objects), giving each entity id, workflow execution, durable queue, and singleton its own SQLite-backed Durable Object. The root import exposes five modules:
+Experimental (every module is tagged `@stability experimental`, and its APIs may change in patch releases). It is not a general Workers host adapter with `FileSystem` or `runMain`: it runs [Effect Cluster on Cloudflare Durable Objects](../systems/cluster-sharding#running-on-cloudflare-durable-objects), giving each entity id, workflow execution, durable queue, and singleton its own SQLite-backed Durable Object, and it records Effect spans in the Workers trace. The root import exposes six modules:
 
 | Module | Role |
 | --- | --- |
@@ -841,8 +986,9 @@ Experimental (every module is tagged `@stability experimental`, and its APIs may
 | `CloudflareWorkflowEngine` | The `WorkflowEngine` on the workflow namespace alone; it sets `DurableClock.InMemoryThreshold` to zero, so a `DurableClock.sleep` without an explicit `inMemoryThreshold` always schedules a durable timer. |
 | `CloudflarePersistedQueue` | The `PersistedQueueFactory` on the queue namespace alone; `PersistedQueue.layerCleanup` is unsupported. |
 | `CloudflareDurableObjectPrograms` | Class-independent programs behind those classes, for frameworks that create their own Durable Object classes. |
+| `CloudflareTracer` | `layer` installs an Effect `Tracer` that records spans in the trace Cloudflare already collects for each invocation, through the Workers `tracing` API, so `fetch` and binding spans nest under the Effect span that made them and Cloudflare exports the trace to the account's OpenTelemetry destinations — no exporter or flush. Needs traces enabled in the Wrangler configuration, a workerd with `tracing.withActiveSpan`, and `AsyncLocalStorage` (`nodejs_compat` or a recent compatibility date); building the layer throws without the latter. Cloudflare picks each span's parent from the async context, so `root: true` and remote parents still nest under the active Cloudflare span; span events are dropped; a span outliving its invocation (a `Layer.span` in a module-level runtime) stops recording. Use `Otlp.layer` with `FetchHttpClient` instead to send a separate trace to your own endpoint. |
 
-`AlchemyCloudflareCluster` is a subpath-only import (`@effect/platform-cloudflare/AlchemyCloudflareCluster`) behind the optional `@alchemy.run/cloudflare` peer (`>=2.0.0-beta.85 <3`); `make` registers the classes and bindings from inside an Alchemy `Cloudflare.Worker` program, so there is no `wrangler.jsonc`, class re-export, or initializer. Workers' types such as `DurableObjectNamespace` come from `@cloudflare/workers-types`, a dependency of the package. The Durable Object classes accept calls only through same-Worker bindings; never route public traffic to them.
+`AlchemyCloudflareCluster` is a subpath-only import (`@effect/platform-cloudflare/AlchemyCloudflareCluster`) behind the optional `@alchemy.run/cloudflare` peer (`>=2.0.0-beta.85 <3`); `make` registers the classes and bindings from inside an Alchemy `Cloudflare.Worker` program, so there is no `wrangler.jsonc`, class re-export, or initializer; its `jurisdiction` option (for example `"eu"`) restricts all four cluster Durable Object bindings to a Cloudflare jurisdiction for new objects (existing objects are not migrated). Workers' types such as `DurableObjectNamespace` come from `@cloudflare/workers-types`, a dependency of the package. The Durable Object classes accept calls only through same-Worker bindings; never route public traffic to them.
 
 **@effect/platform-node-shared** — package
 
@@ -875,16 +1021,16 @@ A platform Layer says *how* a capability is implemented. The host decides someth
 | Host | Runner and owner | What the host guarantees | What it cannot promise |
 | --- | --- | --- | --- |
 | Node / Bun / Deno process | `NodeRuntime.runMain`, `BunRuntime.runMain`, `DenoRuntime.runMain` once at the root; the launched Layer's scope owns everything | SIGINT and SIGTERM interrupt the main fiber; finalizers run; the process exits after teardown with `0`, `130` (interrupt-only), the largest `Runtime.InterruptExitCode` when every interruption carries one, or the error's exit code | Surviving SIGKILL or an expired grace period; signal delivery when another process is PID 1 in the container; identical signal behavior on Windows — verify on the target |
-| Web-standard handler (serverless, edge) | `HttpRouter.toWebHandler` or `HttpEffect.toWebHandlerLayer` returns `{ handler, dispose }`; module scope owns the Layer, each request owns its own scope | The Layer is built eagerly; each request's scope closes once its response body has finished; `request.signal` interrupts the request fiber | That `dispose` is ever awaited, that the isolate is reused, or that work continues after the response. A Fetch-shaped API is not Node: no `node:*` modules unless the platform says so |
+| Web-standard handler (serverless, edge) | `HttpRouter.toWebHandler` or `HttpEffect.toWebHandlerLayer` returns `{ handler, ready, dispose }` (await `ready()` to surface a build error before accepting requests); module scope owns the Layer, each request owns its own scope | The Layer is built eagerly; each request's scope closes once its response body has finished; `request.signal` interrupts the request fiber | That `dispose` is ever awaited, that the isolate is reused, or that work continues after the response. A Fetch-shaped API is not Node: no `node:*` modules unless the platform says so |
 | Foreign framework callback (Express, Hono, UI, plugin API) | One `ManagedRuntime`, created at boot and disposed by the host's shutdown hook | One shared Layer graph; idempotent `dispose()` | Cancellation and drain — nothing happens unless you forward the host's `AbortSignal` and stop admission yourself |
 | Browser page | `BrowserRuntime.runMain` | A non-persisted `pagehide` interrupts the main fiber | Completion of asynchronous finalizers or network flushes during teardown |
-| Worker thread or IPC child | The parent's scope around `Worker.run`; worker side runs a `WorkerRunner` with its platform Layer | Node and Bun: close message, five-second grace, then `terminate()` | Worker-side cleanup that needs longer than the grace; termination of a browser worker (the adapter only asks it to close) |
+| Worker thread or IPC child | The parent's scope around `Worker.run`; worker side runs a `WorkerRunner` with its platform Layer | Node and Bun: close message, a `Worker.CloseTimeout` grace (five seconds by default), then `terminate()` | Worker-side cleanup that needs longer than the grace; termination of a browser worker (the adapter only asks it to close) |
 | CLI | `Command.run` handed to the platform `runMain` | Same as a process; Ctrl+C inside a prompt is a typed `QuitError` | — |
 | Test | The scope of `it.effect` / `it.layer` | Scope closes at the end of the test; time is virtual | Anything about real signals, ports, files, or bundling — fakes do not exercise them |
 
 - **Same program, different owner.** Business code is identical in every row; only the outermost line and the platform Layer change. If a module has to know which row it runs in, a platform import has leaked inward.
 - **Server-side rendering is two hosts.** The server request and the hydrated page have separate scopes and runtimes: serialize validated data across that seam, never a service, fiber, `Scope`, or runtime.
-- **Edge isolates may forbid timers at module scope.** The default scheduler falls back to a microtask when setting a timer throws (Cloudflare Workers' global scope), so an Effect run at module load does not crash there. A module-level `ManagedRuntime` amortizes acquisition across invocations of a reused isolate, but it must not capture request data and must not assume disposal runs.
+- **Edge isolates may forbid timers at module scope.** The default scheduler falls back to a microtask when setting a timer throws (Cloudflare Workers' global scope), so an Effect run at module load does not crash there. A module-level `ManagedRuntime` amortizes acquisition across invocations of a reused isolate, but it must not capture request data and must not assume disposal runs. A fiber whose captured async context belongs to a request that has already ended resumes without that context rather than staying suspended.
 - **Platform-specific defaults follow the host.** `Logger.consolePretty()` detects TTY versus browser rendering; pin one with `Logger.consolePrettyTty` or `Logger.consolePrettyBrowser`. `Logger.toFile` writes through the `FileSystem` service, so it needs a platform Layer in scope (both in [Observability](../operations/observability#logger)).
 - **An intentional shutdown can pick its exit code.** `runMain` reports `130` for an interrupt because it assumes someone outside stopped the program. When your own code ends the program by interrupting the main fiber (a stdio server whose input closed, say), interrupt it with `Fiber.interruptAs(fiber, undefined, Context.make(Runtime.InterruptExitCode, 0))`. `Runtime.defaultTeardown` uses the largest annotated code when every interrupt reason carries one and falls back to `130` as soon as one does not; a cause mixing interrupts with errors still takes the error path. The code is read from the `Cause`, so providing `Runtime.InterruptExitCode` as a service does nothing. RPC and MCP stdio servers use this to exit `0` after stdin closes and pending responses drain.
 
@@ -1000,7 +1146,7 @@ const program = Effect.gen(function*() {
 )
 ```
 
-Use `.add(V2, (from, to) => ...)` to preserve/copy rows while changing stores or indexes. `withTransaction({ tables, mode: "readwrite" })(effect)` aborts writes when the effect fails. Queries provide `equals`, comparison/range operators, `limit`, `offset`, `reverse`, `filter`, `first`, paged `stream`, and reactive variants; mutations expose invalidation. `rebuild` deletes and recreates the database, so data not reintroduced by migrations is lost.
+Use `.add(V2, (from, to) => ...)` to preserve/copy rows while changing stores or indexes. `withTransaction({ tables, mode: "readwrite" })(effect)` aborts writes when the effect fails. Queries provide `equals`, comparison/range operators, `limit`, `offset`, `reverse`, `filter`, `first`, paged `stream`, and reactive variants; mutations expose invalidation. `rebuild` deletes and recreates the database, so data not reintroduced by migrations is lost. An open database closes its connection when another tab or page asks to upgrade the schema (`versionchange`), so the upgrade is not blocked; queries and explicit transactions on that closed connection then fail with a typed `IndexedDbQueryError` (reason `TransactionError`) rather than dying, so a long-lived tab should handle that error by reloading or re-providing the layer.
 
 **Reach for it when** a browser application needs local, typed, queryable state with deliberate migrations and transactions. For simple keys, use `BrowserKeyValueStore`; for generic persistence, `BrowserPersistence.layerIndexedDb` is a separate, simpler store that talks to the raw `indexedDB` API directly rather than building on these typed modules.
 
@@ -1013,7 +1159,9 @@ Use `.add(V2, (from, to) => ...)` to preserve/copy rows while changing stores or
 | `Geolocation` | Current position and a scoped `watchPosition` stream with typed permission/timeout failures. |
 | `BrowserStream` | Typed `window` and `document` event streams with automatic listener cleanup. |
 | `BrowserHttpClient` | Portable Fetch layer plus an XHR escape hatch and array-buffer response mode. |
-| `BrowserKeyValueStore` | LocalStorage, SessionStorage, or IndexedDB-backed key/value layers. |
-| `BrowserPersistence` | The unstable Persistence abstraction backed by IndexedDB, including TTL behavior. |
+| `BrowserKeyValueStore` | LocalStorage, SessionStorage, or IndexedDB-backed key/value layers. Building `layerIndexedDb` fails with `KeyValueStoreError` when IndexedDB cannot be opened. |
+| `BrowserPersistence` | The unstable Persistence abstraction backed by IndexedDB, including TTL behavior. `layerIndexedDb` and `layerBackingIndexedDb` fail with `PersistenceError` when IndexedDB cannot be opened; connections close on `versionchange`, and a failed `setMany` batch is rolled back. See [Persistence](../tooling/persistence#backing-layers). |
+
+**Migration:** the error channel of `BrowserPersistence.layerIndexedDb` and `layerBackingIndexedDb` changed from `never` to `PersistenceError`, and that of `BrowserKeyValueStore.layerIndexedDb` from `never` to `KeyValueStoreError`. Handle or `Layer.orDie` the failure where these layers are provided, for example to fall back to an in-memory store in private browsing.
 
 > **Tip:** Browser APIs remain ordinary services and layers. At portable test boundaries, `FileSystem.layerNoop`, `Stdio.layerTest`, and a seeded `SecureRandom.make(...)` or `Layer.mock` crypto service ([Cryptography](./cryptography)) avoid reaching host globals.

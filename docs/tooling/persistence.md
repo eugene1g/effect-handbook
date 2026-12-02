@@ -90,7 +90,9 @@ const TestLayer = KeyValueStore.layerMemory  // in-process, volatile
 - **layerFileSystem(dir)** — One file per key under `dir` (keys are percent-encoded into file names, so they are only guaranteed distinct on a case-sensitive file system). Needs the `FileSystem` + `Path` services, supplied by a host layer such as `NodeServices.layer` from `@effect/platform-node`. `clear` removes the directory recursively — never point it at a directory shared with other data; [`UserDirectories`](#userdirectories) resolves a per-application directory for it. `remove` of a key that does not exist succeeds, as on the other backends.
 - **layerSql(options?)** — SQL table (default: `effect_key_value_store`). Works with any `SqlClient` dialect; `clearPrefix` matches the prefix exactly (case-sensitively) on every dialect.
 - **layerStorage(evaluate)** — Wraps a lazily-evaluated `Storage`-shaped object (browser `localStorage`, etc.).
-- **Browser layers** — `BrowserKeyValueStore.layerLocalStorage`, `layerSessionStorage`, and `layerIndexedDb(options?)` from `@effect/platform-browser`. The IndexedDB layer needs the `IndexedDb` service and is the asynchronous alternative to the synchronous Web Storage layers; IndexedDB can be unavailable in private or restricted browsing contexts.
+- **Browser layers** — `BrowserKeyValueStore.layerLocalStorage`, `layerSessionStorage`, and `layerIndexedDb(options?)` from `@effect/platform-browser`. The IndexedDB layer needs the `IndexedDb` service and is the asynchronous alternative to the synchronous Web Storage layers; IndexedDB can be unavailable in private or restricted browsing contexts, so building the layer can fail with `KeyValueStoreError` (its error channel) when the database cannot be opened — handle it, for example by falling back to `layerMemory`, rather than letting the app die.
+
+String values round-trip byte for byte: the file-system and SQL backends keep a leading U+FEFF (byte-order mark) in a stored string rather than stripping it on read.
 
 Every built-in layer implements `keys` and `clearPrefix` natively. A custom store built with `KeyValueStore.make` or `makeStringOnly` must supply `keys`; if it omits `clearPrefix`, the derived one lists `keys` and removes the matches one at a time, which is neither atomic nor cheap on a large store.
 
@@ -215,12 +217,15 @@ const layers = Persistence.layerMemory
 | `Persistence.layerSql` | One shared `effect_persistence` table, rows partitioned by store id | `SqlClient` |
 | `Persistence.layerSqlMultiTable` | One table per store id, named `effect_persistence_<storeId>` | `SqlClient` |
 | `Persistence.layerRedis` | Redis keys `<storeId>:<key>` with native expiry | `Redis.Redis` |
+| `BrowserPersistence.layerIndexedDb` (`@effect/platform-browser`) | One IndexedDB object store keyed by store id and key (database `effect_persistence` by default); TTL checked on read | — (builds can fail with `PersistenceError`) |
 
 - **Stores are isolated namespaces.** On the `KeyValueStore` and Redis backings every entry lives under `<storeId>:<key>`, with `%` and `:` in the store id percent-encoded (`my:store` becomes `my%3Astore:`), so two stores can never map different keys to the same backing key, and `store.clear` removes only that store's entries (through `KeyValueStore.clearPrefix`, or a Redis `KEYS` match on the namespace). `layerSql` keeps the store id in its own column. `layerSqlMultiTable` puts the store id into a table name without encoding: avoid dots, case-only differences, and ids long enough to hit the database's identifier limit (PostgreSQL truncates at 63 bytes), because colliding names share — and clear — each other's entries. Prefer `layerSql` for arbitrary store ids.
 - **The TTL function decides whether anything is stored.** Omitting `timeToLive` keeps entries forever; returning a zero or negative duration for an `Exit` skips the write entirely, which is how you keep failures out of the store.
 - **Stored bytes are a compatibility contract.** The `storeId`, the primary key, and the success / error schemas together define what a later release must still be able to read. After an incompatible schema change, `store.get` fails with `SchemaError` for the old entry instead of reporting a miss (`PersistedCache` treats that as a miss; see below). Version the `storeId` (or the key) when the shape changes, and never build keys by concatenating ambiguous user strings.
 
 > **Migration:** the `<storeId>:<key>` layout replaced the 4.0 layout, and old entries are **not migrated or removed**. On `layerKvs` / `layerBackingKvs` every entry written by 4.0 (keyed `<storeId><key>`, with no separator) becomes unreachable: cached results are recomputed, and `Chat.layerPersisted` on a `KeyValueStore` backing loses its stored chat histories. On `layerRedis` / `layerBackingRedis` keys are unchanged unless the store id contains `%` or `:`; entries for those store ids become unreachable. Plan the cold start, and delete the orphaned keys yourself if the space matters.
+
+> **Migration:** `BrowserPersistence.layerIndexedDb` and `layerBackingIndexedDb` have `PersistenceError` in their error channel: a database that cannot be opened is now a typed build failure instead of a defect. Code that annotated these layers with `never` errors must handle or widen the error. Connections close on `versionchange` so another tab can upgrade the database, and a failed `setMany` batch is rolled back.
 
 > **Security note:** the SQL-backed stores bind `getMany` keys as query parameters rather than splicing them into the statement text. Keys come from `PrimaryKey.value(request)`, so this holds even when untrusted input reaches a `Persistable` primary key (including through `PersistedCache` or `RequestResolver.persisted`).
 
@@ -429,7 +434,8 @@ const layers = Layer.mergeAll(
 ).pipe(Layer.provide(StoreLayer))
 // Production stores:
 // PersistedQueue.layerStoreRedis(redisConfig)
-// PersistedQueue.layerStoreSql(sqlConfig)
+// PersistedQueue.layerStoreSql(sqlConfig)     — migrates on startup
+// PersistedQueue.layerStorageSql(sqlConfig)   — no migrations; run layerMigrationsSql at deploy
 ```
 
 > **Tip:** Pass a custom `id` to `queue.offer(value, { id })` and the queue will silently skip re-enqueueing if that id is already present. This gives idempotent producers — safe to call on retry without double-queueing. De-duplication **outlives completion** by default (`deduplicate: "untilRemoved"`): the id keeps suppressing duplicates until `layerCleanup` removes the completed element (`timeToLive`, default 30 days), so size that window to your longest producer replay.
@@ -441,7 +447,27 @@ const layers = Layer.mergeAll(
 
 Use `queue.offer(value, { delay: "5 minutes" })` to postpone **first delivery**, independently of the retry schedule and without counting an attempt. The memory, Redis, and SQL stores support this option; a finite positive delay enqueues now but makes the item claimable later. Delivery can lag visibility by the store's polling interval. SQL measures offer and retry delays with the database clock and rounds them up to whole seconds, so an item is never claimable early (MySQL, which stores whole-second timestamps, adds one more second); Redis depends on agreement between producer and worker clocks. Zero, negative, and omitted delays enqueue immediately. An infinite delay stores **nothing**, not even a deduplication record, although the offer returns its ID. An existing custom ID is still deduplicated, not rescheduled by a repeated offer.
 
-`PersistedQueue.layerCleanup` deletes completed elements after `timeToLive`. Failed elements are the dead-letter record and are kept **forever** unless you set `failedTimeToLive` — monitor and drain them deliberately. The SQL store creates and upgrades its tables through versioned migrations.
+`PersistedQueue.layerCleanup` deletes completed elements after `timeToLive`. Failed elements are the dead-letter record and are kept **forever** unless you set `failedTimeToLive` — monitor and drain them deliberately.
+
+**SQL schema migrations can run separately from workers.** `layerStoreSql` / `makeStoreSql` apply the queue's versioned migrations (history in `<tableName>_migrations`, table `effect_queue` by default) every time the store starts, so the worker's database role needs DDL privileges, and on PostgreSQL each start takes an `ACCESS EXCLUSIVE` lock on the history table even when nothing is pending. To keep DDL out of the worker, run `PersistedQueue.layerMigrationsSql({ tableName? })` once during deployment with a schema-owner connection (or hand `PersistedQueue.migrationsSql({ tableName? })` to your own `Migrator` with the same history table), then start workers with `layerStorageSql` / `makeStorageSql`. Those take the same `tableName`, `pollInterval`, `lockRefreshInterval`, and `lockExpiration` options but neither migrate nor check the schema; the worker needs only `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on the queue table (plus `USAGE` on its sequence on PostgreSQL). Migration errors in either migrating layer are defects.
+
+```ts
+import { Layer } from "effect"
+import { PersistedQueue } from "effect/persistence"
+import type { SqlClient } from "effect/sql"
+
+// Deploy step, on a schema-owner connection: apply pending queue migrations and exit.
+export const MigrateQueues = PersistedQueue.layerMigrationsSql()
+
+// Worker processes, on a least-privilege connection: no DDL, no migration lock.
+declare const WorkerSql: Layer.Layer<SqlClient.SqlClient>
+export const WorkerQueues = PersistedQueue.layer.pipe(
+  Layer.provide(PersistedQueue.layerStorageSql()),
+  Layer.provide(WorkerSql)
+)
+```
+
+A `layerStorageSql` worker builds without touching the schema, so a missing or outdated table is not detected at startup — only by the first queue query — and the deploy step must finish before the rollout.
 
 A custom `PersistedQueueStore` receives each offer's `deduplicate` mode (`undefined` means `"untilRemoved"`), and must store an `"untilExecuted"` re-offer of a completed or failed id as a new element after earlier offers, atomically with respect to concurrent offers of that id. When a take scope fails, check `PersistedQueue.isDeadLetterCause(cause)`: it is `true` when the queue could not decode the stored payload, and the store must then mark the element failed at once, whatever attempts remain.
 

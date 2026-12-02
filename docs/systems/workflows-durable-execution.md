@@ -83,7 +83,7 @@ declare const writeSalary: (
 ) => Effect.Effect<void>
 ```
 
-> **Tip:** `Workflow.withCompensation(effect, (value, cause) => cleanup)` registers a saga-style rollback that runs only if the *whole* workflow fails. `Workflow.addFinalizer` provides unconditional cleanup. Compensation applies to top-level effects in the body, not steps nested inside an Activity. Two annotations change failure handling — attach them with `workflow.annotate(...)`: `Workflow.CaptureDefects` (default `true`: a defect becomes the run's recorded failure instead of crashing the attempt) and `Workflow.SuspendOnFailure` (default `false`: when `true`, any failure parks the run as `Suspended` so an operator can fix the cause and call `workflow.resume(executionId)`).
+> **Tip:** `Workflow.withCompensation(effect, (value, cause) => cleanup)` registers a saga-style rollback that runs only if the *whole* workflow fails. `Workflow.addFinalizer` provides unconditional cleanup. Compensation applies to top-level effects in the body, not steps nested inside an Activity. Two annotations change failure handling — attach them with `workflow.annotate(...)`: `Workflow.CaptureDefects` (default `true`: a defect becomes the run's recorded failure instead of crashing the attempt; a defect thrown by a compensation or `addFinalizer` callback while the execution completes is combined into that terminal `Complete` result too) and `Workflow.SuspendOnFailure` (default `false`: when `true`, any failure parks the run as `Suspended` so an operator can fix the cause and call `workflow.resume(executionId)`).
 
 ### Finalizers, compensation, and cancellation
 
@@ -145,19 +145,20 @@ declare const openAuditSocket: (
 
 - **Never release a process-local resource from `addFinalizer`.** If the owner is lost the finalizer is skipped here, and when it eventually runs it may be on another machine.
 - **Compensation is not an atomic rollback.** It is an ordinary effect that can fail, be interrupted, or run more than once; make it idempotent and record its own outcome.
-- **Registration happens on every pass through the body.** `addFinalizer`, `withCompensation`, and scope finalizers are registered by running code, and the body runs again after each suspension. Each replay starts with a fresh workflow scope in both engines, so only the **final** run's compensations run. An `addFinalizer` callback registered in a run that later suspended still runs once when the execution finishes, but it observes `Exit.void`, not the execution's final exit — so a workflow that suspends once and then fails runs its compensation once and its `addFinalizer` callback twice (once with the failure, once with a success exit). Make finalizers idempotent and decide from the exit only in the final run's registration. Compensation still remains at-least-once across crashes.
+- **Registration happens on every pass through the body.** `addFinalizer`, `withCompensation`, and scope finalizers are registered by running code, and the body runs again after each suspension. In both engines a replay that follows a run which registered finalizers starts with a fresh workflow scope, so only the **final** run's compensations run; a run that registered nothing hands its still-empty scope to the next replay, so long-suspending executions do not accumulate one scope per replay. An `addFinalizer` callback registered in a run that later suspended still runs once when the execution finishes, but it observes `Exit.void`, not the execution's final exit — so a workflow that suspends once and then fails runs its compensation once and its `addFinalizer` callback twice (once with the failure, once with a success exit). Make finalizers idempotent and decide from the exit only in the final run's registration. Compensation still remains at-least-once across crashes.
 - **`interruptUnsafe` during a running activity compensates once.** A completed step's compensation is not run a second time; in `WorkflowEngine.layerMemory`, `interruptUnsafe` completes running and suspended workflows with an interrupted exit without needing an external wake, and an interrupt sent while a cluster run is still saving its `Suspended` reply is not lost.
 - **Safe interruption matches across engines.** In `layerMemory`, a workflow that finishes without suspending completes normally rather than being interrupted and running compensation.
-- **Finalizers wait for the body's cleanup.** `Workflow.intoResult` (which wraps every run) lets the handler's own interruption cleanup finish before workflow finalizers and compensation run, even when the interrupt lands right after startup. In `layerMemory`, resuming an execution whose previous run ended in a defect starts a fresh execution scope, and concurrent wakes set up one run at a time, so `addFinalizer` callbacks are not fired early by a resume.
+- **Finalizers wait for the body's cleanup.** `Workflow.intoResult` (which wraps every run) lets the handler's own interruption cleanup finish before workflow finalizers and compensation run, even when the interrupt lands right after startup. In `layerMemory`, resuming an execution whose previous run ended in a defect starts a fresh execution scope, and concurrent wakes set up one run at a time, so `addFinalizer` callbacks are not fired early by a resume. Nor does a durable timer or deferred that completes while another step is still running end the workflow scope early: finalizers run only when the execution actually completes.
 - **An interrupted child surfaces as a defect in the parent.** When a child workflow that the parent awaits is interrupted, the parent's `child.execute(...)` dies with a defect (`<Child>.execute: execution "<id>" was interrupted`) instead of being interrupted, so the parent can recover with `Effect.catchDefect` or `Effect.exit` and complete; with `ClusterWorkflowEngine` the interrupt also wakes a suspended parent.
+- **A workflow cannot await its own execution.** Calling `execute` without `discard` for the current workflow and payload (same execution id) from inside its body dies with a defect (`<Tag>.execute: execution "<id>" cannot await itself`) instead of hanging.
 - **An `Effect.onExit` in the body cannot observe a workflow interrupt.** Interruption is deposited through the engine; use `addFinalizer` when terminal-state logic must see it.
 - **Cancellation is not rollback.** Distinguish five events and decide the state and side effects of each: the *caller stops waiting* (the run continues); the run *receives an interrupt* via `workflow.interrupt(id)` (terminal, finalizers and compensation run); the run *suspends* on a clock, deferred, queue, or child (nothing is lost, no cleanup runs); the *owner is lost* and the attempt is abandoned (replay elsewhere); and *cancel races completion* (whichever is recorded first wins, so the canceller must read the final status rather than assume).
 
 ### Detached children and failure-suspended recovery
 
-`child.execute(payload, { discard: true })` returns the execution id without waiting, but the child remains linked: its completion wakes the parent and parent interruption interrupts it. Opt into `{ discard: true, detached: true }` only for deliberately independent work. A detached child neither wakes its parent on completion nor gets interrupted with it; the cluster engine still records the parent for observability. **Do not later await that detached execution from a workflow**: executing the same payload joins it, but its completion will not wake the awaiting parent. Detachment is available only with `discard: true`, not as a generic background-fiber switch.
+`child.execute(payload, { discard: true })` returns the execution id without waiting, but the child remains linked: its completion wakes the parent and parent interruption interrupts it. Opt into `{ discard: true, detached: true }` only for deliberately independent work. A detached call registers neither a completion wake nor interruption linkage for its caller; the cluster engine still records the parent for observability. Detachment belongs to the call, not to the execution: a later non-detached `execute` of the same payload — from the same parent or another workflow — joins the running execution and does register its caller for a completion wake. Several parents may await one shared child execution; all of them are woken when it completes, in `WorkflowEngine.layerMemory`, `ClusterWorkflowEngine`, and the Cloudflare engine alike. Detachment is available only with `discard: true`, not as a generic background-fiber switch.
 
-`Workflow.SuspendOnFailure` is an operator-recovery boundary, not a retry schedule. An execution's own failure suspension carries `Workflow.Suspended.failed: true` and does not retry the failed activity until explicitly resumed. Interrupting that execution completes it as interrupted without re-running the failed activity; inherited child failures do not set the parent's `failed` marker. Ordinary durable waits still resume automatically when their dependency completes.
+`Workflow.SuspendOnFailure` is an operator-recovery boundary, not a retry schedule; to retry automatically, wrap the activity in [`Activity.retry`](#durable-retry-schedules), whose policy sees failures before the run suspends. An execution's own failure suspension carries `Workflow.Suspended.failed: true` and does not retry the failed activity until explicitly resumed. Interrupting that execution completes it as interrupted without re-running the failed activity; inherited child failures do not set the parent's `failed` marker. Ordinary durable waits still resume automatically when their dependency completes.
 
 `WorkflowEngine.execute` wakes waiting callers promptly when a final result is available; another suspension does not spend a `suspendedRetrySchedule` step. In `ClusterWorkflowEngine`, early wakes apply only to callers on the execution's owning runner; remote callers still depend on that schedule. Losing `DurableDeferred.raceAll` branches release their durable waits, so a late losing clock/deferred completion does not replay the continuing workflow. On replay under a new cluster owner, a deferred completion that is stored but not yet processed is read from the unprocessed request, so `raceAll` picks the same winner. If shutdown interrupts an activity inside a `raceAll` whose other branches are parked, the run replays on the next runner instead of being stored as `Suspended` forever. A child workflow waking its still-running parent during a forced shard release no longer stalls the release; the parent resumes under the next owner. Include parallel activity suspension plus deferred completion in recovery tests: callbacks must not lose their wake while another activity is running.
 
@@ -195,7 +196,8 @@ const PostSalaryChange = Effect.gen(function*() {
   yield* Effect.log(`writing salary change to HRIS, attempt ${attempt}`)
   return yield* callHrisApi(idempotencyKey)
 }).pipe(
-  // Activity.retry bumps CurrentAttempt on each attempt; same options as Effect.retry minus `schedule`.
+  // Activity.retry bumps CurrentAttempt on each attempt. Without `schedule`, attempts
+  // follow each other immediately inside this one activity run.
   Activity.retry({ times: 5 })
 )
 
@@ -217,11 +219,53 @@ Under `ClusterWorkflowEngine`, resetting an activity's underlying cluster reques
 
 **Scope the idempotency key to the logical operation.** `Activity.idempotencyKey(name)` hashes the execution id and the name, so every retry and every replay of that activity sends the *same* token — right when all attempts are one logical operation, such as one payroll write. Pass `{ includeAttempt: true }` only when each attempt is meant to create a distinct external resource. Never mint a fresh random key inside the activity: a replay would produce a different one and defeat the dedup.
 
-**Child workflows started from an activity.** An activity may execute child workflows, including several in parallel (`Effect.all([...], { concurrency })`). All children are dispatched before the parent suspends, the activity's resources are released while it waits durably, and the parent resumes when the children complete — including when they complete while the parent is still cleaning up. (Suspension waits for running activities to finish or suspend; an activity whose start was interrupted does not leave that count raised, so it cannot block a later suspension.)
+**Child workflows started from an activity.** An activity may execute child workflows, including several in parallel (`Effect.all([...], { concurrency })`). All children — including `{ discard: true }` starts made beside a sibling that suspends on a durable wait — are dispatched before the parent suspends, the activity's resources are released while it waits durably, and the parent resumes when the children complete — including when they complete while the parent is still cleaning up. (Suspension waits for running activities to finish or suspend; an activity whose start was interrupted does not leave that count raised, so it cannot block a later suspension.)
 
 For SQL-backed workflow storage, an activity can opt into the engine's storage transaction with `.annotate(ClusterSchema.WithTransaction, true)` (the default is `false`). With `SqlMessageStorage`, database effects that use the supplied `SqlClient` then commit with the activity result. This is a backend-specific local transaction boundary: it does not make an external HTTP/API write atomic, so those calls still need an idempotency token or an outbox.
 
 **Reach for it when** a step inside a workflow touches the outside world or is otherwise non-deterministic, and its completed result must be remembered. Design the effect for at-least-once delivery with an idempotency token or transactional boundary.
+
+### Durable retry schedules
+
+`Activity.retry` with a `schedule` retries **across** suspensions instead of inside one run: each failed attempt's time is journaled, and the delay before the next one is a [`DurableClock.sleep`](#durableclock), so an hour-long backoff suspends the workflow rather than pinning a fiber. Apply it to the activity in the workflow body, not inside the activity's `execute`.
+
+```ts
+import { Effect, Schedule, Schema } from "effect"
+import { Activity, Workflow } from "effect/workflow"
+
+class PayrollUnavailable extends Schema.TaggedError<PayrollUnavailable>()("PayrollUnavailable", {}) {}
+
+export const SyncPayroll = Workflow.make("SyncPayroll", {
+  payload: { runId: Schema.String },
+  error: PayrollUnavailable,
+  idempotencyKey: ({ runId }) => runId
+})
+
+export const SyncPayrollLayer = SyncPayroll.toLayer(({ runId }) =>
+  Activity.make({
+    name: "PushPayrollRun",
+    error: PayrollUnavailable,
+    execute: Effect.gen(function*() {
+      const idempotencyKey = yield* Activity.idempotencyKey("PushPayrollRun")
+      yield* pushPayrollRun(runId, idempotencyKey)
+    })
+  }).pipe(
+    // 10 minutes, 20 minutes, ... while the total stays under 6 hours. Long waits suspend.
+    Activity.retry({
+      schedule: Schedule.exponential("10 minutes", 2).pipe(Schedule.upTo({ duration: "6 hours" }))
+    })
+  )
+)
+
+declare const pushPayrollRun: (runId: string, idempotencyKey: string) => Effect.Effect<void, PayrollUnavailable>
+```
+
+- **`name` identifies the retry in the journal.** It defaults to the activity's name when `retry` is applied directly to an `Activity`; for a wrapped or plain effect (for example after `Workflow.withCompensation`) the types require an explicit `name`, unique within the workflow. Renaming it, or changing the schedule of running executions, can end replay early or repeat completed waits.
+- **Replay re-steps the schedule deterministically**: it uses the recorded attempt times (so `upTo` and elapsed-time conditions do not restart) and randomness seeded from the execution id (so jittered delays repeat). Effects inside the schedule — `while`, `until`, taps — run again on every replay; keep them deterministic and read time from the schedule metadata, not `Clock`.
+- **The schedule's input is the typed error**; defects and interruptions are not retried and propagate as they would from `Effect.retry`.
+- With a schedule, the effect requires `WorkflowEngine | WorkflowInstance`, so it only runs inside a workflow.
+
+Under `Workflow.SuspendOnFailure`, failures inside `Activity.retry` (with or without a schedule) go to the retry policy first; only when the policy is exhausted and the error escapes does the workflow suspend, and a later `resume` replays the stored failures rather than re-running them.
 
 ## DurableClock
 

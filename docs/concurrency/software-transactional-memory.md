@@ -136,7 +136,7 @@ const program = Effect.gen(function*() {
 })
 ```
 
-The API is deliberately small — `make`, `makeUnsafe`, `get`, `set`, `update`, `modify`. There is no `updateAndGet` or `getAndSet` as on `Ref`; return whatever you need from `modify`, for example `TxRef.modify(ref, (n) => [n + 1, n + 1])` for the new value.
+The API is deliberately small — `make`, `makeUnsafe`, `get`, `set`, `update`, `modify`. There is no `updateAndGet` or `getAndSet` as on `Ref`; return whatever you need from `modify`, for example `TxRef.modify(ref, (n) => [n + 1, n + 1])` for the new value. `TxRef.isTxRef(u)` narrows an unknown value — a fiber blocked in a retrying transaction is reported to a [Supervisor](../foundations/fibers-scopes-runtimes#supervisor) as waiting on an array of the `TxRef`s it read, which is how every other `Tx*` structure shows up there too.
 
 **Reach for it when** two or more pieces of state must change together and stay mutually consistent under concurrency, or when building custom transactional data structures.
 

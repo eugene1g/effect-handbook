@@ -289,11 +289,17 @@ assert.equal(toml.title, "Merit")
 assert.equal(Object.getPrototypeOf(toml), null)
 assert.equal((toml.database as Record<string, unknown>).enabled, true)
 
-const yaml = Yaml.parse("name: merit\nenabled: true\nports: [3000, 3001]")
-assert.deepEqual(yaml, { name: "merit", enabled: true, ports: [3000, 3001] })
+const yaml = Result.getOrThrow(Yaml.parse("name: merit\nenabled: true\nports: [3000, 3001]\nlegacy: yes"))
+// YAML 1.2 core schema: `yes` is a string, not a boolean.
+assert.deepEqual(yaml, { name: "merit", enabled: true, ports: [3000, 3001], legacy: "yes" })
+const invalidYaml = Yaml.parse("a: 1\n---\nb: 2")
+assert.equal(Result.isFailure(invalidYaml) && invalidYaml.failure._tag, "EncodingError")
+assert.deepEqual(Result.getOrThrow(Yaml.parseAll("a: 1\n---\nb: 2")), [{ a: 1 }, { b: 2 }])
 const invalidToml = Toml.parse("title = ")
 assert.equal(Result.isFailure(invalidToml) && invalidToml.failure._tag, "EncodingError")
-checked("INI, TOML, and YAML parser behavior; Toml.parse returns a Result")
+// TOML 1.1 times without seconds are normalized to `:00`.
+assert.equal(Result.getOrThrow(Toml.parse("at = 13:37")).at, "13:37:00")
+checked("INI, TOML, and YAML parser behavior; Toml.parse and Yaml.parse return a Result")
 
 assert.equal(McpProtocol.v2025_06_18.protocolVersion, "2025-06-18")
 const cliConfig = CliConfig.make({ builtIns: [GlobalFlag.Help] })
@@ -476,7 +482,7 @@ assert.equal(rpcResult.failure.reason.message, "Received empty HTTP response fro
 checked("RpcClientError can occur after sending a request and receiving an HTTP response")
 
 console.log(JSON.stringify({
-  effect: "4.1.4",
+  effect: "4.2.0",
   nodeNativeTypeScript: true,
   checks
 }, null, 2))

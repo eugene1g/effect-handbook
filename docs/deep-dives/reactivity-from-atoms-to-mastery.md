@@ -800,7 +800,7 @@ Hydration.hydrate(clientRegistry, window.__ATOMS__)
 
 For an async atom, the serialization schema must cover the whole `AsyncResult`, not only its success value. Construct it with `AsyncResult.Schema({ success: UserSchema, error: UserErrorSchema })`.
 
-For the codec model behind this boundary, use the handbook's concise [Schema topic](../data/schema), then Effect's release-matched [comprehensive Schema guide](https://github.com/Effect-TS/effect/blob/effect%404.1.4/packages/effect/SCHEMA.md) for the long-form treatment.
+For the codec model behind this boundary, use the handbook's concise [Schema topic](../data/schema), then Effect's release-matched [comprehensive Schema guide](https://github.com/Effect-TS/effect/blob/effect%404.2.0/packages/effect/SCHEMA.md) for the long-form treatment.
 
 `withReactivity` preserves the underlying initial-value target, so a preloaded serializable atom still refreshes the correct source atom.
 
@@ -973,7 +973,7 @@ const profile = RpcClient.query("getProfile", { id: 1 }, {
 const saveProfile = RpcClient.mutation("saveProfile")
 ```
 
-Both services expose the underlying typed client and an atom `.runtime`. Their query options can add static reactivity keys, an idle TTL (or infinite keep-alive), and a stable hydration serialization key. Mutations accept reactivity keys with each write request. A streaming RPC query becomes a writable pull atom, so writing `undefined` requests the next chunk. The query builders preserve serialization and idle-retention metadata when reactivity wrapping is applied; separately, `Atom.withReactivity` preserves the hydration initial-value target.
+Both services expose the underlying typed client and an atom `.runtime`. Their query options can add static reactivity keys, an idle TTL (or infinite keep-alive), a stable hydration serialization key, and a `staleTime`: with it, a fresh result is reused on mount and a stale one is shown while it revalidates in the background, as with `Atom.swr` (HTTP queries and non-streaming RPC queries only; pair it with `timeToLive` so the result survives unmounting). Mutations accept reactivity keys with each write request. A streaming RPC query becomes a writable pull atom, so writing `undefined` requests the next chunk. The query builders preserve serialization and idle-retention metadata when reactivity wrapping is applied; separately, `Atom.withReactivity` preserves the hydration initial-value target.
 
 ### What the typed atoms promise about results and errors
 

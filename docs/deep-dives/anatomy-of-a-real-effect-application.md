@@ -393,7 +393,7 @@ On abort, the Promise returned by `runPromise` rejects, which is why this handle
 
 ### A Web-standard handler
 
-For serverless and edge hosts, prefer the HTTP adapter's layer-backed Web handler. Retain and call its `dispose` function; it owns the constructed Layer graph. An `HttpRouter`-based entrypoint builds its own router inside a layer memo map forked just for that entrypoint, so a shared stateful service — a connection pool, a cache — must be provided outside the entrypoint and passed in, not assembled inside it; otherwise each entrypoint silently gets its own instance. The detailed choices live in [HTTP Server](../interfaces/http-server#httpeffect).
+For serverless and edge hosts, prefer the HTTP adapter's layer-backed Web handler. Retain and call its `dispose` function; it owns the constructed Layer graph. An `HttpRouter`-based entrypoint builds its own router inside a layer memo map forked just for that entrypoint, so a shared stateful service — a connection pool, a cache — must be provided outside the entrypoint and passed in, not assembled inside it; otherwise each entrypoint silently gets its own instance. A sub-application mounted with `HttpRouter.toHttpEffect` is isolated the same way: it builds a router of its own, and its routes and middleware are reachable only through the handler it returns, never registered on the enclosing server's router. The detailed choices live in [HTTP Server](../interfaces/http-server#httpeffect).
 
 ## A runnable vertical slice
 

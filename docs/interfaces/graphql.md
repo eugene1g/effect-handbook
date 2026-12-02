@@ -137,4 +137,4 @@ Commit generated files, exclude them from formatting, and gate drift with `--che
 
 **Reach for it when** consuming an existing schema with many operations, fragments, custom scalars, subscriptions, or aliased batching.
 
-Pinned implementation and examples: [GraphQL source](https://github.com/Effect-TS/effect/tree/effect%404.1.4/packages/effect/src/graphql), [client tests](https://github.com/Effect-TS/effect/tree/effect%404.1.4/packages/effect/test/graphql), and [generator](https://github.com/Effect-TS/effect/tree/effect%404.1.4/packages/tools/graphql-generator).
+Pinned implementation and examples: [GraphQL source](https://github.com/Effect-TS/effect/tree/effect%404.2.0/packages/effect/src/graphql), [client tests](https://github.com/Effect-TS/effect/tree/effect%404.2.0/packages/effect/test/graphql), and [generator](https://github.com/Effect-TS/effect/tree/effect%404.2.0/packages/tools/graphql-generator).

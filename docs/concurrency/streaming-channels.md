@@ -2,7 +2,7 @@
 
 `Stream<A, E, R>` is a pull-based source: the consumer requests the next chunk, the stream computes it (possibly failing with `E`, needing services `R`), emits the chunk, and waits. This pull loop provides automatic back-pressure. `Sink<A, In, L, E, R>` folds chunks into a final answer. `Channel` is the bidirectional primitive both are built from. In practice: live in `Stream` 95% of the time; reach for `Channel` only when authoring a new operator.
 
-> **Official examples:** Effect's release-matched [`ai-docs` Stream examples](https://github.com/Effect-TS/effect/tree/effect%404.1.4/ai-docs/src/03_stream) cover creation, transformation, consumption, and NDJSON encoding.
+> **Official examples:** Effect's release-matched [`ai-docs` Stream examples](https://github.com/Effect-TS/effect/tree/effect%404.2.0/ai-docs/src/03_stream) cover creation, transformation, consumption, and NDJSON encoding.
 >
 > **Official guides:** [Introduction to Streams](https://effect.website/docs/v4/stream/introduction), [Sink introduction](https://effect.website/docs/v4/sink/introduction); section-specific guides are linked where they apply. These track Effect's `main` branch rather than this edition's audited release, so where they differ, this page and the tagged source win.
 
@@ -155,7 +155,7 @@ Official guide: [Creating Streams](https://effect.website/docs/v4/stream/creatin
 | Stop early | `take` / `takeWhile` / `takeUntil` / `takeRight` / `haltWhen` / `interruptWhen` | `takeWhile` stops *before* the first failing element; `takeUntil` *includes* the element that matched unless `{ excludeLast: true }`. `takeRight(n)` must see the end, so it buffers `n` and never emits on an infinite source. `haltWhen(effect)` stops before the next pull; `interruptWhen(effect)` also interrupts the pull in progress. |
 | Batch | `grouped(n)` / `groupedWithin(n, duration)` / `rechunk(n)` | `grouped` flushes only when `n` elements arrived or the stream ended. `groupedWithin` flushes on size **or** elapsed time, whichever is first — the right shape for live feeds. Its window starts with the first element of a batch: idle time before that element is excluded, but silence after a partial batch starts still advances its timer. For schedule-driven aggregation, schedule exhaustion can drain already-pulled leftovers into further batches without more upstream pulls. `rechunk` resizes the internal chunks without changing the element type. |
 | Rate control | `throttle` / `debounce(duration)` / `schedule(schedule)` | `throttle` is a token bucket charged per *chunk* via `cost(chunk)`: `"shape"` delays, `"enforce"` drops the whole over-budget chunk (`rechunk(1)` first for per-element dropping), `burst` raises the bucket to `units + burst`. `debounce` emits only the last value after a quiet period. `schedule` spaces every element by a `Schedule`. |
-| Keyed sub-streams | `groupByKey(f)` / `groupBy` | Emits `[key, Stream]` pairs; consume them with `flatMap(..., { concurrency: "unbounded" })` or a finite bound. Each key owns a queue (`bufferSize`, default 4096 elements); `idleTimeToLive` retires quiet keys, which matters when the key space is large. If a substream consumer stops early, the underlying queue is shut down so the source is not left hanging; when the upstream ends or fails, every open group ends too. |
+| Keyed sub-streams | `groupByKey(f)` / `groupBy` | Emits `[key, Stream]` pairs; consume them with `flatMap(..., { concurrency: "unbounded" })` or a finite bound. Each key owns a queue (`bufferSize`, default 4096 elements); `idleTimeToLive` retires quiet keys — never while values for that key are still being queued — which matters when the key space is large. If a substream consumer stops early, the underlying queue is shut down so the source is not left hanging; when the upstream ends or fails, every open group ends too. |
 | Dedupe | `changes` | Drops consecutive elements that are `Equal.equals`. |
 | Runs of equal keys | `groupAdjacentBy(f)` | Emits `[key, NonEmptyArray]` for each run of consecutive elements whose keys are `Equal.equals`; a later run with the same key is a separate group. It holds only the current run, and when upstream fails the run in progress is emitted before the error. |
 | Text framing | `decodeText` / `splitLines` / `encodeText` | `decodeText` decodes incrementally, so a multi-byte character may straddle chunks; on normal completion an incomplete trailing character becomes U+FFFD (`Channel.decodeText(encoding, { fatal: true })` turns it into a defect instead). `splitLines` accepts `\n`, `\r\n`, and a lone `\r`, and carries an incomplete line to the next pull. |
@@ -313,7 +313,7 @@ Official guide: [Consuming Streams](https://effect.website/docs/v4/stream/consum
 | Goal | Operator | Termination and ordering |
 |---|---|---|
 | One after the other | `concat` / `flatten` (stream of streams) | The right side does not start until the left ends. |
-| Both at once | `merge(that, { haltStrategy })` / `mergeAll({ concurrency, bufferSize })` | Arrival order; each side keeps its own order. **Default `haltStrategy` is `"both"`**: merging a finite stream with an infinite ticker never ends unless you pass `"left"`, `"right"`, or `"either"`. |
+| Both at once | `merge(that, { haltStrategy })` / `mergeAll({ concurrency, bufferSize })` | Both sides start as soon as the merged stream runs — neither waits for the other's first element. Arrival order; each side keeps its own order. **Default `haltStrategy` is `"both"`**: merging a finite stream with an infinite ticker never ends unless you pass `"left"`, `"right"`, or `"either"`. |
 | Pair positionally | `zip` / `zipWith` | Ends with the shorter side, so the faster side is back-pressured to the slower one. |
 | Pair with the latest | `zipLatest` / `zipLatestWith` | Emits when *either* side produces, after both have produced once. "Latest" is tracked per pulled chunk, so only the last element of each chunk is paired. |
 | Pair with neighbors | `zipWithIndex` / `zipWithPrevious` / `zipWithNext` | The neighbor is an `Option`; no manual counter or `mapAccum` needed. |
@@ -856,7 +856,7 @@ const runEvents = payrollRunFeed.pipe(
 
 Decoding limits the pending event to 10 MiB of **string code units** by default, not UTF-8 bytes; set `{ maxEventSize }` on `decode` / `decodeDataSchema` when the protocol needs a different bound, and handle an oversized event as `SseError` with an `EventTooLarge` reason. Line endings may be `\n`, `\r\n`, or `\r`, mixed freely within one stream. Encoding also splits all three forms into separate `data:` lines, so a lone carriage return cannot discard the rest of the payload, and it removes CR and LF from `event` and `id` values (and NUL from `id`), so a caller-supplied event name or ID cannot inject extra fields or events into the stream. Generated [`HttpApiClient`](../interfaces/http-api#httpapiclient) methods accept the same decode options per call as `sseOptions`.
 
-By default, a named event with **no `data:` line** is dropped, as in the WHATWG algorithm. Opt into `Sse.decode({ dispatchEmptyNamedEvents: true })` for protocols such as graphql-sse that use `event: complete\n\n`; it emits `{ event: "complete", data: "" }` (plus any inherited ID). This is distinct from an explicit empty `data:` line, which already dispatches an empty payload. Long unterminated lines split across chunks are accumulated and joined at the line ending rather than repeatedly rescanned; keep the size limit even with that parsing improvement.
+By default, a named event with **no `data:` line** is dropped, as in the WHATWG algorithm. Opt into `Sse.decode({ dispatchEmptyNamedEvents: true })` for protocols such as graphql-sse that use `event: complete\n\n`; it emits `{ event: "complete", data: "" }` (plus any inherited ID). This is distinct from an explicit empty `data:` line, which already dispatches an empty payload. When an event exceeds `maxEventSize`, events completed earlier — even in the same input chunk — are still emitted before the `SseError`. Long unterminated lines split across chunks are accumulated and joined at the line ending rather than repeatedly rescanned; keep the size limit even with that parsing improvement.
 
 **Use when** consuming an SSE endpoint for live typed events with built-in reconnect signalling.
 
@@ -866,7 +866,7 @@ By default, a named event with **no `data:` line** is dropped, as in the WHATWG 
 
 Streaming RFC 4180 CSV over text (`decodeString` / `encodeString`) or UTF-8 bytes (`decode` / `encode`). Cells are strings kept exactly as written; quoted fields may contain delimiters, line breaks, and doubled quotes. Decoders accept LF, CRLF, and CR and strip a leading BOM. With `{ headers: true }` the first record supplies unique field names and every later record becomes an object of the same width; a duplicate header or a row of a different width fails with `CsvError` (`kind: "Header"`, plus one-based `record` and `line`); malformed quoting is `kind: "Syntax"` with a `column`. Records completed before the failing one, including those in the same input chunk, are emitted before the `CsvError`. `delimiter` is one character (default `","`), `maxRecordSize` bounds one record in UTF-16 code units (default 1 MiB, exceeding it is `kind: "RecordSize"`; `Infinity` disables it), and `ignoreEmptyLines` skips blank records instead of reading them as one empty cell. Invalid options throw when the channel is created.
 
-`decodeSchemaString(schema)(options?, parseOptions?)` and `encodeSchemaString(schema)(options?)` wrap the schema in `Schema.toCodecStringTree` by default, so columns can be `Schema.Number`, `Schema.Boolean`, or `Schema.Date`; with header records, an empty cell for an optional property decodes as a missing key. Pass `disableCodecs: true` to use the schema exactly as given. The encoder writes `"\r\n"` after every record unless `newline: "\n"`, takes `columns` from a struct's encoded keys, and writes them as the first record with `headers: true`.
+`decodeSchemaString(schema)(options?, parseOptions?)` and `encodeSchemaString(schema)(options?)` wrap the schema in `Schema.toCodecStringTree` by default, so columns can be `Schema.Number`, `Schema.Boolean`, or `Schema.Date`; with header records, an empty cell for an optional property decodes as a missing key — for a union schema, according to the optional fields of the member being tried. Pass `disableCodecs: true` to use the schema exactly as given. The encoder writes `"\r\n"` after every record unless `newline: "\n"`, takes `columns` from a struct's encoded keys, and writes them as the first record with `headers: true`.
 
 ```ts
 import { Effect, Schema, Stream } from "effect"
@@ -952,7 +952,27 @@ const entries = Stream.make(feed).pipe(
 // [{ name: "entry", attributes: { id: "1" }, children: [{ name: "title", attributes: {}, children: ["Q1 & Q2"] }] }, ...]
 ```
 
-The decoder never reads external resources and never expands entities declared in a DOCTYPE — a reference to one fails with an `Unsupported` `XmlError` — so XXE and entity-expansion attacks do not apply. It does not validate against a DTD or schema and reports names as written, without resolving namespaces. Failures are an `XmlError` with `kind` `"Syntax"`, `"Unsupported"`, `"Limit"`, or `"InvalidEvent"`, and decoder errors carry a one-based `line` and `column`. Pass `{ positions: true }` to `decode` / `decodeString` to put the same `line` and `column` of each tag's `<` on its `StartElement` event, for diagnostics that point into the source document; the fields are absent by default and the encoders ignore them. `maxTokenSize` (default 10 MiB), `maxDepth` (default 1024), and `elements`' `maxElementSize` (default 16 MiB) bound memory; lower them for untrusted input.
+The decoder never reads external resources and never expands entities declared in a DOCTYPE — a reference to one fails with an `Unsupported` `XmlError` — so XXE and entity-expansion attacks do not apply. It does not validate against a DTD or schema, and reports names as written unless asked to resolve namespaces. Failures are an `XmlError` with `kind` `"Syntax"`, `"Unsupported"`, `"Limit"`, or `"InvalidEvent"`, and decoder errors carry a one-based `line` and `column`. Pass `{ positions: true }` to `decode` / `decodeString` to put the same `line` and `column` of each tag's `<` on its `StartElement` event, for diagnostics that point into the source document; the fields are absent by default and the encoders ignore them. `maxTokenSize` (default 10 MiB), `maxDepth` (default 1024), and `elements`' `maxElementSize` (default 16 MiB) bound memory; lower them for untrusted input.
+
+**Namespaces.** Pass `{ namespaces: "strict" }` to `decode` / `decodeString` to check the document against Namespaces in XML 1.0 (a violation is a `Syntax` error) and add the resolved `namespace` URI and `localName` to every `StartElement` / `EndElement`. With those events, an `Xml.elements` path segment may use Clark notation: `{uri}local` matches that namespace and local name, `{*}local` the local name in any namespace or none, and `{}local` no namespace. Plain segments still match names as written, prefixes included, and a Clark segment without strict decoding fails with `InvalidEvent`. Collected elements keep `namespace` and `localName`. `Xml.toEvents(element)` turns a collected (or hand-built) `Element` back into events for `encode` / `encodeString`; a collected subtree does not carry `xmlns` declarations inherited from its ancestors, so restate the bindings when writing it elsewhere.
+
+```ts
+// @effect-diagnostics experimentalApiUsage:off
+import { Stream } from "effect"
+import { Xml } from "effect/encoding"
+
+const atom = `<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Q3 review</title></entry></feed>`
+
+// Match Atom entries by namespace, whatever prefix the producer chose, and re-serialize each one.
+const entries = Stream.make(atom).pipe(
+  Stream.pipeThroughChannel(Xml.decodeString({ namespaces: "strict" })),
+  Stream.pipeThroughChannel(Xml.elements(["{http://www.w3.org/2005/Atom}feed", "{http://www.w3.org/2005/Atom}entry"])),
+  Stream.flatMap((entry) => Stream.fromIterable(Xml.toEvents(entry))),
+  Stream.pipeThroughChannel(Xml.encodeString()),
+  Stream.mkString
+)
+// "<entry><title>Q3 review</title></entry>"
+```
 
 **Use when** consuming RSS/Atom feeds, sitemaps, SOAP-era exports, or other XML too large to parse in one piece.
 
@@ -1032,6 +1052,96 @@ Two ownership details matter in practice. Encoded results are arena-backed views
 
 **Use when** you need a compact, schema-validated binary frame format over a socket, worker, or file where human readability is not required and both ends share Effect schemas. Prefer `Ndjson` when the other side is not an Effect program or when frames must be inspectable.
 
+**Protocol Buffers.** The `effect/protobuf` family reads and writes the protobuf wire format without generated code and without depending on `Schema`. `ProtobufReader` and `ProtobufWriter` are the low-level field-by-field layer; `ProtobufDescriptor` resolves `.proto` descriptors into a registry, and `ProtobufMessage` encodes and decodes whole messages from those descriptors, preserving unknown fields. Everything is synchronous: readers and writers throw, while descriptor and message functions return a `Result`. The whole family is experimental and may change in a patch release.
+
+## ProtobufWriter
+
+`effect/protobuf/ProtobufWriter` — experimental
+
+A chainable writer of the wire format. `ProtobufWriter.make()` returns a writer whose methods each return it: `tag(fieldNumber, wireType)` followed by a value writer — `int32`, `uint32`, `sint32`, the 64-bit variants (taking a `bigint`, an integer `number`, or a decimal string), `bool`, `fixed32`/`fixed64`, `float`, `double`, `string`, `bytes`, or `raw` for pre-encoded bytes. `fork()` / `join()` bracket a nested length-delimited message. `finish()` returns the bytes and resets the writer for the next message. `tag` throws a `RangeError` for a field number outside 1–536870911 or a wire type outside 0–5; `ProtobufWriter.WireType` names the six wire types.
+
+## ProtobufReader
+
+`effect/protobuf/ProtobufReader` — experimental
+
+The matching reader. `ProtobufReader.make(bytes)` borrows the bytes without copying (mutating them changes later reads). Loop `while (!reader.isDone())`, read a `tag()`, split it with `ProtobufReader.fieldNumber(tag)` / `wireType(tag)`, then read the value or `skip(tag)` a field you do not handle. `delimited()` reads a length prefix and returns a child reader bounded to that payload while advancing the parent past it — the way to read a nested message. `string()` rejects invalid UTF-8 unless `{ validateUtf8: false }`. Malformed input throws a `ProtobufReaderError` carrying the byte `offset`.
+
+```ts
+// @effect-diagnostics experimentalApiUsage:off
+import { ProtobufReader, ProtobufWriter } from "effect/protobuf"
+
+// message RaiseApproved { string employee_id = 1; int32 percent = 2; }
+const bytes = ProtobufWriter.make()
+  .tag(1, ProtobufWriter.WireType.Len).string("e-42")
+  .tag(2, ProtobufWriter.WireType.Varint).int32(6)
+  .finish()
+
+const readRaise = (input: Uint8Array) => {
+  const reader = ProtobufReader.make(input)
+  let employeeId = ""
+  let percent = 0
+  while (!reader.isDone()) {
+    const tag = reader.tag()
+    switch (ProtobufReader.fieldNumber(tag)) {
+      case 1: employeeId = reader.string(); break
+      case 2: percent = reader.int32(); break
+      default: reader.skip(tag) // unknown field from a newer producer
+    }
+  }
+  return { employeeId, percent }
+}
+
+readRaise(bytes) // { employeeId: "e-42", percent: 6 }
+```
+
+## ProtobufDescriptor
+
+`effect/protobuf/ProtobufDescriptor` — experimental
+
+Resolves `FileDescriptorProto` values into a `Registry` that looks up messages, enums, services, and extensions by full name (`registry.getMessage("hr.v1.RaiseApproved")`). `ProtobufDescriptor.make(files)` takes the descriptor objects directly; `ProtobufDescriptor.fromFileDescriptorSet(bytes)` decodes the binary set that `protoc --descriptor_set_out` or `buf build` writes. Both return `Result<Registry, ProtobufDescriptorError>` and fail on missing dependencies or types, unsupported editions, and invalid layouts (duplicate names or numbers, bad map keys). proto2, proto3, and editions 2023, 2024, and 2026 are resolved, including field presence and `jstype` for 64-bit fields (`bigint` by default). Resolution is not a substitute for `protoc`'s validation of `.proto` source.
+
+## ProtobufDescriptorProto
+
+`effect/protobuf/ProtobufDescriptorProto` — experimental
+
+The TypeScript types for Google's `descriptor.proto` — `FileDescriptorProto`, `DescriptorProto`, `FieldDescriptorProto`, and the rest, with snake_case field names as on the wire — plus their resolved descriptors (`ProtobufDescriptorProto.FileDescriptorSet`, `descriptorFile`) for decoding descriptor bytes with `ProtobufMessage`. `ProtobufDescriptor` re-exports these types, so most code never imports this module directly.
+
+## ProtobufMessage
+
+`effect/protobuf/ProtobufMessage` — experimental
+
+Encodes and decodes whole messages from a resolved `MessageDescriptor`. `ProtobufMessage.decode(descriptor, options?)` returns `(bytes) => Result<Message, ProtobufMessageError>`, a plain object keyed by each field's `name`; `encode(descriptor, options?)` returns `(message) => Result<Uint8Array, ProtobufMessageError>`, writing fields in number order. Both check types, numeric ranges, closed enums, oneofs, and required fields, and a failure's `path` names the offending field, list index, or map key. Fields the descriptor does not declare are kept under the `ProtobufMessage.unknownFields` symbol and written back on encode, so a service can pass a newer producer's message through unchanged; turn that off with `readUnknownFields: false` / `writeUnknownFields: false`. `maxDepth` (default 100) bounds nesting. `getExtension` / `setExtension` read and write extensions stored among the unknown fields.
+
+```ts
+// @effect-diagnostics experimentalApiUsage:off
+import { Result } from "effect"
+import { ProtobufDescriptor, ProtobufMessage } from "effect/protobuf"
+
+// raise.proto: package hr.v1; message RaiseApproved { string employee_id = 1; int32 percent = 2; }
+const registry = Result.getOrThrow(ProtobufDescriptor.make([{
+  name: "raise.proto",
+  package: "hr.v1",
+  syntax: "proto3",
+  message_type: [{
+    name: "RaiseApproved",
+    field: [
+      { name: "employee_id", number: 1, label: 1, type: 9 }, // optional string
+      { name: "percent", number: 2, label: 1, type: 5 }      // optional int32
+    ]
+  }]
+}]))
+
+const RaiseApproved = registry.getMessage("hr.v1.RaiseApproved")!
+const encodeRaise = ProtobufMessage.encode(RaiseApproved)
+const decodeRaise = ProtobufMessage.decode(RaiseApproved)
+
+const wire = encodeRaise({ employee_id: "e-42", percent: 6 }) // Result<Uint8Array, ProtobufMessageError>
+const back = Result.flatMap(wire, decodeRaise)               // Result.succeed({ employee_id: "e-42", percent: 6 })
+const rejected = Result.isFailure(encodeRaise({ employee_id: "e-42", percent: 1.5 })) // true: not an int32
+```
+
+The decoded `Message` is untyped (`{ readonly [key: string]: unknown }`); validate it with `Schema` before it reaches domain code. **Use when** you exchange protobuf messages with non-Effect services or read `.proto`-described data and have descriptors at runtime; prefer `SchemaBinary` when both ends are Effect programs that share schemas.
+
 > **Tip:** Every codec is a channel composed the same way: `stream.pipe(Stream.pipeThroughChannel(Codec.decode…(MySchema)()))`. Bytes in, typed objects out — or reverse with the encoder. `Ndjson`, `Sse`, `Csv`, `JsonArray`, and `SchemaBinary` are the same shape with different wires.
 
 **Archive formats.** `Tar` and `Zip` are channels from bytes to entries (`{ header, body }`, where `body` is a `Stream<Uint8Array>`) and back. Neither touches the file system, and both share the same consumption rules.
@@ -1042,7 +1152,7 @@ Two ownership details matter in practice. Encoded results are arena-backed views
 
 `effect/encoding/Tar` — unstable
 
-`Tar.decode()` reads v7, USTAR, PAX extended headers (including global headers), GNU long names and links, and base-256 numbers; GNU sparse entries fail with an `Unsupported` `TarError`. `Tar.encode()` writes USTAR, adding a PAX header only for what USTAR cannot hold, and streams bodies without buffering them. Build entries with `Tar.file(path, content)`, `Tar.fileStream(path, size, body)` (note that `size` comes before the body), `Tar.directory`, `Tar.symlink`, and `Tar.hardlink`; unset options default to fixed modes, uid/gid `0`, and an epoch mtime, so archives are reproducible. It does not compress.
+`Tar.decode()` reads v7, USTAR, PAX extended headers (including global headers), GNU long names and links, and base-256 numbers; GNU sparse entries fail with an `Unsupported` `TarError`. `Tar.encode()` writes USTAR, adding a PAX header only for what USTAR cannot hold, and streams bodies without buffering them. Build entries with `Tar.file(path, content)`, `Tar.fileStream(path, size, body)` (note that `size` comes before the body), `Tar.directory`, `Tar.symlink`, and `Tar.hardlink`; unset options default to fixed modes, uid/gid `0`, and an epoch mtime, so archives are reproducible. It does not compress. The archive ends with the two zero blocks that mark end-of-archive; to produce one archive in several fragments, encode every fragment but the last with `Tar.encode({ omitEndOfArchive: true })` and the final one with `Tar.encode()`, then concatenate the bytes.
 
 ```ts
 import { Effect, Stream } from "effect"
@@ -1098,13 +1208,13 @@ const listing = archive.pipe(
 
 A stored `fileStream` requires `size`; for deflated streams it is optional and checked. Deflated data can expand roughly a thousandfold and pulling the next entry inflates the rest of the current one, so for untrusted archives check `header.size`, count the bytes of bodies without one, and end the stream at an oversized entry rather than skipping it. Every `ZipError` (`InvalidHeader`, `InvalidData`, `Truncated`, `Checksum`, `SizeMismatch`, `Unsupported`, `BodyConsumed`) ends the archive.
 
-**Configuration formats.** The remaining parsers (`Ini`, `Toml`, `Yaml`, `Json5`, `Jsonc`) are synchronous, non-streaming functions that decode human-authored configuration text into unknown data. `Toml`, `Json5`, and `Jsonc` return a `Result` with an `EncodingError`; `Ini` and `Yaml` return the value directly, and `Yaml` throws on invalid input. Schema-decode their results before trusting them at an application boundary.
+**Configuration formats.** The remaining parsers (`Ini`, `Toml`, `Yaml`, `Json5`, `Jsonc`) are synchronous, non-streaming functions that decode human-authored configuration text into unknown data. `Toml`, `Yaml`, `Json5`, and `Jsonc` return a `Result` with an `EncodingError`; `Ini` returns the value directly. Schema-decode their results before trusting them at an application boundary.
 
 ## Ini
 
 `effect/encoding/Ini` — unstable
 
-A small, dependency-free INI decoder used by the CLI configuration-file primitive. `Ini.parse(text)` returns a null-prototype record: dotted section names become nested records, `key[]` repetitions become arrays, and `true`, `false`, and `null` become scalars. Other values — including numbers — remain strings.
+A small, dependency-free INI decoder used by the CLI configuration-file primitive. `Ini.parse(text)` returns a null-prototype record: dotted section names become nested records, `key[]` repetitions become arrays, and `true`, `false`, and `null` become scalars. Other values — including numbers — remain strings. Repeated sections merge, but a section whose name matches an earlier top-level key or array replaces that value with the section's record (even when the section is empty).
 
 ```ts
 import { Ini } from "effect/encoding"
@@ -1127,7 +1237,7 @@ Use for conventional INI configuration input. Parse is synchronous and deliberat
 
 `effect/encoding/Toml` — unstable
 
-A focused TOML 1.0 parser covering tables, dotted keys, arrays and inline tables, arrays of tables, multiline strings, numeric formats, and TOML date/time forms. `Toml.parse(text)` does not throw: it returns `Result<Record<string, unknown>, EncodingError>`, failing with an [`EncodingError`](../data/functional-toolkit#encodingerror) (`module: "Toml"`, `kind: "Decode"`, and a message carrying the line and column) for invalid input. Tables are null-prototype records. Offset date-times become JavaScript `Date`s; local dates and times remain strings. The parser rejects what TOML 1.0 forbids: duplicate keys and tables, extending an inline table or a statically defined array, out-of-range dates and times such as `1979-02-30` or `24:00:00`, integers outside JavaScript's safe range, raw control characters (including a bare carriage return), and non-scalar Unicode escapes.
+A focused TOML 1.1 parser (a superset of TOML 1.0) covering tables, dotted keys, arrays and inline tables — including multiline inline tables with comments and trailing commas — arrays of tables, multiline strings with the `\e` and `\xHH` escapes, numeric formats, and TOML date/time forms. `Toml.parse(text)` does not throw: it returns `Result<Record<string, unknown>, EncodingError>`, failing with an [`EncodingError`](../data/functional-toolkit#encodingerror) (`module: "Toml"`, `kind: "Decode"`, and a message carrying the line and column) for invalid input. Tables are null-prototype records. Offset date-times become JavaScript `Date`s; local dates and times remain strings, and a time written without seconds is normalized to `:00`, so `13:37` parses as `"13:37:00"`. The parser rejects what TOML forbids: duplicate keys and tables, extending an inline table or a statically defined array, out-of-range dates and times such as `1979-02-30` or `24:00:00`, integers outside JavaScript's safe range, raw control characters (including a bare carriage return), and non-scalar Unicode escapes.
 
 ```ts
 import { Effect, Result } from "effect"
@@ -1161,33 +1271,24 @@ Use when the CLI or another trusted boundary accepts TOML. Validate the parsed r
 
 `effect/encoding/Yaml` — unstable
 
-A focused YAML 1.2 configuration parser. Unlike `Toml.parse`, `Yaml.parse(text)` returns `unknown` and throws on invalid input. It supports block and flow collections (flow collections may span lines), quoted and block scalars, anchors (including anchors inside flow collections), aliases, and YAML 1.1 merge keys: an unquoted `<<` key merges a mapping, or a sequence of mappings, into the enclosing mapping, with explicit keys winning over merged ones and earlier merge sources over later ones; quote it (`"<<"`) to keep an ordinary key. Invalid indentation, duplicate keys, malformed collections, and unknown aliases throw `SyntaxError`. The parser rejects three inputs that resemble valid YAML but are not: a plain (unquoted) scalar with a colon followed by a space or the end of the value (`description: Use when: deploy`, `description: Deploy:`), a compact nested sequence (`- - value`), and a stream of several documents separated by `---`. Colons without a following space, as in `url: http://x.com` or `time: 12:30`, still parse as plain text.
+A focused YAML 1.2 parser and printer for configuration. `Yaml.parse(text)` returns `Result<unknown, EncodingError>` (`module: "Yaml"`); `Yaml.parseAll(text)` parses a document stream separated by `---` / `...` into one value per document, with anchors scoped to each document. Plain scalars resolve with the **YAML 1.2 core schema**: `true` / `True` / `TRUE`, `null` / `~`, and decimal, `0o` octal, `0x` hex, and `.inf` / `.nan` numbers are typed, while YAML 1.1 spellings such as `yes`, `on`, `1_000`, and dates stay strings. The core tags `!!str`, `!!int`, `!!float`, `!!bool`, `!!null`, `!!seq`, and `!!map` are honored; any other tag fails. It supports block and flow collections (flow collections may span lines), compact nested sequences (`- - value`), quoted, multiline, and block scalars, anchors and aliases on values, and YAML 1.1 merge keys: an unquoted `<<` key merges a mapping, or a sequence of mappings, into the enclosing mapping, with explicit keys winning over merged ones and earlier merge sources over later ones; quote it (`"<<"`) to keep an ordinary key.
+
+It fails instead of guessing: duplicate keys, invalid indentation, unknown aliases, a plain (unquoted) scalar with a colon followed by a space or the end of the value (`description: Use when: deploy`), explicit keys (`? key`), anchors or tags on keys, directives other than `%YAML 1.2` (which must be followed by `---`), and a second document passed to `parse`. Nesting is limited to 1000 collection levels and merges to 100,000 copied keys per document. Colons without a following space, as in `url: http://x.com` or `time: 12:30`, still parse as plain text.
 
 ```ts
+import { Effect, Result } from "effect"
 import { Yaml } from "effect/encoding"
 
 const config = Yaml.parse(`
 name: merit-service
 enabled: true
+legacyFlag: yes     # a string under the YAML 1.2 core schema, not a boolean
 ports: [3000, 3001]
-database:
-  host: localhost
-  roles: [reader, writer]
 `)
-```
+// Result.succeed({ name: "merit-service", enabled: true, legacyFlag: "yes", ports: [3000, 3001] })
 
-```ts
-import { Yaml } from "effect/encoding"
-
-// Quote any value that contains ": " — unquoted, this line throws SyntaxError.
-const reviewStep = Yaml.parse(`
-step: calibration
-description: "Use when: a manager disputes a merit rating"
-`)
-```
-
-```ts
-import { Yaml } from "effect/encoding"
+// Quote any value that contains ": " — unquoted, this fails with an EncodingError.
+Result.isFailure(Yaml.parse(`description: Use when: a manager disputes a rating`)) // true
 
 // A merge key reuses shared settings; the explicit `size` wins over the merged one.
 const environments = Yaml.parse(`
@@ -1198,9 +1299,18 @@ production:
   <<: *defaults
   size: 3
 `)
-// { defaults: { region: "eu-west-1", size: 1 },
-//   production: { region: "eu-west-1", size: 3 } }
+
+// Several documents need parseAll; inside an effect, lift the Result.
+const loadManifests = (text: string) => Effect.fromResult(Yaml.parseAll(text))
+
+// Printing: block style, strings quoted whenever parsing would read them back differently.
+Yaml.stringify({ name: "merit", version: "1", when: "yes" })
+// Result.succeed('name: merit\nversion: "1"\nwhen: "yes"\n')
 ```
+
+`Yaml.stringify(value, { indent? })` and `Yaml.stringifyAll(values)` print JSON-like values (`null`, booleans, numbers, strings, arrays, plain objects) as block-style YAML that `parse` reads back unchanged, applying `toJSON` and omitting `undefined` properties like `JSON.stringify`; bigints, functions, class instances without `toJSON`, and cycles fail with an `EncodingError` naming the value's path. Comments and formatting are not retained.
+
+> **Migration:** `Yaml.parse` used to return `unknown` and throw `SyntaxError`; it now returns a `Result`, so lift it with `Effect.fromResult` or branch on it. Scalar resolution follows the YAML 1.2 core schema, so values a YAML 1.1 reader typed — `yes`/`no`/`on`/`off`, `1_000` — now stay strings; quote values and keys whose literal text must be preserved. Unsupported tags, key properties, ambiguous collection syntax, other directives, and multi-document input now fail instead of being misread; use `Yaml.parseAll` for document streams. Only spaces and tabs count as YAML white space, so a no-break space (U+00A0) is kept as content: `a:\u00a01` is the string `"a:\u00a01"`, not a mapping.
 
 This is a configuration-focused parser, not a promise of every YAML feature. Treat parsed values as untrusted and schema-decode them before application use.
 

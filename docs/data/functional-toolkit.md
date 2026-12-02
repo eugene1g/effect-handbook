@@ -72,7 +72,7 @@ const classifyRaise = pipe(
 
 **Advanced arms.**
 
-Key APIs: `Match.tag`, `Match.tags`, `Match.tagsExhaustive`, `Match.tagStartsWith`, `Match.when`, `Match.whenOr`, `Match.whenAnd`, `Match.not`, `Match.discriminator`, `Match.discriminators`, `Match.discriminatorsExhaustive`, `Match.instanceOf`, `Match.is`
+Key APIs: `Match.tag`, `Match.tags`, `Match.tagsExhaustive`, `Match.tagStartsWith`, `Match.when`, `Match.whenOr`, `Match.whenAnd`, `Match.whenFilter`, `Match.not`, `Match.discriminator`, `Match.discriminators`, `Match.discriminatorsExhaustive`, `Match.instanceOf`, `Match.is`
 
 Built-in predicates (usable at the top level or nested inside an object pattern): `Match.string`, `Match.nonEmptyString`, `Match.number`, `Match.boolean`, `Match.bigint`, `Match.symbol`, `Match.date`, `Match.record`, `Match.null`, `Match.undefined`, `Match.defined`, `Match.any`, `Match.is(...literals)`, `Match.instanceOf(Class)`. Any `(value) => boolean` also works as a field pattern: `{ level: (n) => n >= 3 }`.
 
@@ -120,6 +120,28 @@ const meritNote = Match.fn((currency: string, rating: Rating) => rating).pipe(
 )
 
 meritNote("USD", "meets") // "standard merit in USD"
+```
+
+The table-style arms — `tags`, `tagsExhaustive`, `tagStartsWith`, `discriminator`, `discriminatorStartsWith`, `discriminators`, `discriminatorsExhaustive`, `literals`, and `literalsExhaustive` — also accept a `Match.fn` matcher and pass the original arguments after the narrowed value. Handlers of `Match.type` and `Match.value` matchers receive only the input.
+
+**Parse once, then match.** `Match.whenFilter(filter, handler)` runs a [`Filter`](../foundations/errors-option-result#filter) when the case is reached and hands the handler the filter's pass value, so a case that both decides and computes (trimming, parsing, normalising) does the work once. When the filter fails, its failure value is discarded and matching continues with the original input. Because a filter can reject anything, the case never removes members from the remaining input, so it cannot make `Match.exhaustive` valid on its own.
+
+```ts
+import { Filter, Match, Option } from "effect"
+
+const employeeNumber = Filter.fromPredicateOption((raw: string) => {
+  const match = /^emp-(\d+)$/.exec(raw.trim())
+  return match ? Option.some(Number(match[1])) : Option.none()
+})
+
+const describeRef = Match.type<string>().pipe(
+  Match.when("", () => "empty"),
+  Match.whenFilter(employeeNumber, (n) => `employee #${n}`),
+  Match.orElse((raw) => `unknown reference ${raw}`)
+)
+
+describeRef(" emp-42 ") // "employee #42"
+describeRef("dept-7")   // "unknown reference dept-7"
 ```
 
 The finalizers of a `Match.value(x)` pipeline (`orElse`, `option`, `result`, `exhaustive`) type-check even when the type of `x` contains a generic type parameter, which makes one-shot matching usable inside generic functions.
@@ -217,9 +239,11 @@ const byBand = Order.Struct({
 
 Key APIs: Order.make, Order.mapInput, Order.combine, Order.combineAll, Order.flip, Order.Tuple, Order.Struct, Order.min, Order.max, Order.clamp, Order.isBetween, Order.isLessThan, Order.isGreaterThan, Order.isLessThanOrEqualTo, Order.isGreaterThanOrEqualTo
 
-`Order.flip` reverses sort direction. `Order.Struct({ level: Order.Number, name: Order.String })` builds a struct comparator in one call. `Array.sort(values, order)` returns a **new** array; the native `values.sort(...)` mutates in place.
+`Order.flip` reverses sort direction. `Order.Struct({ level: Order.Number, name: Order.String })` builds a struct comparator in one call; its fields are the own enumerable string and symbol keys of the object you pass, compared in key order with symbol fields after string fields.
 
-**Helpers derived from an `Order`.** Each takes the `Order` first and returns a function of the values: the comparison predicates `isLessThan`, `isLessThanOrEqualTo`, `isGreaterThan`, `isGreaterThanOrEqualTo`, plus `min`, `max`, `clamp`, and `isBetween`. `clamp` and `isBetween` take an options object, `{ minimum, maximum }` — not positional bounds — and both ends are inclusive.
+> **Migration:** `Order.Struct` (and `Struct.makeOrder`, `Equivalence.Struct`, `Predicate.Struct`) now type their field map as `Record<PropertyKey, …>`, which a value typed by an `interface` does not satisfy because interfaces have no implicit index signature. Declare the map with `type Fields = { ... }`, or pass a copy: `Order.Struct({ ...fields })`. `Array.sort(values, order)` returns a **new** array; the native `values.sort(...)` mutates in place.
+
+**Helpers derived from an `Order`.** Each takes the `Order` first and returns a function of the values: the comparison predicates `isLessThan`, `isLessThanOrEqualTo`, `isGreaterThan`, `isGreaterThanOrEqualTo`, plus `min`, `max`, `clamp`, and `isBetween`. `clamp` and `isBetween` take an options object, `{ minimum, maximum }` — not positional bounds — and both ends are inclusive. `clamp` returns the input itself when it compares equal to a bound, so for an `Order` over objects you get your value back, not the bound object.
 
 ```ts
 import { Order } from "effect"
@@ -280,7 +304,7 @@ Equal.equals(emp1, emp3) // false — different id
 
 ### Equality pitfalls and opt-outs
 
-- **Structural is the default in Effect 4.** Plain objects, arrays, `Map`, `Set`, `Date`, and instances of ordinary classes all compare by content, and `NaN` equals `NaN`. `Data` classes are about ergonomics — constructors, tags, yieldable errors — not about obtaining value equality. The comparison looks at keys and values, not at the constructor: prototype keys such as methods take part, so two instances of one class are equal when their fields are, while an instance with methods is not equal to a bare literal carrying the same fields. If exactly one operand implements `Equal`, the result is `false`. Implementing means holding a *function* under `Equal.symbol` (and `Hash.symbol`): parsed JSON that merely carries an `"~effect/Equal"` or `"~effect/Hash"` key is compared and hashed as ordinary data.
+- **Structural is the default in Effect 4.** Plain objects, arrays, `Map`, `Set`, `Date`, and instances of ordinary classes all compare by content, and `NaN` equals `NaN`. `Data` classes are about ergonomics — constructors, tags, yieldable errors — not about obtaining value equality. The comparison looks at keys and values, not at the constructor: prototype keys such as methods take part (including properties inherited from a plain prototype, as with `Object.create({ ... })`), so two instances of one class are equal when their fields are, while an instance with methods is not equal to a bare literal carrying the same fields. If exactly one operand implements `Equal`, the result is `false`. Implementing means holding a *function* under `Equal.symbol` (and `Hash.symbol`): parsed JSON that merely carries an `"~effect/Equal"` or `"~effect/Hash"` key is compared and hashed as ordinary data.
 - **Hidden own fields count too.** Default record equality compares own string and symbol keys, including non-enumerable ones. An incidental field such as a request id or a fetched-at timestamp makes two records of the same entity unequal. When identity is a subset of the shape, implement `[Equal.symbol]` and `[Hash.symbol]` over the identifying fields only, as `Employee` does above.
 - **Binary data compares by content.** Typed arrays, `ArrayBuffer`s, and `SharedArrayBuffer`s compare and hash by their bytes; an `ArrayBuffer` never equals a `SharedArrayBuffer`, and a detached buffer is equal only to itself. Use [`Bytes.Equivalence`](#bytes) when you only need a byte comparison.
 - **Mutable cells are not identity-keyed.** A [`Ref`](../concurrency/state-mutable-references#ref) or [`MutableRef`](../concurrency/state-mutable-references#mutableref) has no `Equal` implementation of its own, so the structural default compares the value it currently holds: two cells holding `1` are `Equal`, hash alike, and collapse to one `HashSet` member. That comparison is cached, so it goes stale as soon as either cell is updated (see *Compared values must stay frozen* below). Never use a cell as a key or set member; when identity is the point, wrap it with `Equal.byReference(cell)`, which the `Ref` and `MutableRef` functions still accept.
@@ -799,7 +823,7 @@ Official guide: [BigDecimal](https://effect.website/docs/v4/data-types/bigdecima
 
 An exact fraction: a `bigint` `numerator` and a positive `bigint` `denominator`, always reduced to lowest terms (zero is `0/1`). Where [BigDecimal](#bigdecimal) rounds a non-terminating quotient such as one third, `Rational` keeps it exact through any number of `sum`, `multiply`, `divide`, and `pow` steps. Use `BigDecimal` for decimal quantities such as money, and `Rational` for ratios that must stay exact until an explicit conversion: allocation shares, unit-conversion factors, probabilities, compounding rates.
 
-**Mental model.** Canonical form makes equality a field comparison, so `Equal.equals`, `Rational.equals`, and `Rational.Equivalence` agree, and `makeUnsafe(2n, 4n)` equals `makeUnsafe(1n, 2n)`. Every operation that can fail has a safe and an `Unsafe` form: `make`, `fromNumber`, `fromString`, `divide`, and `pow` return `Option` (a zero denominator or divisor, a non-finite number, malformed text, zero to a negative power), while the `Unsafe` twins throw. `pow` takes an integer exponent and throws a `RangeError` for anything that is not a safe integer, including `0.5`, in both forms.
+**Mental model.** Canonical form makes equality a field comparison, so `Equal.equals`, `Rational.equals`, and `Rational.Equivalence` agree, and `makeUnsafe(2n, 4n)` equals `makeUnsafe(1n, 2n)`. Every operation that can fail has a safe and an `Unsafe` form: `make`, `fromNumber`, `fromString`, `divide`, and `pow` return `Option` (a zero denominator or divisor, a non-finite number, malformed text, zero to a negative power), while the `Unsafe` twins throw. `pow` takes an integer exponent and throws a `RangeError` for anything that is not a safe integer, including `0.5`, in both forms. `nthRoot(r, degree)` is the exact inverse when it exists: `Option.some(2/3)` for the cube root of `8/27`, but `Option.none()` when the root is irrational (the square root of `2`), with `nthRootUnsafe` throwing instead.
 
 ```ts
 import { BigDecimal, Option, Rational } from "effect"
@@ -829,7 +853,7 @@ const _ = [perShare, roundedDown]
 
 **At the boundary.** `Schema.Rational` validates `Rational` values, and its JSON codec writes the canonical `"numerator/denominator"` string; `Schema.RationalFromString` decodes that text grammar from a string field and rejects a zero denominator. A persisted [schema representation](./schema-tooling#schemarepresentation) containing `Schema.Rational` needs `SchemaRepresentation.RationalReviver` passed to `fromRepresentation`.
 
-Key APIs: make / makeUnsafe / fromBigInt / fromBigDecimal / fromNumber / fromNumberUnsafe / fromString / fromStringUnsafe, sum / sumAll / subtract / multiply / multiplyAll / divide / divideUnsafe / pow / powUnsafe, negate / abs / sign, equals / Order / Equivalence, isLessThan / isLessThanOrEqualTo / isGreaterThan / isGreaterThanOrEqualTo / between / clamp / min / max, isZero / isPositive / isNegative / isInteger, format / toBigDecimal / toNumberUnsafe
+Key APIs: make / makeUnsafe / fromBigInt / fromBigDecimal / fromNumber / fromNumberUnsafe / fromString / fromStringUnsafe, sum / sumAll / subtract / multiply / multiplyAll / divide / divideUnsafe / pow / powUnsafe / nthRoot / nthRootUnsafe, negate / abs / sign, equals / Order / Equivalence, isLessThan / isLessThanOrEqualTo / isGreaterThan / isGreaterThanOrEqualTo / between / clamp / min / max, isZero / isPositive / isNegative / isInteger, format / toBigDecimal / toNumberUnsafe
 
 > **Warning:** Exactness has a cost: numerators and denominators grow with every operation whose denominators share no factor, so a long chain of unrelated ratios can produce very large bigints. Round with `toBigDecimal` at the step where precision is allowed to end, and bound untrusted inputs before compounding them.
 
@@ -925,7 +949,7 @@ Use when building patch-sourced state propagation that needs to compute, merge, 
 
 `effect/TextDiff` — experimental
 
-Minimal edit scripts for arrays and text (Myers' algorithm in linear space). `diff(before, after)` compares array items with `Equal.equals` and `diffWith(isEquivalent)` with a custom equivalence; `lines` diffs text line by line, keeping each `\n` so line-ending changes are visible; `codePoints` diffs by Unicode code point, never splitting a surrogate pair. A script is an array of `Equal` / `Delete` / `Insert` runs. `apply` and `applyText` replay a script and return `Result` — `applyText` rejects a script made for different text with a `TextDiffError` — and `invert` reverses it. `unified(edits, { context?, fromFile?, toFile? })` formats a line script as a unified diff.
+Minimal edit scripts for arrays and text (Myers' algorithm in linear space). `diff(before, after)` compares array items with `Equal.equals` and `diffWith(isEquivalent)` with a custom equivalence; `lines` diffs text line by line, keeping each `\n` so line-ending changes are visible; `codePoints` diffs by Unicode code point, never splitting a surrogate pair. A script is an array of `Equal` / `Delete` / `Insert` runs. `apply` and `applyText` replay a script and return `Result` — `applyText` rejects a script made for different text with a `TextDiffError` — and `invert` reverses it. `unified(edits, { context?, fromFile?, toFile? })` formats a line script as a unified diff, and `hunks(edits, { context?, inline? })` returns the same `diff -u` grouping as data — `{ beforeStart, beforeLines, afterStart, afterLines, lines }` — for rendering a review screen yourself. With `inline: true`, paired deleted and inserted lines also get the UTF-16 `ranges` that differ within them; set `inlineMaxEdits` for long or untrusted lines.
 
 ```ts
 // @effect-diagnostics experimentalApiUsage:off
@@ -1122,7 +1146,11 @@ N.clamp({ minimum: 90_000, maximum: 160_000 })(185_000)  // 160_000
 
 `effect/String` — stable
 
-Comprehensive, pipeable string API. Re-exports the global `String` constructor plus safe wrappers for common string operations. Notable additions over plain JS: `String.indexOf`/`lastIndexOf` return `Option`, `String.stripMargin` cleans multiline template literals, full case-conversion helpers (`camelCase`, `pascalCase`, `snakeToCamel`, `constantCase`, etc.).
+Comprehensive, pipeable string API. Re-exports the global `String` constructor plus safe wrappers for common string operations. Notable additions over plain JS: `String.indexOf`/`lastIndexOf` return `Option` and take an optional start `position`, `String.stripMargin` cleans multiline template literals, `String.hasNonWhitespace` checks for at least one non-whitespace character, `String.isWellFormed`/`toWellFormed` detect and replace (with U+FFFD) unpaired UTF-16 surrogates, and full case-conversion helpers (`camelCase`, `pascalCase`, `snakeToCamel`, `constantCase`, etc.) keep Unicode letters, combining marks, and digits as word characters.
+
+The helpers that take extra arguments — `replace`, `replaceAll`, `slice`, `substring`, `includes`, `startsWith`, `endsWith`, `indexOf`, `lastIndexOf`, `localeCompare`, `match`, `matchAll`, `padStart`, `padEnd`, `repeat` — are dual: `S.indexOf(self, "emp")` and `S.indexOf("emp")(self)` both work.
+
+> **Migration:** Because these helpers are dual, passing one straight to a callback no longer type-checks, or worse, receives the element as `self`: `counts.map(S.repeat)` fails. Wrap it in a unary arrow: `counts.map((n) => S.repeat(n))`.
 
 `snakeToCamel` and `snakeToPascal` drop a trailing underscore rather than throwing; an input made only of an even number of underscores becomes `""`. `noCase` returns `""` without invoking a custom `transform` when the input contains no words (such as `""` or `"---"`). These are case-conversion utilities, not identifier validators.
 
@@ -1139,8 +1167,12 @@ S.stripMargin(`
 S.camelCase("merit_cycle")      // "meritCycle"
 S.pascalCase("comp_band")       // "CompBand"
 S.configCase("Payroll API URL") // "PAYROLL_API_URL"
-// data-last: searchString first, then self
-S.indexOf("emp")("hris-emp-001")  // Option.some(5)
+S.indexOf("emp")("hris-emp-001")     // Option.some(5) — data-last
+S.indexOf("hris-emp-001", "emp")     // Option.some(5) — data-first
+S.lastIndexOf("emp-1/emp-2", "emp", 5) // Option.some(0) — search backward from position 5
+S.hasNonWhitespace("   ")          // false
+S.toWellFormed("ok\uD800")         // "ok\uFFFD"
+S.camelCase("größe_limit")         // "größeLimit"
 ```
 
 ## Boolean
@@ -1166,7 +1198,7 @@ B.ReducerAnd.combine(true, false)  // false
 
 `effect/BigInt` — stable
 
-Arithmetic and comparison for native `bigint`. Mirrors the `Number` API — pipeable `sum`, `multiply`, `subtract`, `divide`, `remainder`, `abs`, `sign`, `clamp`, `between`. Additional math: `BigInt.gcd`, `BigInt.lcm`, `BigInt.sqrt`/`sqrtUnsafe`. Safe conversions: `BigInt.toNumber` → `Option`, `BigInt.fromString` → `Option`, `BigInt.fromNumber` → `Option`. Ready-made reducers: `BigInt.ReducerSum`, `BigInt.ReducerMultiply`; combiners: `BigInt.CombinerMax`, `BigInt.CombinerMin`.
+Arithmetic and comparison for native `bigint`. Mirrors the `Number` API — pipeable `sum`, `multiply`, `subtract`, `divide`, `remainder`, `abs`, `sign`, `clamp`, `between`. Additional math: `BigInt.gcd`, `BigInt.lcm`, `BigInt.sqrt`/`sqrtUnsafe`, and the unstable `BigInt.nthRoot(n, degree)` / `nthRootUnsafe`, an integer n-th root rounded toward zero (`nthRoot` returns `Option.none()` for an even root of a negative number; the degree must be a positive safe integer). Safe conversions: `BigInt.toNumber` → `Option`, `BigInt.fromString` → `Option`, `BigInt.fromNumber` → `Option`. Ready-made reducers: `BigInt.ReducerSum`, `BigInt.ReducerMultiply`; combiners: `BigInt.CombinerMax`, `BigInt.CombinerMin`.
 
 ```ts
 import { BigInt as BI } from "effect"
@@ -1178,6 +1210,7 @@ const unvested      = BI.subtract(totalGranted, totalVested)  // 17_500n
 
 BI.gcd(12n, 8n)               // 4n
 BI.sqrt(10_000n)               // Option.some(100n)
+BI.nthRoot(30n, 3)             // Option.some(3n) — rounded toward zero
 BI.toNumber(totalGranted)      // Option.some(50000)
 ```
 
@@ -1284,7 +1317,12 @@ if (Result.isSuccess(decoded)) {
 }
 
 const bytes = Base64.decode(encoded)                 // Result<Uint8Array, EncodingError>
+
+Base64.encodeUnpadded("hello")   // "aGVsbG8" — standard alphabet, no "=" padding
+Base64.decodeLenient("-_8")      // Result.succeed(Uint8Array [251, 255])
 ```
+
+`Base64.decode` is strict standard Base64. `Base64.decodeLenient` accepts either alphabet, padded or not (each input must use one alphabet; CR/LF are ignored, other whitespace rejected), for formats such as protobuf JSON `bytes` fields; `Base64.encodeUnpadded` writes standard Base64 without padding.
 
 ## Base64Url
 
@@ -1341,6 +1379,8 @@ if (Result.isFailure(parsed)) {
 `effect/Inspectable` — stable
 
 Defines the `Inspectable` interface (`toJSON`, `toString`, `[NodeInspectSymbol]`) and a `BaseProto`/`Class` you can extend to make custom types print correctly in the Node.js REPL, logs, and test output. `Inspectable.toJson` first applies redaction, invokes an inspectable `toJSON`, and recursively handles arrays; plain objects otherwise remain unchanged. It is a structured inspection representation, not a promise that `JSON.stringify` can accept every nested value or cycle. String rendering uses `Formatter`.
+
+> **Migration:** A `Result.Success` serializes its value under `success`, matching its property: `JSON.stringify(Result.succeed(1))` is `{"_id":"Result","_tag":"Success","success":1}`, and Node inspection shows the same key. Code that read `value` from serialized or logged results should read `success`. For a wire format, use `Schema.toCodecJson(Schema.Result(...))` rather than `toJSON`.
 
 ```ts
 import { Inspectable, Formatter } from "effect"

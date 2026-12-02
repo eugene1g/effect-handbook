@@ -148,6 +148,7 @@ The important testing boundary is the environment of `ApprovalService.layer`: pr
 | randomness | `Random` | `Random.withSeed("…")` for a repeatable sequence — see [Random](../concurrency/scheduling-time#random) |
 | configuration | `ConfigProvider` | `ConfigProvider.layer(ConfigProvider.fromUnknown({ … }))` — see [ConfigProvider](../foundations/configuration-secrets#configprovider) |
 | console output | `Console` | `TestConsole`, installed by `it.effect` |
+| keyboard input to prompts | `Terminal` | `TestTerminal.layer()` with a scripted key sequence — see [TestTerminal](../tooling/testing-dev-tooling#testterminal) |
 | log records and spans | `Logger`, `Tracer` | an in-memory logger or tracer, shown later in this guide |
 
 ## A deterministic test Layer
@@ -514,7 +515,7 @@ layer(CounterTest)("shared integration fixture", (it) => {
 })
 ```
 
-Shared mutable fixtures introduce order coupling. Use them for integration resources whose sharing is the point; otherwise provide a fresh Layer per test. Nested `it.layer(...)` can add a dependent Layer while retaining the outer context.
+Shared mutable fixtures introduce order coupling. Use them for integration resources whose sharing is the point; otherwise provide a fresh Layer per test. Nested `it.layer(...)` can add a dependent Layer while retaining the outer context: the outer services are built once and stay open until every nested block has finished, and an anonymous block's `timeout` bounds its own build and release.
 
 Isolation has a second axis: **which clock the fixture lives on**. `layer(L)` builds `L` with `TestClock` and `TestConsole` already provided, so the Layer itself is constructed in virtual time. That is what you want for an in-memory fake and a trap for a real fixture: a database driver's connect timeout, an HTTP server's readiness poll, or a container wait written with `Effect.sleep` parks on a clock nobody advances, and the block hangs until the hook timeout. Make the choice explicit:
 

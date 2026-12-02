@@ -119,6 +119,44 @@ const program = Effect.gen(function*() {
 
 **Replay is all-or-nothing per batch.** A remote batch's handlers run in one `EventLog.HandlerTransaction`; if an entry fails to decode or its handler fails, the batch fails and is retried rather than being committed without its projection. A conflict is a stored entry for the same event and primary key with a strictly greater id, and every journal orders conflicts by entry id, so replicas converge.
 
+### Rebuilding projections with replay
+
+`log.replay(options?)` runs the registered handlers over the entries already in the local journal — all of them, or only the events of `options.groups` — to rebuild a projection. It writes nothing to the journal or to any remote. Entries are applied the way a new replica applies one remote batch: compacted, in `Entry.Order`, with no conflicts, under the journal lock and in a single `HandlerTransaction`; a compactor that also covers events outside the selected groups is skipped. Handler and decode failures are defects.
+
+`EventLog.layer(schema, handlersLayer, { replay: true })` runs that replay before the layer is ready, so remotes and writers provided on top of it start afterwards — the usual way to repopulate an in-memory projection on startup.
+
+- **The projection must be empty first.** Accumulating handlers apply every entry again, so use `replay: true` only for projections that start empty (in memory, or cleared by you); a persisted projection would double-count on every start.
+- **Provide writers and remotes on top of the returned layer**, not inside `handlersLayer`: that layer is built before the replay, so events it writes or remotes it registers would be applied twice. Only compactors registered in `handlersLayer` take part.
+
+```ts
+import { BigDecimal, Effect, Layer, Schema } from "effect"
+import { EventGroup, EventJournal, EventLog, EventLogRemote } from "effect/eventlog"
+
+const CompEvents = EventGroup.empty.add({
+  tag: "RaiseApproved",
+  payload: Schema.Struct({ employeeId: Schema.String, newSalary: Schema.BigDecimal }),
+  primaryKey: (p) => p.employeeId
+})
+const schema = EventLog.schema(CompEvents)
+
+// An in-memory projection: empty on every start, so replaying into it is safe.
+const salaries = new Map<string, BigDecimal.BigDecimal>()
+const ProjectionHandlers = EventLog.group(CompEvents, (handlers) =>
+  handlers.handle("RaiseApproved", ({ payload }) => Effect.sync(() => {
+    salaries.set(payload.employeeId, payload.newSalary)
+  }))
+).pipe(Layer.provide(EventLog.layerRegistry))
+
+declare const IdentityLayer: Layer.Layer<EventLog.Identity>
+
+// Rebuild the projection from IndexedDB first; the remote, provided on top, starts afterwards.
+export const ClientLog = EventLogRemote.layerEncrypted.pipe(
+  Layer.provideMerge(EventLog.layer(schema, ProjectionHandlers, { replay: true })),
+  Layer.provide(EventJournal.layerIndexedDb()),
+  Layer.provide(IdentityLayer)
+)
+```
+
 Use `EventLog` for journal-backed, transactional, local-first event-sourced recording with reactive projections.
 
 ## EventRow
@@ -171,9 +209,11 @@ Use `EventRow` for local-first, editable records (drafts, settings, lists) rathe
 
 `effect/eventlog` — unstable
 
-The storage engine for entries. Records committed entries, exposes them for replay, publishes local changes to subscribers, and tracks per-remote sequence metadata for exchange with other journals. Ships `EventJournal.layerMemory` (in-process, ephemeral) and `EventJournal.layerIndexedDb` (persistent in the browser). The IndexedDB journal upgrades existing databases automatically: version 3 adds an `[event, primaryKey, id]` index so remote writes read only the stored entries that can conflict, and upload progress is checkpointed by insertion order, so entries imported later with older ids are still forwarded. After that upgrade, entries the remote has not confirmed may be uploaded once more.
+The storage engine for entries. Records committed entries, exposes them for replay, publishes local changes to subscribers, and tracks per-remote sequence metadata for exchange with other journals. Ships `EventJournal.layerMemory` (in-process, ephemeral) and `EventJournal.layerIndexedDb` (persistent in the browser). The IndexedDB journal upgrades existing databases automatically to database version 2, which adds an `[event, primaryKey, id]` index so remote writes read only the stored entries that can conflict, records each imported entry's source remote, and checkpoints upload progress by insertion order, so entries imported later with older ids are still forwarded. After that upgrade, entries the remote has not confirmed may be uploaded once more.
 
-The append-only ledger underneath `EventLog`. An `Entry` carries a time-ordered `EntryId` (UUID v7 from a hybrid logical clock), the event tag, the primary key, and `SchemaBinary`-encoded payload bytes. `writeFromRemote` imports entries from another journal and deduplicates by id, enabling convergence between peer journals.
+**Cross-tab announcements.** Where `BroadcastChannel` exists, `layerIndexedDb` announces each committed local write and applied remote batch to other tabs on the same database through the journal's optional `externalChanges` stream. Their `EventLog` invalidates the matching `groupReactivity` keys without a server round trip — but does **not** run handlers for those entries, so keep projections in storage the tabs share (IndexedDB, not per-tab memory). Delivery is best effort; tabs running other app versions have each message validated as a whole. Journals without shared storage leave `externalChanges` undefined.
+
+The append-only ledger underneath `EventLog`. An `Entry` carries a time-ordered `EntryId` (UUID v7 from a hybrid logical clock), the event tag, the primary key, and `SchemaBinary`-encoded payload bytes. `writeFromRemote` imports entries from another journal and deduplicates by id, enabling convergence between peer journals. In `layerMemory`, entries imported from one remote while an upload to another is in progress stay pending for that other remote rather than being dropped.
 
 ```ts
 import { Effect } from "effect"

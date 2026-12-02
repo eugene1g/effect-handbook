@@ -180,7 +180,7 @@ const writeAotModule = build({
 // import "./generated/schemas.aot.js"
 ```
 
-The generated module installs and decodes with `globalThis.Function` blocked. Benchmark the actual workload rather than assuming a performance equivalence with JIT. Regenerate the file whenever a schema definition or the Effect version changes; installation trusts that the ASTs match what was compiled. Bundler configurations that mark modules side-effect free must keep the generated import.
+The generated module installs and decodes with `globalThis.Function` blocked. Benchmark the actual workload rather than assuming a performance equivalence with JIT. Regenerate the file whenever a schema definition or the Effect version changes; installation trusts that the ASTs match what was compiled. Installing a generated module replaces the entries of the schemas it targeted, but keeps a compiled decoder already installed for a dependency it merely reaches, such as a nested schema compiled by an earlier module; target that dependency explicitly to replace it. Bundler configurations that mark modules side-effect free must keep the generated import.
 
 **Reach for it when** you want compiled decoders where `new Function` is unavailable (strict CSP, locked-down runtimes) or you want no code generation at startup. It trades a build step and a regenerate-on-change rule for that.
 
@@ -190,7 +190,7 @@ The generated module installs and decodes with `globalThis.Function` blocked. Be
 
 A `Getter<T, E, R>` is one direction of a conversion: takes an optional encoded value and returns an optional decoded value, possibly failing with an issue or requiring services. Getters are the atoms of the v4 transformation model.
 
-**Mental model.** A validating, possibly-effectful `map` for one leg of a codec. Built-in getters: `transform` (pure map), `transformEffect` (map that can reject or use services), `forbiddenEncoding` (the encode leg of a decode-only conversion), `transformOptional` (operate on the `Option` of presence — key to optional-field migrations), `checkEffect` (async validation), `passthrough`/`required`/`omit`, and ready-made conversions `String()`, `Number()`, `trim()`, `parseJson()`, `encodeBase64()`. When a getter must see a missing value *and* run an Effect, use `transformOptionalEffect((option, parseOptions) => Effect<Option>)`.
+**Mental model.** A validating, possibly-effectful `map` for one leg of a codec. Built-in getters: `transform` (pure map), `transformEffect` (map that can reject or use services), `forbiddenEncoding` (the encode leg of a decode-only conversion), `transformOptional` (operate on the `Option` of presence — key to optional-field migrations), `checkEffect` (async validation), `passthrough`/`required`/`omit`, and ready-made conversions `String()`, `Number()`, `trim()`, `parseJson()`, `encodeBase64()`. The text-encoding getters `encodeBase64`, `encodeBase64Url`, `encodeHex`, and `encodeUriComponent` fail with `SchemaIssue.InvalidValue` ("a well-formed Unicode string") when the string being encoded contains an unpaired UTF-16 surrogate, so `Schema.StringFromBase64` and its siblings report such text as an encoding issue instead of corrupting it or throwing. When a getter must see a missing value *and* run an Effect, use `transformOptionalEffect((option, parseOptions) => Effect<Option>)`.
 
 **Getters are data, operated on by functions.** A `Getter` is a tagged union (`Passthrough`, `Transform`, `TransformOptional`, `TransformEffect`, `TransformOptionalEffect`) whose values expose only `pipe`. Chain and run them with the dual functions `SchemaGetter.map`, `SchemaGetter.compose`, and `SchemaGetter.run` (there are no `getter.map`, `getter.compose`, or `getter.run` members, no public `new SchemaGetter.Getter(...)` constructor, and no `SchemaGetter.onSome` / `onNone` — use `transformEffect` for present values and `transformOptionalEffect` when the missing case matters).
 
@@ -309,7 +309,7 @@ const email = Schema.decodeUnknownSync(WorkEmail)("  Ada.Lovelace@Example.COM ")
 
 A compiler and persistence pipeline for schema structure. A live `Document` holds a representation root plus shared references; unlike persisted JSON, it may still contain runtime compiler callbacks and non-JSON annotation values. `toJson` is the explicit storage/transport boundary.
 
-**Mental model.** Lower a schema with `Schema.toRepresentation(schema)` (or its AST with `SchemaRepresentation.toRepresentation(ast)`), then choose a branch: persist with `toJson`; compile to JSON Schema with `toJsonSchemaDocument`; or wrap with `toMultiDocument` and generate TypeScript via `toCodeDocument`. Multiple roots use `toRepresentations`, sharing one reference environment.
+**Mental model.** Lower a schema with `Schema.toRepresentation(schema)` (or its AST with `SchemaRepresentation.toRepresentation(ast)`), then choose a branch: persist with `toJson`; compile to JSON Schema with `toJsonSchemaDocument`; or pass `document.representation` and `document.references` to [Codegen](#codegen) to generate TypeScript. Multiple roots use `toRepresentations`, sharing one reference environment; `toMultiDocument` wraps a single document in that multi-root shape.
 
 ```ts
 import { Schema, SchemaRepresentation } from "effect"
@@ -323,19 +323,63 @@ const document = Schema.toRepresentation(CompBand)
 const persisted = SchemaRepresentation.toJson(document)
 const restoredDocument = SchemaRepresentation.fromJson(persisted)
 
-// Generate TypeScript source — e.g. typed comp models for a partner team.
-const multi = SchemaRepresentation.toMultiDocument(document)
-const codeDoc = SchemaRepresentation.toCodeDocument(multi)
-const firstCode = codeDoc.codes[0]
-if (firstCode) {
-  console.log(firstCode.runtime) // the Schema.Struct({ ... }) expression as a string
-  console.log(firstCode.Type)    // the corresponding TypeScript type as a string
-}
+// Rebuild a runtime schema (typed as Schema.Top), then restate its static type.
+// Every check and declaration needs its reviver; Schema.Int carries isInt.
+const restored = SchemaRepresentation.fromRepresentation(restoredDocument, {
+  revivers: [SchemaRepresentation.isIntReviver]
+})
+const RestoredCompBand = Schema.make<Schema.Codec<typeof CompBand.Type>>(restored.ast)
+Schema.decodeUnknownSync(RestoredCompBand)({ level: 5, salaryMid: 190_000 })
+
+// Compile the same document to JSON Schema.
+const jsonSchema = SchemaRepresentation.toJsonSchemaDocument(document)
 ```
 
-`fromRepresentation(document, { revivers })` reconstructs a runtime schema; no declaration/check revivers are installed implicitly — schemas such as `Schema.SemVer`, `Schema.SemVerRange`, `Schema.Rational`, and the `Schema.isAscii` check need their revivers (`SemVerReviver`, `SemVerRangeReviver`, `RationalReviver`, `isAsciiReviver`) passed explicitly, and a missing one fails with `Missing reviver for <id>`. `toCodeDocument` omits an annotation whose value cannot be written as a source literal rather than emitting a wrong object literal, so generated code may carry fewer annotations than the live schema. The multi-root twin is `fromRepresentations`. Persisted documents using an older representation format are not wire-compatible; regenerate them or perform an explicit migration before loading them with the current pipeline. That includes older documents containing a `oneOf` union, whose mode now lives at `{ options: { mode: "oneOf" } }` (`SchemaAST.Union.options?.mode`, not a top-level field); the public `Schema.Union(members, { mode })` call is unaffected. Importing external JSON Schema patterns also requires an explicit trust choice: the default is to reject them, `{ patterns: "apply" }` evaluates patterns from a trusted document, and `{ patterns: "ignore" }` knowingly weakens validation.
+`fromRepresentation(document, { revivers })` reconstructs a runtime schema; no declaration/check revivers are installed implicitly, not even for `Schema.Int` (`isIntReviver`) — schemas such as `Schema.SemVer`, `Schema.SemVerRange`, `Schema.Rational`, and the `Schema.isAscii` check need their revivers (`SemVerReviver`, `SemVerRangeReviver`, `RationalReviver`, `isAsciiReviver`) passed explicitly, and a missing one fails with `Missing reviver for <id>`. The multi-root twin is `fromRepresentations`. Persisted documents using an older representation format are not wire-compatible; regenerate them or perform an explicit migration before loading them with the current pipeline. That includes older documents containing a `oneOf` union, whose mode now lives at `{ options: { mode: "oneOf" } }` (`SchemaAST.Union.options?.mode`, not a top-level field); the public `Schema.Union(members, { mode })` call is unaffected. Importing external JSON Schema patterns also requires an explicit trust choice: the default is to reject them, `{ patterns: "apply" }` evaluates patterns from a trusted document, and `{ patterns: "ignore" }` knowingly weakens validation.
+
+> **Migration:** `SchemaRepresentation.toCodeDocument`, `CodeDocument`, `Artifact`, and `makeCode` were removed. Generate source with `Codegen.Module.addSchemas` and `print` ([Codegen](#codegen)); where you called `makeCode(runtime, Type)`, build the `{ runtime, Type }` object directly. Built-in schemas no longer carry a `toCode` annotation, so read generated code from `Codegen` instead of from `annotations.toCode`.
 
 **Reach for it when** you need code generation, JSON Schema compilation/import, or a deliberately persisted schema representation with shared references.
+
+## Codegen
+
+`effect/Codegen` — experimental
+
+A mutable builder for TypeScript source modules, and the generator that turns schema representations into source. A `Codegen.Module` hands out **bindings** — references to declarations or imports whose printed names are settled only when the module prints — so generated names never collide, imports get aliased when needed, and declarations come out in dependency order. Compose snippets with the `` Codegen.code`...` `` template tag and `Codegen.join`; raw strings are emitted unchanged, and the builder does not parse arbitrary source.
+
+**Mental model.** `addSchemas({ Name: representation }, { references })` registers an exported `type` alias plus a runtime schema `const` for each root, together with the definitions they reference, and returns a `ReadonlyMap` from each requested name to its declaration binding. The map keys stay the requested names even if a declaration had to be renamed. `declare(name)` reserves your own binding, `define(binding, fragments, dependencies)` supplies its source, and `print()` renders imports, then declarations, then anything appended with `add`. Pass `{ typeOnly: true }` to emit types only.
+
+```ts
+// @effect-diagnostics experimentalApiUsage:off
+import { Codegen, Schema } from "effect"
+
+const CompBand = Schema.Struct({ level: Schema.Int, salaryMid: Schema.Int })
+const { representation, references } = Schema.toRepresentation(CompBand)
+
+const module = new Codegen.Module()
+const generated = module.addSchemas({ CompBand: representation }, { references })
+
+// Add a declaration next to the generated schema; bindings resolve to final names.
+const compBand = generated.get("CompBand")
+const SchemaNs = Codegen.importNamespace("effect/Schema", "Schema")
+const codec = module.declare("CompBandJson")
+if (compBand !== undefined) {
+  module.define(codec, [Codegen.code`export const ${codec} = ${SchemaNs}.toCodecJson(${compBand})`], [compBand])
+}
+
+const source = module.print()
+// import * as Schema from "effect/Schema"
+//
+// export type CompBand = { readonly "level": number, readonly "salaryMid": number }
+//
+// export const CompBand = Schema.Struct({ "level": Schema.Int, "salaryMid": Schema.Int })
+//
+// export const CompBandJson = Schema.toCodecJson(CompBand)
+```
+
+Built-in schemas and checks are written from the representation ID and arguments recorded when the schema was created, including after a JSON round trip, so a mutable argument such as a `Date` bound prints with its original value even if the object was changed later. A custom declaration or filter needs a `toCode` annotation (`SchemaRepresentation.Generation.Declaration` / `Check`), which also takes precedence over a built-in; a missing one throws `Missing toCode callback` with its document path, and so does replacing a built-in's representation ID without supplying one. A callback must interpolate the code strings it receives unchanged and return a supported expression (imports, qualified names, generic and structural types, API calls, literal/object/array arguments, zero-argument arrows); move anything else, such as a function with local declarations, into an imported helper. Recursive representations need explicit suspensions. When your own declaration uses a returned binding eagerly, list it in `define`'s dependencies; a missing definition or an eager cycle throws when printing. Bindings throw if coerced to a string, so always embed them through `code`.
+
+**Reach for it when** you generate schema source — from a stored representation, an imported JSON Schema, or an OpenAPI document — or any TypeScript module whose names and imports must be managed rather than concatenated.
 
 ## SchemaIssue
 
@@ -501,6 +545,19 @@ const orgDoc = Schema.toJsonSchemaDocument(OrgNode)
 
 // Generation always targets Draft 2020-12; other dialects are pure conversions.
 const draft07 = JsonSchema.toDocumentDraft07(orgDoc) // also toDocumentDraft04, toMultiDocumentOpenApi3_1
+```
+
+**Reading OpenAPI schemas.** `JsonSchema.fromSchemaOpenApi3_1(schema)` and `fromSchemaOpenApi3_0(schema)` convert one OpenAPI schema object into a Draft 2020-12 document. Their unstable `onReference` option reports the original string of every `$ref` the converter visits (and every `$dynamicRef` under 3.1), with `{ keyword }`, synchronously and before rewriting. Use it to collect the components to look up, without a second walk. Resolving and deduplicating them stays with the caller.
+
+```ts
+import { JsonSchema } from "effect"
+
+const referenced = new Set<string>()
+JsonSchema.fromSchemaOpenApi3_1(
+  { properties: { manager: { $ref: "#/components/schemas/Employee" } } },
+  { onReference: (reference) => referenced.add(reference) }
+)
+// referenced: Set { "#/components/schemas/Employee" }
 ```
 
 **Which model owns which artifact.** A value schema knows a shape. It does not know methods, paths, parameter locations, status codes, per-endpoint errors, security, or media types; those facts live on the assembled `HttpApi`. So **derive JSON Schema from `Schema` for value contracts, and derive the OpenAPI document from the API** with [`OpenApi.fromApi`](../interfaces/http-api#openapi). Point a generator at the wrong model and its output silently lacks everything that only the other model records.
@@ -717,4 +774,4 @@ Two limits of derived generators shape the rest: `Arbitrary.schema` produces val
 
 Official guide: [Schema to Arbitrary](https://effect.website/docs/v4/schema/arbitrary).
 
-**Reach for it when** writing tests for schemas — especially custom transformations and refinements. `verifyGeneration(options?)` runs a native `Arbitrary.checkEffect` property (20 runs by default) that generated values satisfy `Schema.is`; `verifyRoundTrip(options?)` (with an Effect-returning `verifyRoundTripEffect` twin) checks decode∘encode round trips. Both take `Arbitrary.CheckOptions` (`{ seed, runs, maxDiscards, maxShrinks, replay }`) directly, bound unsuccessful generation, and report the shrunk input and replay token on failure. `decoding().fail(input, message)` pins down error messages; `decoding().failEffect` / `encoding().succeedEffect` / `encoding().failEffect` are the lazy-`Effect` twins of `fail` / `succeed`.
+**Reach for it when** writing tests for schemas — especially custom transformations and refinements. `verifyGeneration(options?)` runs a native `Arbitrary.checkEffect` property (20 runs by default) that generated values satisfy `Schema.is`; `verifyRoundTrip(options?)` (with an Effect-returning `verifyRoundTripEffect` twin) checks decode∘encode round trips. Both take `Arbitrary.CheckOptions` (`{ seed, runs, maxDiscards, maxShrinks, replay }`) directly, bound unsuccessful generation, and report the shrunk input and replay token on failure. An `Exhausted` result (and an `Arbitrary.SampleError` from sampling) carries a `diagnostics` array naming each pattern check that could not guide generation and its schema path, which is usually why the discard budget ran out. Failing string inputs shrink by deleting characters anywhere in the string, so a replay token recorded against an older build may need recording again. `decoding().fail(input, message)` pins down error messages; `decoding().failEffect` / `encoding().succeedEffect` / `encoding().failEffect` are the lazy-`Effect` twins of `fail` / `succeed`.

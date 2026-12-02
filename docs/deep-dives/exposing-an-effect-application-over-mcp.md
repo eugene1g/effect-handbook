@@ -27,10 +27,10 @@ The same `Toolkit` value serves both surfaces. Define each tool once with `Tool.
 
 **What Effect does not ship.** Say this plainly in design reviews so nobody waits for it:
 
-- **Only a minimal MCP client.** [`McpClient`](../systems/mcp#mcpclient) (experimental) discovers and calls a remote server's tools, prompts, resources, and Agent Skills on `2025-11-25` or `2026-07-28`, and `McpClient.toolkit` hands the remote tools (or an approved snapshot of them) to a model. It has no OAuth, retries, sampling, elicitation, or subscriptions, and remote tools still follow the rules for [dynamic and MCP-sourced tools](building-a-production-ai-capability#adjacent-capabilities-same-discipline).
+- **Only a minimal MCP client.** [`McpClient`](../systems/mcp#mcpclient) (experimental) discovers and calls a remote server's tools, prompts, resources, and Agent Skills on `2025-03-26` through `2026-07-28`, and `McpClient.toolkit` hands the remote tools (or an approved snapshot of them) to a model. On `2026-07-28` it surfaces a paused tool call as `InputRequiredError` so your code can answer it and call again. It has no OAuth, retries, server-to-client requests (session-era sampling, elicitation, roots), or subscriptions, and remote tools still follow the rules for [dynamic and MCP-sourced tools](building-a-production-ai-capability#adjacent-capabilities-same-discipline).
 - **No OAuth helpers.** Nothing verifies tokens, serves protected-resource metadata, or issues challenges. You write a middleware and a route; this guide shows both.
 - **No Tasks extension helpers.** Long-running work has no built-in task handle. Return a job id from a tool and expose its status as a tool or resource. The server's `extensions` option advertises extension capabilities, but implementing an extension is your code.
-- **No full legacy HTTP transport.** `layerHttp` implements the single-endpoint Streamable HTTP topology only: no standalone GET event stream, no event resumption, and no session expiry. Client-initiated session termination is available as an opt-in: pass `allowSessionTermination: true` and DELETE on the session path interrupts active requests and returns `404` for subsequent ones.
+- **No full legacy HTTP transport.** `layerHttp` implements the single-endpoint Streamable HTTP topology only: no standalone GET event stream, no event resumption, and no time-based session expiry. Sessions are bounded by count instead: `maxSessions` (default `10_000`) evicts the least recently used idle sessions when a new client initializes, and an evicted session id gets `404`, so session clients must handle re-initialization. Client-initiated session termination is available as an opt-in: pass `allowSessionTermination: true` and DELETE on the session path interrupts active requests and returns `404` for subsequent ones.
 
 ## Choose transports and protocol eras
 
@@ -38,7 +38,7 @@ The same `Toolkit` value serves both surfaces. Define each tool once with `Tool.
 
 Pick the transport by who launches the process.
 
-- **stdio** (`McpServer.layerStdio`) — the client starts your server as a subprocess and speaks newline-delimited JSON-RPC over stdin/stdout. Use it for desktop assistants and IDEs on the user's machine. The process runs as the user, so authentication is the operating system's job. Stdout carries protocol frames only: route logs to stderr, or the first log line corrupts the stream. When the client closes stdin, accepted requests finish, open subscriptions end, and the process exits with code `0`.
+- **stdio** (`McpServer.layerStdio`) — the client starts your server as a subprocess and speaks newline-delimited JSON-RPC over stdin/stdout. Use it for desktop assistants and IDEs on the user's machine. The process runs as the user, so authentication is the operating system's job. Stdout carries protocol frames only: route logs to stderr, or the first log line corrupts the stream. When the client closes stdin, accepted requests finish, open subscriptions end, and the process exits with code `0`; a handler that never completes keeps it alive, so pass `onStdinEnd: "interrupt"` when a vanished client should stop in-flight work (handlers are interrupted and their finalizers run, with no further responses).
 - **Streamable HTTP** (`McpServer.layerHttp`) — your server listens and remote clients POST JSON-RPC to one path. Use it for shared, multi-tenant deployments. You must authenticate every request.
 
 `layerHttp` provides `McpServer`, can fail to build with `Cause.IllegalArgumentError`, and requires `HttpRouter.HttpRouter` plus whatever its `registrations` still need per request (next section): it registers a POST route at `path` on whatever router is in context, and answers GET, PUT, PATCH, and OPTIONS on that path with `405`. DELETE also returns `405` unless session termination is explicitly enabled. Its boundary checks are strict:
@@ -46,6 +46,8 @@ Pick the transport by who launches the process.
 - a request that carries an `Origin` header gets `403` unless that exact origin is in `allowedOrigins`; requests without `Origin` (command-line agents, server-to-server calls) pass;
 - POST requires `Content-Type: application/json` (`415` otherwise) and an `Accept` header listing both `application/json` and `text/event-stream` (`406` otherwise);
 - a POST that carries only notifications is answered with `202`.
+
+Each rejection (and a `404` for an unknown or evicted `MCP-Session-Id`) carries a JSON-RPC error body explaining it, so a client log shows the reason rather than a bare status.
 
 Because OPTIONS returns `405`, the endpoint does not answer browser CORS preflights. Most MCP clients are not browsers; if one is, make that decision deliberately in front of the route.
 
@@ -183,7 +185,7 @@ The model reads names, descriptions, and parameter descriptions to decide what t
 - **Describe parameters, bound them, and give an example value.** `Schema.Int.check(Schema.isBetween(...))` both validates and appears in the JSON Schema.
 - **Never accept the tenant, the actor, or a role as an argument.** Those come from the verified token. If the parameter schema has no `tenantId`, the model cannot pass one.
 
-Annotations become MCP tool hints: `Tool.Title` → `title`, `Tool.Readonly` → `readOnlyHint`, `Tool.Destructive` → `destructiveHint`, `Tool.Idempotent` → `idempotentHint`, `Tool.OpenWorld` → `openWorldHint`. The protocol defaults are pessimistic — a tool is assumed destructive and open-world unless you say otherwise — so annotate safe tools explicitly. Hints are advisory: a host may use them to decide when to ask the user, but clients are told not to trust them from untrusted servers, and your handler must enforce what the hint claims.
+Annotations become MCP tool hints: `Tool.Title` → `title`, `Tool.Readonly` → `readOnlyHint`, `Tool.Destructive` → `destructiveHint`, `Tool.Idempotent` → `idempotentHint`, `Tool.OpenWorld` → `openWorldHint`. The protocol defaults are pessimistic — a tool is assumed destructive and open-world unless you say otherwise — so annotate safe tools explicitly. `Tool.Readonly` alone already lists the tool with `destructiveHint: false`; set `Tool.Destructive` only when a write tool is not destructive. Hints are advisory: a host may use them to decide when to ask the user, but clients are told not to trust them from untrusted servers, and your handler must enforce what the hint claims.
 
 `Tool.Strict` changes validation, not just advertising. A strict tool advertises `additionalProperties: false` and the server rejects undeclared argument keys; a non-strict tool advertises `additionalProperties: true` and drops them. Use strict mode on writes, where a misspelled argument should fail rather than be ignored. Parameters must encode to an object-root JSON Schema (a `Schema.Struct`); use `Tool.EmptyParams` for a tool without parameters.
 
@@ -690,7 +692,7 @@ The nonce makes every sealed state unique; it does not by itself stop a replay w
 
 ### One gate for both eras
 
-A toolkit handler must return the tool's success type, so it cannot return `InputRequired`. A tool that needs the stateless round trip is registered at the lower level, through the `McpServer.McpServer` service's `addTool`, with a hand-written `McpSchema.Tool` descriptor and a handler that returns `CallToolResult | InputRequired`, may fail only with `InternalError | InvalidParams`, and may require only `McpRequestContext`. In exchange you own everything the toolkit path does for you: decode the arguments, build the result, and map failures.
+A toolkit tool can pause too: declare `failure: McpSchema.InputRequired` and fail the handler with it, and `McpServer.toolkit` sends an `input_required` result (see [human input](../systems/mcp#request-context-client-gating-and-human-input)). The gate below instead uses the lower level, the `McpServer.McpServer` service's `addTool`, because it branches by era, composes a hand-built result per outcome, and keeps the principal check out of the tool's typed requirements: a hand-written `McpSchema.Tool` descriptor and a handler that returns `CallToolResult | InputRequired`, may fail only with `InternalError | InvalidParams`, and may require only `McpRequestContext`. In exchange you own everything the toolkit path does for you: decode the arguments, build the result, and map failures.
 
 **Contextual.** The ports from the previous blocks are repeated as declarations so this block compiles alone. Merge `SubmitProposals` into `CompCapabilities`; it needs `McpServer.McpServer`, which the transport Layer provides.
 
@@ -874,7 +876,9 @@ Read the gate as four guarantees. The user confirms the exact proposal ids and t
 - **Declared failures** (`failure` on `Tool.make`) are part of the contract. The client receives them as an `isError: true` result — the error's `message` under `failureMode: "error"` when it is an `Error` with a message, otherwise the payload's JSON encoding through the failure schema — and the server neither logs nor reports them. Use them for outcomes the model can act on: band not found, insufficient scope, a conflicting request id. They are visible to the client, so keep internal detail out.
 - **Everything else** — undeclared failures, defects, results that fail their own `success` schema — reaches the client only as a fixed internal-error message, and is logged at error level and handed to every configured `ErrorReporter`. Turn infrastructure failures into defects with `Effect.orDie` rather than widening the tool's contract with them.
 
-In the low-level `addTool` path, the mapping is yours: a handler's `InternalError` message is sent to the client as an `isError` result on `2025-11-25` and later, so put only a fixed message in it, and log or report the cause yourself.
+Every server-generated error result is classified in `_meta["website.effect/toolError"]` (decode with `McpSchema.ToolErrorInfo`): `failure` with the declared error's `_tag`, `invalidInput`, or `internal`, so an Effect-aware client can branch without parsing text. A handler that fails with `McpSchema.InvalidParams` outside its declared failures is reported as invalid input, like a schema rejection.
+
+In the low-level `addTool` path, the mapping is yours: a handler's `InternalError` message is sent to the client as an `isError` result (classified `internal`) on `2025-11-25` and later, so put only a fixed message in it, and log or report the cause yourself.
 
 **Retries and idempotency.** Clients retry: a stateless client after a dropped stream, any client after a timeout, a model that did not see the first result. Every write tool needs a key that identifies the intent:
 
@@ -968,7 +972,7 @@ Reporters are read from the context in which the toolkit is registered, so provi
 
 ## Test it in-process
 
-`HttpRouter.toWebHandler` builds the server Layer and returns `{ handler, dispose }`, where `handler` turns a Web `Request` into a `Response`. A test can drive the real transport — origin, media-type, and header checks included — without a socket. The stateless era makes this especially simple: every request is self-describing, so there is no session to set up.
+`HttpRouter.toWebHandler` builds the server Layer and returns `{ handler, ready, dispose }`, where `handler` turns a Web `Request` into a `Response`. A test can drive the real transport — origin, media-type, and header checks included — without a socket. The stateless era makes this especially simple: every request is self-describing, so there is no session to set up.
 
 **Runnable.** A complete `@effect/vitest` test file.
 
@@ -1091,7 +1095,7 @@ Handler logic itself — scope checks, idempotency, tenant filters — is ordina
 ## Production checklist
 
 - **Protocols.** List only the adapters you test; at most one stateless adapter; session clients need sticky routing, stateless requests do not.
-- **Transport boundary.** `allowedOrigins` set to exact origins; logs on stderr for stdio; request-size limits and rate limits at the edge; no reliance on GET streams, resumption, or session expiry, which `layerHttp` does not implement.
+- **Transport boundary.** `allowedOrigins` set to exact origins; logs on stderr for stdio, and `onStdinEnd: "interrupt"` where a vanished client must stop in-flight work; request-size limits and rate limits at the edge; `maxSessions` sized for session clients, which must re-initialize after a `404`; no reliance on GET streams, resumption, or time-based session expiry, which `layerHttp` does not implement.
 - **Entrypoint.** Capability and MCP Layers merged directly into `HttpRouter.serve`; shared services (database, repositories, token verifier, request-state secret) provided outside it.
 - **Authentication.** Public protected-resource metadata; `401` challenges that point at it; tokens verified for signature, issuer, audience equal to your resource URI, and expiry; the principal built from claims only.
 - **Authorization.** Baseline scope at the edge, per-tool scopes in handlers, declared `InsufficientScope` failures that tell the model to ask for re-authorization; `Principal` declared as a request-level dependency and supplied only by middleware; a low-level handler that finds none dies.
@@ -1101,5 +1105,5 @@ Handler logic itself — scope checks, idempotency, tenant filters — is ordina
 - **Idempotency.** Every write keyed by intent (natural key or a scoped client request id), claimed atomically with the write, first outcome replayed; never keyed on the JSON-RPC id.
 - **Failures.** Domain outcomes declared; infrastructure failures turned into defects; an `ErrorReporter` provided to the capability Layers; fixed messages in low-level `InternalError`s.
 - **Audit.** Subject, client id, tenant, tool, arguments digest, and idempotency key recorded for every write; `clientInfo` treated as self-reported.
-- **Tracing.** Dashboards keyed on the OpenTelemetry MCP span names (`tools/call <name>`) and `mcp.*` attributes; tool arguments recorded only where traces may hold user data (`Toolkit.RecordToolArguments`).
+- **Tracing.** Dashboards keyed on the OpenTelemetry MCP span names (`tools/call <name>`, named only for registered tools) and `mcp.*` attributes; tool arguments recorded only where traces may hold user data (`Toolkit.RecordToolArguments`).
 - **Upgrades.** All MCP modules are unstable: pin Effect, rerun the in-process suite and the catalog snapshot on every upgrade.

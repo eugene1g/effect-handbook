@@ -189,7 +189,7 @@ Note: `ConfigProvider.fromDotEnv()` returns an `Effect<ConfigProvider, PlatformE
 
 Use when config must come from somewhere other than env vars, or to inject a fixed in-memory provider in tests.
 
-Also available: `ConfigProvider.fromDotEnvContents(text, { expandVariables? })` parses `.env` text that is already in memory (no `FileSystem`; `${VAR}` expansion is off unless requested, and expansion preserves replacement-pattern tokens such as `$&` inside expanded values rather than re-interpreting them). Without an `{ env }` option, `fromEnv()` merges `process.env` with `import.meta.env` when the bundler defines it.
+Also available: `ConfigProvider.fromDotEnvContents(text, { expandVariables? })` parses `.env` text that is already in memory (no `FileSystem`; `${VAR}` expansion is off unless requested, and expansion preserves replacement-pattern tokens such as `$&` inside expanded values rather than re-interpreting them). Without an `{ env }` option, `fromEnv()` merges `process.env` with `import.meta.env` when the bundler defines it, and takes that snapshot **at its first lookup**, not when the provider is created: variables set after import but before the first read are seen, while every later lookup (including through `nested`, `constantCase`, or `mapInput` derivations) reuses the snapshot. To fix the snapshot at a chosen moment, pass `ConfigProvider.fromEnvRecord({ ...process.env })`; `fromEnv({ env })` behaves like `fromEnvRecord(env)`.
 
 When `expandVariables` is enabled, expanded replacements are not rescanned: self and circular references terminate instead of overflowing the stack, escaped `\$NAME` stays literal, and a default is used when a reference expands to an empty value. Do not treat dotenv expansion as recursive shell evaluation.
 

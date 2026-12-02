@@ -6,7 +6,9 @@
 
 `effect/http/FindMyWay` — unstable
 
-The mutable radix-tree engine under `HttpRouter`. `make<A>()` creates a router; `on(methods, path, handler)` and `all(path, handler)` register values; `find(method, url)` returns the handler plus decoded path and search parameters, while `has` only tests a route. Options control trailing/duplicate slash handling, case sensitivity, and maximum parameter length.
+The mutable radix-tree engine under `HttpRouter`. `make<A>()` creates a router; `on(methods, path, handler)` and `all(path, handler)` register values; `find(method, url)` returns the handler plus decoded path and search parameters, while `has` only tests a route. Options control trailing/duplicate slash handling, case sensitivity, and maximum parameter length; `useSemicolonDelimiter` (default `true`) ends the path at the first `;`, and `decodeStaticPath` (default `true`) percent-decodes the whole path before matching.
+
+The defaults normalize: `/Employees//42/` reaches `/employees/:id`, and so does `/%65mployees/42`. When a proxy or gateway authorizes by path prefix, that normalization can route a request the proxy saw as a different path. `FindMyWay.strictConfig` turns it all off (case-sensitive, no trailing- or duplicate-slash folding, `;` as an ordinary character, static text matched as received); spread it to override single fields, and pass it as `HttpRouter.serve(app, { routerConfig: FindMyWay.strictConfig })`. Parameter values are still decoded, so a rule like "block `/files/secret`" can still be reached as `/files/%73ecret` through a `/files/:name` route — enforce such rules on decoded values.
 
 ```ts
 import { FindMyWay } from "effect/http"
@@ -25,7 +27,7 @@ Use it when implementing a router adapter or a specialized dispatch table. Appli
 
 `effect/http/HttpEffect` — unstable
 
-The adapter boundary between an Effect HTTP application and a host. `toWebHandler(app)` produces a Web `(Request) => Promise<Response>` handler; `toWebHandlerLayer(layer)` builds the dependency Layer **immediately** when the handler is created and returns `{ handler, dispose }`. A request that arrives mid-build waits for it; if the build fails, every request rejects with the build error instead of surfacing an unhandled rejection. Eager construction moves cold-start cost to module load and makes a misconfigured deployment fail its first health check rather than its first user. `fromWebHandler` adapts an existing Web handler back into the current Effect request. The lower-level `toHandled` owns request scopes, applies middleware and pre-response hooks, and converts failures into responses — on a handler failure, the request `Scope` still closes with the original cause, so a scope finalizer or middleware can tell a failed request from a successful one even after it's been turned into a response.
+The adapter boundary between an Effect HTTP application and a host. `toWebHandler(app)` produces a Web `(Request) => Promise<Response>` handler; `toWebHandlerLayer(layer)` builds the dependency Layer **immediately** when the handler is created and returns `{ handler, ready, dispose }`. A request that arrives mid-build waits for it; if the build fails, every request rejects with the build error instead of surfacing an unhandled rejection. `ready()` returns a promise that resolves once the handler is installed and rejects with the build error, so a host can await initialization (and fail its startup) before it accepts traffic; `toWebHandlerLayerWith` and `HttpRouter.toWebHandler` return the same `ready`. Eager construction moves cold-start cost to module load and makes a misconfigured deployment fail its first health check rather than its first user. `fromWebHandler` adapts an existing Web handler back into the current Effect request. The lower-level `toHandled` owns request scopes, applies middleware and pre-response hooks (including hooks registered by a middleware that answers without running the app, as `HttpMiddleware.rateLimit` does for a rejected request), and converts failures into responses — on a handler failure, the request `Scope` still closes with the original cause, so a scope finalizer or middleware can tell a failed request from a successful one even after it's been turned into a response.
 
 ```ts
 import { Effect } from "effect"
@@ -100,6 +102,18 @@ HTTP trace propagation interop. `toHeaders(span)` emits W3C `traceparent` and co
 
 Parsing is strict: trace and span IDs must be lowercase hex in `traceparent`, `b3`, and `X-B3-*`, and `traceparent` flags must be two lowercase hex digits; anything else returns `Option.none()` (probed: an uppercase `traceparent` starts a new trace instead of continuing it). Effect's normal HTTP client/server tracing already uses these helpers. Reach for them only when injecting context into, or extracting it from, a non-Effect HTTP library.
 
+W3C baggage — key/value context such as a tenant or feature flag that travels with a trace — is opt-in and separate from the span. `HttpTraceContext.CurrentBaggage` is a `Context.Reference` holding a `ReadonlyMap<string, { value, properties? }>` (empty by default, so reading it adds no requirement). `HttpMiddleware.baggage` sets it from the request's `baggage` header and leaves it alone when the header is absent; [`HttpClient.withBaggage`](http-client#tracing-span-names-and-baggage) forwards it. `baggageFromHeader` / `baggageToHeader` convert by hand: decoding skips malformed members, percent-decodes values (invalid UTF-8 becomes U+FFFD), and keeps the last value of a duplicate key. Baggage is whatever the caller sent: never use it for authorization, and validate anything you act on.
+
+```ts
+import { Effect } from "effect"
+import { HttpMiddleware, HttpServerResponse, HttpTraceContext } from "effect/http"
+
+export const whoIsCalling = Effect.gen(function*() {
+  const baggage = yield* HttpTraceContext.CurrentBaggage
+  return HttpServerResponse.text(baggage.get("tenant")?.value ?? "unknown") // a label, not an identity
+}).pipe(HttpMiddleware.baggage)
+```
+
 ## MultipartParser
 
 `effect/http/MultipartParser` — unstable
@@ -124,7 +138,13 @@ Prefix removal counts matched URL segments, including parameterized prefixes, ra
 
 For typed route middleware, `HttpRouter.middleware` tracks services it provides, errors it handles, errors it may add, and requirements that remain. Its `.layer` supplies both provided request services and handlers for the declared `handles` errors. Global middleware errors remain visible in the error channel returned by `HttpRouter.toHttpEffect`; they are not silently erased.
 
-> **Warning:** **Every entrypoint builds its own router in a fresh, forked layer memo map.** `HttpRouter.serve(appLayer)` merges `appLayer` with a *new* `HttpRouter` rather than reusing one the app provides itself — a route registered via `Layer.provide(HttpRouter.layer)` *inside* `appLayer` builds against that private router and is never mounted on the router `serve` actually serves. Pass routes as Layers merged directly into the argument of `serve` (as in the example below), not nested behind their own `HttpRouter.layer` provision. The same rule governs every entrypoint — `serve`, `toWebHandler`, `toHttpEffect` — so **layers first built inside one entrypoint are private to it**: a stateful service built there is not shared with a sibling entrypoint or the surrounding application, and building the same service inside two entrypoints can construct it twice depending on build order. Provide services that must be shared outside an entrypoint higher up, outside `serve`'s argument, so every entrypoint's forked memo map reuses the already-built instance instead of rebuilding it. This also governs composing RPC over HTTP: put the RPC protocol and its handler layer in the app passed to `serve`, for example `HttpRouter.serve(RpcLayer.pipe(Layer.provideMerge(RpcServer.layerProtocolHttp({ path: "/rpc" }))))`, not behind a separately-provided router.
+`HttpRouter.toHttpEffect(appLayer)` turns a route Layer into one app-effect with its **own** router, which also stands in for `HttpRouter.layer` inside that app. Mount it under a route of an outer app (for example `router.add("*", "/admin/*", guard(adminApp))`) and its routes and middleware are reachable only through that mount, even when it is built inside `serve` or `toWebHandler`; its router reads `RouterConfig` from where `toHttpEffect` runs, not from the outer server's `routerConfig`.
+
+**Migration:** sub-app routes used to register on the outer server's router as a side effect, so they also answered without passing the guard of the route that mounts them; that leak is gone, so register any route that must be reachable directly on the outer app. `HttpRouter.serve` likewise always builds its own router instead of reusing an `HttpRouter.layer` built outside it, and its `routerConfig` option now always applies.
+
+A wildcard route `/files/*` also serves the bare prefix `/files`, unless `/files` has its own route, which takes precedence whatever the registration order. Path parameters are recorded as sent in server spans and logs; mark secret ones with `redactedParams` — `HttpRouter.add("GET", "/hooks/:id/:secret", handler, { redactedParams: ["secret"] })` (`"*"` names the wildcard) — and `HttpMiddleware.tracer` and `logger` record `/hooks/123/REDACTED` instead. Requests that never match the route (404s, CORS preflights answered by global middleware) and the `request` on errors the handler raises keep the path as sent.
+
+> **Warning:** **Every entrypoint builds its own router in a forked layer memo map.** `HttpRouter.serve(appLayer)` always builds a *new* `HttpRouter`, even when `HttpRouter.layer` was already built outside it, so a route registered on a router built outside `serve` — for example a route layer provided to `serve`'s result instead of passed in its argument — is never mounted (probed: `404`). Inside `appLayer`, `HttpRouter.layer` resolves to the server's own router, so a route layer that provides `HttpRouter.layer` itself is still served. Pass routes in the argument of `serve` (as in the example below). The same rule governs every entrypoint — `serve`, `toWebHandler`, `toHttpEffect` — so **layers first built inside one entrypoint are private to it**: a stateful service built there is not shared with a sibling entrypoint or the surrounding application, and building the same service inside two entrypoints can construct it twice depending on build order. Provide services that must be shared outside an entrypoint higher up, outside `serve`'s argument, so every entrypoint's forked memo map reuses the already-built instance instead of rebuilding it. This also governs composing RPC over HTTP: put the RPC protocol and its handler layer in the app passed to `serve`, for example `HttpRouter.serve(RpcLayer.pipe(Layer.provideMerge(RpcServer.layerProtocolHttp({ path: "/rpc" }))))`, not behind a separately-provided router.
 
 ```ts
 import { NodeHttpServer, NodeRuntime } from "@effect/platform-node"
@@ -175,7 +195,7 @@ const ServerLayer = HttpRouter.serve(AllRoutes).pipe(
 Layer.launch(ServerLayer).pipe(NodeRuntime.runMain)
 ```
 
-> **Note:** **Serverless, same routes.** Swap to `HttpRouter.toWebHandler(AllRoutes.pipe(Layer.provide(HttpServer.layerServices)))` for `{ handler, dispose }` — a `(Request) => Promise<Response>` for Cloudflare Workers, Vercel, Deno, or tests. Route definitions unchanged.
+> **Note:** **Serverless, same routes.** Swap to `HttpRouter.toWebHandler(AllRoutes.pipe(Layer.provide(HttpServer.layerServices)))` for `{ handler, ready, dispose }` — a `(Request) => Promise<Response>` for Cloudflare Workers, Vercel, Deno, or tests, plus `ready()` to await the layer build before taking traffic. Route definitions unchanged.
 
 **Reach for it when** you want hand-rolled routes — webhooks, health endpoints, file exports — without a full schema-described API.
 
@@ -185,7 +205,9 @@ Layer.launch(ServerLayer).pipe(NodeRuntime.runMain)
 
 Abstract server service plus the functions that run an HTTP app. `HttpServer.serve(handler)` binds an app-effect to the bound socket; `HttpServer.logAddress`/`withLogAddress` log the listen address; `HttpServer.layerServices` supplies platform-neutral services to a handler. Provide a concrete server Layer — `NodeHttpServer.layer(createServer, { port })` or the Bun equivalent.
 
-The service's `address` field is a [`NetAddress.SocketAddress`](platform-runtime-hosts#netaddress) — an `InetAddress` (IP plus port) or a `UnixPathAddress`, replacing the old `TcpAddress | UnixAddress` pair. Narrow it with `NetAddress.isInetAddress` before reading `port`, or render it with `HttpServer.formatAddress(address)`. `NodeHttpServer.layerTest` binds port `0` and supplies an `HttpClient` already prefixed with the assigned address. On Bun and Deno, a listen address that cannot be converted fails the Layer with `ServeError`, and a request that arrives while the listener is bound but no app is being served yet is answered `503 Service Unavailable` with `Cache-Control: no-store` and an advisory `Retry-After: 1`, rather than a `404` a cache or health check could mistake for a missing route.
+The service's `address` field is a [`NetAddress.SocketAddress`](platform-runtime-hosts#netaddress) — an `InetAddress` (IP plus port) or a `UnixPathAddress`, replacing the old `TcpAddress | UnixAddress` pair. Narrow it with `NetAddress.isInetAddress` before reading `port`, or render it with `HttpServer.formatAddress(address)`. `NodeHttpServer.layerTest` binds port `0` and supplies an `HttpClient` already prefixed with the assigned address. On Bun and Deno, a listen address that cannot be converted fails the Layer with `ServeError`. On Node, Bun, and Deno, a request that arrives while the listener is bound but no app is being served yet is answered `503 Service Unavailable` with `Cache-Control: no-store` and an advisory `Retry-After: 1`, rather than being left hanging (Node) or answered with a `404` a cache or health check could mistake for a missing route.
+
+The Node, Bun, and Deno servers take `websocket: { highWaterMark }`, the bytes of inbound WebSocket messages that may wait for a reader pull. Node pauses the connection at that mark (64 KiB by default). Bun and Deno cannot pause a server WebSocket and buffer **without limit** by default; with a `highWaterMark`, an overflow closes the socket with code `1008` (messages already queued stay readable), so a client flooding a slow handler is disconnected instead of growing server memory. Set it, together with a per-message size limit, on any directly exposed Bun or Deno server.
 
 ### Request work stays in the request fiber
 
@@ -308,7 +330,9 @@ Response builder. Constructors: `text`, `json`, `html`/`htmlStream`, `uint8Array
 
 `HttpServerResponse.toWeb` — and the Bun and Deno adapters — send no body for statuses `204`, `205`, and `304`, or when asked for a bodyless (`HEAD`) response, even if one was constructed; a raw `ReadableStream` body is cancelled instead of leaking. `HttpServerResponse.omitsBody(response)` exposes the same predicate to custom adapters. Dropping the body of a raw Web `Response` keeps that `Response`'s headers and `Set-Cookie` values; a `204`, `205`, or `304` keeps the outer status and status text, while `HEAD` keeps the raw `Response`'s. Cookies set on the outer response are appended to the native `Set-Cookie` headers instead of replacing them.
 
-`setBody` keeps `content-type` and `content-length` aligned with the replacement body and removes stale values when it has no corresponding metadata. Because pipes apply in order, put an explicit `setHeader` after the body constructor when that header must override body-derived metadata.
+`setBody` keeps `content-type` and `content-length` aligned with the replacement body and removes stale values when it has no corresponding metadata. Because pipes apply in order, put an explicit `setHeader` after the body constructor when that header must override body-derived metadata. Later `setStatus`, `removeHeader`, and cookie modifiers keep an explicit `content-type` or `content-length` instead of resetting it to the body's values (probed). `appendHeader(name, value)` adds to a list-valued header such as `Vary` or `Link` (`Headers.formatLink` builds the value) instead of replacing it; never use it for `Set-Cookie`.
+
+The cookie modifiers (`setCookie`, `expireCookie`, `setCookies`, and their `Unsafe` forms) replace an existing cookie only when its name, domain, **and** path match, so expire a cookie with the same `domain` and `path` it was set with — `expireCookie("session")` after setting `session` with `path: "/"` sends both cookies. `removeCookie(name)` drops every cookie with that name, whatever its domain and path.
 
 For a raw Web `Response`, `toWeb` returns it unchanged when there are no outer headers/cookies to merge. Otherwise it merges into a copy, so immutable headers (such as a fetched response's) work and the original response is not mutated. Outer headers replace matching native headers; cookies append. Its optional `signal` interrupts Effect-backed stream bodies on abort.
 
@@ -341,7 +365,7 @@ const employeeResponse = HttpServerResponse.schemaJson(Employee)({ id: 1, name: 
 
 `effect/http/HttpMiddleware` — unstable
 
-Middleware as a plain function: takes the "rest of the app" (an `Effect` producing a response) and returns a new one. Built-ins: `logger` (applied automatically by `HttpRouter.serve` unless disabled), `tracer`, `cors`, `xForwardedHeaders`, `searchParamsParser`. Define custom middleware with `HttpMiddleware.make`.
+Middleware as a plain function: takes the "rest of the app" (an `Effect` producing a response) and returns a new one. Built-ins: `logger` (applied automatically by `HttpRouter.serve` unless disabled), `tracer`, `cors`, `xForwardedHeaders`, `searchParamsParser`, `compression`, `decompression`, [`rateLimit`](#rate-limiting-requests), and [`baggage`](#httptracecontext). Define custom middleware with `HttpMiddleware.make`.
 
 `HttpMiddleware.xForwardedHeaders({ trustedProxies })` takes a list of `IpNetwork`s or a predicate on the peer's `NetAddress.IpAddress`, and applies `X-Forwarded-*` only when the connecting peer is trusted. It reads `X-Forwarded-For` from the right, skipping trusted hops, so a client-spoofed leftmost entry is ignored; `X-Forwarded-Host` / `X-Forwarded-Proto` are used only when they line up one-to-one with it, replacing `host` and setting `request.protocol`. `request.peerAddress` keeps the transport peer after `remoteAddress` is replaced, and `HttpServerRequest.toURL` reads `request.protocol` rather than the raw header. **Migration:** the bare `HttpMiddleware.xForwardedHeaders` value became this function; pass your proxy networks explicitly.
 
@@ -380,9 +404,9 @@ const withTiming = HttpMiddleware.make((app) =>
 )
 ```
 
-> **Warning:** The built-in `logger` middleware is on by default via `HttpRouter.serve`. Pass `{ disableLogger: true }` to `serve`, or layer `HttpRouter.disableLogger`, to opt out. It logs the method, the path *without* its query string, and the status; a failed request also logs its `Cause`, so keep secrets `Redacted` rather than relying on the logger to hide them.
+> **Warning:** The built-in `logger` middleware is on by default via `HttpRouter.serve`. Pass `{ disableLogger: true }` to `serve`, or layer `HttpRouter.disableLogger`, to opt out. It logs the method, the path *without* its query string (with a matched route's [`redactedParams`](#httprouter) replaced by `REDACTED`), and the status; a failed request also logs its `Cause`, so keep secrets `Redacted` rather than relying on the logger to hide them.
 
-> **Warning:** **`HttpRouter.cors()` with no options answers `Access-Control-Allow-Origin: *`.** Pass an allow-list for anything that is not a public, credential-free API. With a predicate or two or more `allowedOrigins`, the request's `Origin` is echoed only when it is allowed (a predicate is called only for requests that carry an `Origin` header; a request without one gets no allow-origin header), and `Vary: Origin` is always sent — merged with any `Vary` the response or compression already set — so a shared cache cannot serve one origin's answer to another. A single allowed origin is sent as a constant, also with `Vary: Origin`. With `allowedHeaders` left empty, a preflight reflects whatever `Access-Control-Request-Headers` the browser asked for. `allowedMethods` defaults to `GET`, `HEAD`, `PUT`, `PATCH`, `POST`, and `DELETE`; a browser only sends a cross-origin `QUERY` request after you add `"QUERY"` to that list.
+> **Warning:** **`HttpRouter.cors()` with no options answers `Access-Control-Allow-Origin: *`.** Pass an allow-list for anything that is not a public, credential-free API. With a predicate or two or more `allowedOrigins`, the request's `Origin` is echoed only when it is allowed (a predicate is called only for requests that carry an `Origin` header; a request without one gets no allow-origin header), and `Vary: Origin` is always sent — merged with any `Vary` the response or compression already set — so a shared cache cannot serve one origin's answer to another. A single allowed origin is sent as a constant, also with `Vary: Origin`. With `allowedHeaders` left empty, a preflight reflects whatever `Access-Control-Request-Headers` the browser asked for. `allowedMethods` defaults to `GET`, `HEAD`, `PUT`, `PATCH`, `POST`, and `DELETE`; a browser only sends a cross-origin `QUERY` request after you add `"QUERY"` to that list. `maxAge: 0` is sent as `Access-Control-Max-Age: 0`, telling browsers not to cache the preflight; omit `maxAge` to leave the header out.
 
 ```ts
 import { HttpRouter } from "effect/http"
@@ -396,6 +420,32 @@ export const Cors = HttpRouter.cors({
 })
 ```
 
+### Rate limiting requests
+
+`HttpMiddleware.rateLimit({ limiter, limit, window, key, algorithm?, tokens?, exceededResponse? })` spends `tokens` (default `1`) from a [`RateLimiter`](../tooling/persistence#ratelimiter) under the key `key(request)` returns before running the app. Over quota, the app is skipped and the request gets an empty `429`, or whatever `exceededResponse(exceeded, request)` builds — it may also fail, for example with a declared `429` error inside an `HttpApiMiddleware`. Every response, including one rendered from an error, carries `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` (seconds, rounded up); a rejection also carries `Retry-After` with the wait until the request would be allowed (probed). With several `rateLimit` rules on one route, the headers describe the rule with the fewest remaining tokens.
+
+- **`key` is the whole store key.** Prefix it per rule (`login:`, `export:`), or two rules share one counter.
+- **Store and `key` failures are not answered with a `429`.** They stay in the error channel (`RateLimiterError`, or your key's error), so decide what an unavailable store means: fail closed with a `503`, or open.
+- **Key on an identity you trust.** `request.peerAddress` is the transport peer; behind a proxy use the `remoteAddress` that [`xForwardedHeaders`](#httpmiddleware) derives from trusted hops, or an authenticated principal.
+
+```ts
+import { Effect, Option } from "effect"
+import { HttpMiddleware, HttpRouter, HttpServerResponse } from "effect/http"
+import { RateLimiter } from "effect/persistence"
+
+// 20 login attempts per minute per client address, on the routes this layer covers.
+export const LoginRateLimit = HttpRouter.middleware(Effect.gen(function*() {
+  const limiter = yield* RateLimiter.RateLimiter
+  return HttpMiddleware.rateLimit({
+    limiter,
+    limit: 20,
+    window: "1 minute",
+    key: (request) => `login:${Option.getOrElse(request.remoteAddress, () => "unknown")}`,
+    exceededResponse: () => HttpServerResponse.text("Too many attempts", { status: 429 })
+  })
+}))
+```
+
 ### Edge policy checklist
 
 Several server limits are **unbounded until you set them**. Decide each one explicitly; "whatever the default is" is not a policy.
@@ -405,7 +455,9 @@ Several server limits are **unbounded until you set them**. Decide each one expl
 | Collected request body (`text`, `json`, `arrayBuffer`, buffered multipart total) | **no limit** | `HttpIncomingMessage.MaxBodySize` (a `ByteSize`), provided as a Layer or per route; an over-limit buffered or decompressed body fails with a `BodyTooLarge` `RequestParseError` answered `413` (probed on Node, which drains the body so the response reaches the client; Bun, Deno, and `toWebHandler` enforce it too) |
 | Multipart part count / file size | **no limit** | `Multipart.MaxParts`, `Multipart.MaxFileSize`, or per endpoint with `HttpApiSchema.asMultipart({ maxParts, maxFileSize, maxTotalSize })` |
 | Multipart text field size | 10 MiB | `Multipart.MaxFieldSize` |
-| Path parameter length, trailing-slash and case rules | router defaults | `HttpRouter.serve(app, { routerConfig })` |
+| Path parameter length, trailing-slash, case, `;`, and percent-decoding rules | normalizing router defaults | `HttpRouter.serve(app, { routerConfig })`, or `FindMyWay.strictConfig` for literal matching |
+| Requests per client or principal | **no limit** | [`HttpMiddleware.rateLimit`](#rate-limiting-requests) |
+| Inbound WebSocket buffer | 64 KiB on Node; **no limit** on Bun and Deno | `websocket: { highWaterMark }` on the server Layer |
 | CORS origins | `*` | `HttpRouter.cors({ allowedOrigins, credentials })` |
 | Headers hidden from logs and spans | `authorization`, `cookie`, `set-cookie`, `x-api-key` | `Headers.CurrentRedactedNames` |
 | Graceful shutdown window (Node, Bun, Deno) | 20 seconds | `gracefulShutdownTimeout` on the server Layer |
@@ -464,13 +516,47 @@ export const RedactedHeaders = Layer.succeed(Headers.CurrentRedactedNames)([
 
 Typed date and `Retry-After` values: `Headers.parseHttpDate` / `formatHttpDate` read all three RFC 9110 date forms as UTC and write IMF-fixdate; `Headers.parseRetryAfter` accepts whole non-negative seconds or an HTTP date and returns a `RetryAfter` (a `Duration` or a `DateTime.Utc`), and `Headers.retryAfterDelay(value, now)` never returns a negative delay. Parse failures are `HeaderParseError`. `Schema.DateTimeUtcFromHttpDate` and `Schema.RetryAfterFromString` expose the same parsing for `HttpApi` headers.
 
+`Headers.append(headers, name, value)` adds to a list-valued header (joined with `", "`; an empty value is a no-op) where `set` would replace it; do not use it for `Set-Cookie`. RFC 8288 `Link` values have a typed form, `Headers.Link` (`{ target, rel, params }`): `Headers.parseLink` reads a header leniently and never fails (relation types and parameter names are lowercased, `title*`-style extended parameters are decoded, and parsing stops at the first malformed link, keeping those before it), and `Headers.formatLink(links)` writes one, quoting and encoding as needed. `Schema.LinkHeaderFromString` is the same pair as a schema for `HttpApi` and `schemaHeaders` codecs. On the client, [`HttpClientResponse.link`](http-client#httpclientresponse) resolves targets for you.
+
+```ts
+import { Headers, HttpServerResponse } from "effect/http"
+
+// Pagination links for page 2 of the employee roster.
+export const withPagination = HttpServerResponse.appendHeader(
+  "link",
+  Headers.formatLink([
+    { target: "/employees?page=3", rel: ["next"] },
+    { target: "/employees?page=1", rel: ["prev"] }
+  ])
+)
+```
+
 **Reach for it when** you manipulate headers directly, or need redaction to keep credentials out of logs.
 
 ## Cookies
 
 `effect/http/Cookies` — unstable
 
-Immutable cookie jar plus a `Cookie` type with all attributes (`httpOnly`, `secure`, `sameSite`, `maxAge`, `path`, `domain`). Parse a request's `Cookie` header with `parseHeader`; `fromSetCookie` parses one or more response `Set-Cookie` header values into a jar. Build with `set`/`setUnsafe` and expire with `expireCookie`. The safe constructors validate the cookie name, value, domain, and path and return `CookiesError`; reserve `*Unsafe` forms for already-trusted values. The error's tag is `"CookiesError"`, so recover with `Effect.catchTag("CookiesError", ...)` and branch on `error.reason._tag` (`InvalidCookieName`, `InvalidCookieValue`, `InvalidCookieDomain`, `InvalidCookiePath`, …); `Cookies.isCookiesError` guards an unknown error down to this type. `fromSetCookie` skips any `Set-Cookie` header whose name is not a valid RFC 6265 token instead of storing it. On the server use `HttpServerResponse.setCookie`; on the client, a `Ref<ReadonlyArray<Cookies.Cookie>>` wired via [`HttpClient.withCookiesRef`](http-client#httpclient) gives a persistent session.
+Immutable cookie collection plus a `Cookie` type with all attributes (`httpOnly`, `secure`, `sameSite`, `maxAge`, `path`, `domain`). Parse a request's `Cookie` header with `parseHeader` (a name-to-value record, which is also what `request.cookies` holds); `fromSetCookie` parses one or more response `Set-Cookie` header values into a collection. Build with `set`/`setUnsafe` and expire with `expireCookie`.
+
+A cookie is identified by its **name, domain, and path**, as browsers do. `cookies.cookies` is a `ReadonlyArray<Cookie>` in the order cookies were last set; adding a cookie replaces only the one with the same name, domain (leading dot and case ignored), and path, and a cookie without a path is distinct from one with `path: "/"`. Read by name with `Cookies.get` / `Cookies.getValue` (an `Option`; the cookie set last wins when several share the name) or `Cookies.toRecord`; `Cookies.remove(name)` drops every cookie with that name.
+
+**Migration:** `cookies.cookies` used to be a record keyed by name. Replace `cookies.cookies[name]` with `Cookies.get(cookies, name)` or `Cookies.getValue(cookies, name)`; `name in cookies.cookies`, `Object.hasOwn`, `Object.keys`, and `Object.entries` now see array indices, not names, so test membership with `Option.isSome(Cookies.get(cookies, name))` and enumerate `Cookies.toRecord(cookies)`. The isomorphic encoding of `Schema.Cookies` is an array too. To override or expire a cookie, pass the same `domain` and `path` it was set with; a mismatch now adds a second cookie instead of replacing the first.
+
+```ts
+import { Cookies } from "effect/http"
+
+const session = Cookies.setUnsafe(Cookies.empty, "session", "tok", { path: "/", httpOnly: true })
+
+// Wrong: no path, so this is a different cookie and both are sent.
+export const stillLoggedIn = Cookies.expireCookieUnsafe(session, "session")
+// Right: same name, domain, and path replaces the original.
+export const loggedOut = Cookies.expireCookieUnsafe(session, "session", { path: "/" })
+
+Cookies.getValue(loggedOut, "session") // Option.some("")
+```
+
+The safe constructors validate the cookie name, value, domain, and path and return `CookiesError`; reserve `*Unsafe` forms for already-trusted values. The error's tag is `"CookiesError"`, so recover with `Effect.catchTag("CookiesError", ...)` and branch on `error.reason._tag` (`InvalidCookieName`, `InvalidCookieValue`, `InvalidCookieDomain`, `InvalidCookiePath`, …); `Cookies.isCookiesError` guards an unknown error down to this type. `fromSetCookie` skips any `Set-Cookie` header whose name is not a valid RFC 6265 token instead of storing it. On the server use `HttpServerResponse.setCookie`; on the client, a `Ref<ReadonlyArray<Cookies.Cookie>>` wired via [`HttpClient.withCookiesRef`](http-client#httpclient) gives a persistent session.
 
 For a client-side jar, `Cookies.mergeIntoArray(stored, url, cookies, now)` stores response cookies scoped to the response URL, and `Cookies.toRequestCookieHeader(stored, url, now)` selects the unexpired cookies matching a request's host, path, and scheme; `HttpClient.withCookiesRef` is built on both. Parsing follows RFC 6265: spaces around a name and value are trimmed, and a malformed `Max-Age` is ignored rather than read by numeric prefix.
 
@@ -586,7 +672,7 @@ Server tagged error family: `RequestParseError` (schema decode failed), `RouteNo
 
 `effect/http/HttpServerRespondable` — unstable
 
-Interface that lets any value describe how it becomes a response. Implement the `HttpServerRespondable` symbol on a class (e.g. a tagged error) and the router converts it to an `HttpServerResponse` automatically — a handler can fail with a domain error and have it rendered without a manual mapping step. `toResponse`/`toResponseOrElse` perform the conversion.
+Interface that lets any value describe how it becomes a response. Implement the `HttpServerRespondable` symbol on a class (e.g. a tagged error) and the router converts it to an `HttpServerResponse` automatically — a handler can fail with a domain error and have it rendered without a manual mapping step. `toResponse`/`toResponseOrElse` perform the conversion. Two plain failures get a default too: a `Schema.SchemaError` (such as one from `HttpServerRequest.schemaBodyJson`) is answered `400`, and a `Cause.NoSuchElementError` `404`. Both are treated as client errors, so the server does not report them to an `ErrorReporter`: they describe a bad request, not a server fault.
 
 **Reach for it when** you want domain errors or DTOs to render themselves as responses instead of per-error response code.
 

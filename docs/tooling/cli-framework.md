@@ -2,7 +2,7 @@
 
 The CLI modules define parsers, help, completions, prompts, and command handlers as typed values that compose with ordinary Effects and Layers. Import the barrel with `import { Argument, Command, Flag, Prompt } from "effect/cli"`, or use the module paths shown in each section.
 
-> **Warning:** The framework lives under `effect/cli`; pin the Effect version because this surface can change between minor releases. The release-matched [`ai-docs` CLI example](https://github.com/Effect-TS/effect/tree/effect%404.1.4/ai-docs/src/70_cli) provides a compact runnable companion.
+> **Warning:** The framework lives under `effect/cli`; pin the Effect version because this surface can change between minor releases. The release-matched [`ai-docs` CLI example](https://github.com/Effect-TS/effect/tree/effect%404.2.0/ai-docs/src/70_cli) provides a compact runnable companion.
 
 ## CliConfig
 
@@ -39,6 +39,8 @@ A `Command<Name, Input, ContextInput, E, R>` is both a typed description of how 
 Mental model: a command declares what it needs from the CLI (config shape), what it returns (handler Effect), and how it composes with siblings (subcommands) and ancestors (shared flags). `Command.make(name, config, handler)` is the constructor; all other methods decorate it.
 
 Flags declared with `Command.withSharedFlags` are visible to every subcommand handler; a subcommand reads them via `const root = yield* comp`.
+
+> **Note:** `effect/ui` also exports a module named `Command` — UI side effects issued by components, unrelated to this one. Import the CLI module from `effect/cli` (or `effect/cli/Command`), and alias one of them (`import { Command as CliCommand } from "effect/cli"`) in a file that needs both. See [UI](../systems/ui).
 
 ```ts
 import { NodeRuntime, NodeServices } from "@effect/platform-node"
@@ -250,7 +252,7 @@ it.effect("a bad value fails with ShowHelp carrying the structured cause", () =>
   }).pipe(Effect.provide(NodeServices.layer)))
 ```
 
-`NodeServices.layer` gives the command the real filesystem and terminal. When a test must be hermetic — no disk, no TTY, no child processes — assemble the environment from the in-memory pieces instead; the stubs below turn an unexpected terminal read or process spawn into a defect. A custom `Terminal.make` must supply every member, including `size` (a scoped queue of `{ columns, rows }` that starts with the current dimensions and receives each resize):
+`NodeServices.layer` gives the command the real filesystem and terminal. When a test must be hermetic — no disk, no TTY, no child processes — assemble the environment from the in-memory pieces instead; the stubs below turn an unexpected terminal read or process spawn into a defect. When the command *should* prompt (a `withFallbackPrompt`, or `--wizard`), use [`TestTerminal.layer()`](./testing-dev-tooling#testterminal) as the `Terminal` instead and script the keystrokes; fallback prompts also need `TerminalCapabilities` provided with `canPrompt: true`, because the default is detected from the test process. A custom `Terminal.make` must supply every member, including `size` (a scoped queue of `{ columns, rows }` that starts with the current dimensions and receives each resize):
 
 ```ts
 import { Effect, FileSystem, Layer, Path, Stdio, Terminal } from "effect"
@@ -636,7 +638,9 @@ const themedWizard = wizard.pipe(Effect.provideService(Prompt.Theme, asciiTheme)
 
 Theme fields: `prefix`, `pointer`, `pointerSmall`, `ellipsis`, `tick`, `arrowUp`, `arrowDown`, `checkboxOn`, `checkboxOff`, `descriptionSeparator`, `passwordMask`, `toggleSeparator`, and the colors `primaryColor`, `mutedColor`, `successColor`, `errorColor`, `submittedColor`. Setting a symbol to the empty string removes both the symbol and its adjacent spacing.
 
-Notable current prompt behavior: `Prompt.Select` and `Prompt.MultiSelect` without a `message` show only the choices and, on submit, a tick followed by the selected titles; `Prompt.Date` does not carry typed digits into the next field on Tab, including when navigation wraps; and `Prompt.AutoComplete` and `Prompt.File` do not swallow `j` and `k` while a filter query is being typed.
+Notable current prompt behavior: `Prompt.Select` and `Prompt.MultiSelect` without a `message` show only the choices and, on submit, a tick followed by the selected titles; `Prompt.Date` does not carry typed digits into the next field on Tab, including when navigation wraps; `Prompt.AutoComplete` and `Prompt.File` do not swallow `j` and `k` while a filter query is being typed; `Prompt.Int` and `Prompt.Number` keep a typed minus sign before a zero, so `-0.05` submits `-0.05`; and `Prompt.List` splits the line on its `delimiter` (default `","`), where an explicit empty string splits it into single characters.
+
+Test prompts by scripting keystrokes with [`TestTerminal`](./testing-dev-tooling#testterminal): a prompt that still needs input when the script runs out fails with `Terminal.QuitError` rather than hanging. `Prompt.run` requires `FileSystem` and `Path` as well as `Terminal`.
 
 Use when you want wizard-style interactive CLIs or need to prompt for a required value absent from the environment.
 
@@ -1028,7 +1032,7 @@ Two services decide what built-in CLI output looks like and where it goes. `CliO
 
 `CliOutput.defaultFormatter({ colors?, inheritedFlags?, globalFlags? })` takes `"full"` (default), `"summary"`, or `"none"` for the `INHERITED FLAGS` and `GLOBAL FLAGS` sections of subcommand help. `"summary"` replaces the section with a pointer such as `Run 'comp --help' for inherited flags`; a command that declares global flags always lists them in full.
 
-`CliOutput.displayWidth(text)` exposes the built-in help/table terminal-cell measurement for custom formatters. It ignores ANSI escapes, handles combining/zero-width characters, and accounts for wide graphemes: use it rather than `text.length` or `padEnd` when aligning terminal columns.
+`CliOutput.displayWidth(text)` exposes the built-in help/table terminal-cell measurement for custom formatters. It ignores ANSI escapes, handles combining/zero-width characters, and accounts for wide graphemes: use it rather than `text.length` or `padEnd` when aligning terminal columns. Its `Intl.Segmenter` is created on the first measurement, so commands that never render aligned text do not pay that start-up cost.
 
 ```ts
 import { Console, Effect } from "effect"

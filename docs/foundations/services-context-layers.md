@@ -2,7 +2,7 @@
 
 The `R` in `Effect<A, E, R>` is a typed set of required services. **Context** holds those services, **Layer** is the recipe for constructing them (with dependencies and lifecycles), and the runtime blocks execution until every requirement is satisfied.
 
-> **Official examples:** Effect's release-matched [`ai-docs` service examples](https://github.com/Effect-TS/effect/tree/effect%404.1.4/ai-docs/src/01_effect/03_services) cover `Context.Service`, `Context.Reference`, Layer composition, and dynamically constructed Layers.
+> **Official examples:** Effect's release-matched [`ai-docs` service examples](https://github.com/Effect-TS/effect/tree/effect%404.2.0/ai-docs/src/01_effect/03_services) cover `Context.Service`, `Context.Reference`, Layer composition, and dynamically constructed Layers.
 
 > **Official guides:** [Managing Services](https://effect.website/docs/v4/requirements-management/services). These track Effect's `main` branch rather than this edition's audited release, so where they differ, this page and the tagged source win.
 
@@ -62,6 +62,8 @@ const getEngineeringHeadcount = Effect.gen(function*() {
 Use when defining any injectable capability.
 
 > **Note:** The string key (`"hr/Hris"`) is the runtime identity: two classes that share a key resolve to the same context entry, so keep keys unique across the application and its libraries — a `package/Name` prefix is the usual convention.
+
+**A service missing at run time is a defect, not a typed error.** The type system normally prevents it, but casts, `Context.getUnsafe`, and hand-built contexts can still reach a lookup with no entry; it throws a `Context.ServiceNotFoundError`, which inside an Effect becomes a `Die`. Recognize it with `Context.isServiceNotFoundError(defect)` and read the missing service's string key from `.key` instead of parsing the message — useful in a test harness or a startup reporter that names the unwired service.
 
 ### Reading a service
 
@@ -267,7 +269,7 @@ Read a layer type as `Layer<Provides, ConstructionError, Requires>`. A composed 
 
 Memoization is by **Layer object identity within a build/MemoMap**. Reuse one named layer value when two branches must share one pool or resource; reconstructing an equivalent layer expression creates a different identity. `merge` / `mergeAll` build independent branches concurrently and share any repeated dependency value. `Layer.fresh(layer)` deliberately opts out and builds a separate instance.
 
-For tests, `Layer.mock(Service, partial)` lets you provide only the effectful methods a test uses; an omitted Effect/Stream/Channel method dies with `UnimplementedError`, while ordinary non-effect fields remain required. Layer construction failures can be handled before wiring with `catchTag`, `catchCause`, or `orDie`. The advanced `makeMemoMap`, `forkMemoMap`, and `buildWithMemoMap` APIs support dynamic runtimes: a child memo map can reuse parent entries while keeping its new allocations isolated.
+For tests, `Layer.mock(Service, partial)` lets you provide only the effectful methods a test uses; an omitted Effect/Stream/Channel method dies with `UnimplementedError`, while ordinary non-effect fields remain required. Layer construction failures can be handled before wiring with `catchTag`, `catchCause`, or `orDie`. The advanced `makeMemoMap`, `forkMemoMap`, and `buildWithMemoMap` APIs support dynamic runtimes: a child memo map can reuse parent entries while keeping its new allocations isolated. `Layer.forkMemoMap(parent, { fresh: [layer] })` (also `forkMemoMapUnsafe` and `Layer.CurrentMemoMap.forkOrCreate(context, { fresh })`) lists layers the child must build again instead of reusing from the parent; each is then memoized in the child.
 
 ```ts
 import { Config, Effect, Layer } from "effect"
@@ -498,7 +500,7 @@ All keys of one `LayerMap` build against a single memo map forked from the one t
 
 `effect/LayerRef` — unstable
 
-The unkeyed counterpart to `LayerMap`: a refreshable, reference-counted cache for one layer-built service context. `LayerRef.make(layer)` builds lazily on first scoped borrow, shares the context, optionally keeps it alive while idle, and lets you invalidate or refresh it. Existing borrowers keep their old context until their scopes close; the next borrow receives the rebuilt one.
+The unkeyed counterpart to `LayerMap`: a refreshable, reference-counted cache for one layer-built service context. `LayerRef.make(layer)` builds lazily on first scoped borrow, shares the context, optionally keeps it alive while idle, and lets you invalidate or refresh it. Existing borrowers keep their old context until their scopes close; the next borrow receives the rebuilt one — each rebuild forks the memo map captured at creation, so it never reuses the context a borrower still holds. Without `preload` (it defaults to `false`), creation never builds the layer, so `LayerRef.make` cannot fail with the build error and a build failure surfaces on the first borrow instead; with `preload: true`, or a `boolean` that may be `true`, the build error is part of `make`'s (and `LayerRef.Service`'s layer's) error type.
 
 ```ts
 import { Context, Effect, Layer, LayerRef } from "effect"

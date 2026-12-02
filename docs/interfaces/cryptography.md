@@ -1,6 +1,6 @@
 # Cryptography
 
-The `effect/crypto` modules split cryptography into one service per job: `SecureRandom`, `Digest`, `Mac`, `Aead`, `Cipher`, `Kdf`, `Signature`, `KeyAgreement`, and `KeyWrap`. `KeyFormat` reads and writes keys, `CryptoError` is the only error they fail with, and `WebCrypto` is the reference that the WebCrypto-backed layers run on. Each service is an ordinary `Context.Service`, so a program asks for only the services it uses and a test replaces just those. The [`effect/jose`](#jose-tokens-and-keys) modules build JSON Web Keys, signatures, encryption, and tokens on top of these services.
+The `effect/crypto` modules split cryptography into one service per job: `SecureRandom`, `Digest`, `Mac`, `Aead`, `Cipher`, `Kdf`, `Signature`, `KeyAgreement`, and `KeyWrap`, plus a `Password` service for storing login passwords. `KeyFormat` reads and writes keys, `CryptoError` is the only error they fail with, and `WebCrypto` is the reference that the WebCrypto-backed layers run on. Each service is an ordinary `Context.Service`, so a program asks for only the services it uses and a test replaces just those. The [`effect/jose`](#jose-tokens-and-keys) modules build JSON Web Keys, signatures, encryption, and tokens on top of these services.
 
 Choose by the job, not by the algorithm:
 
@@ -11,8 +11,9 @@ Choose by the job, not by the algorithm:
 | Proof that a message came from someone holding a shared secret (webhooks, signed cookies) | [`Mac`](#mac) | comparing digests with `===` |
 | Encrypt data so tampering is detected | [`Aead`](#aead) | [`Cipher`](#cipher) |
 | A protocol that pairs AES-CTR or AES-CBC with its own MAC | [`Cipher`](#cipher) | — |
+| Store and check user login passwords | [`Password`](#password) | a bare `Kdf` call with a salt and cost you must store yourself; a fast `Digest` |
 | Turn a password or shared secret into key bytes | [`Kdf`](#kdf) | using the secret as a key directly |
-| Public-key signatures (release signing, custom protocols) | [`Signature`](#signature) | hand-built JWS; use [`Jws`](#jws) |
+| Public-key signatures (release signing, custom protocols), including post-quantum ML-DSA | [`Signature`](#signature) | hand-built JWS; use [`Jws`](#jws) |
 | Issue or verify JWTs (access tokens, ID tokens, session tokens) | [`Jwt`](#jwt) | `decodeUnverified` for any authorization decision |
 | Verify tokens against an identity provider's JWKS endpoint | [`Jwks.layerRemote`](#jwks) with `Jwt.verifyWithKeySet` | fetching the key set by hand per request |
 | Two parties agreeing on a secret (ECDH, X25519) | [`KeyAgreement`](#keyagreement), then `Kdf` | — |
@@ -52,7 +53,7 @@ export const PortableCrypto = Layer.mergeAll(
 ).pipe(Layer.provideMerge(SecureRandom.layerWebCrypto))
 ```
 
-**Testing.** There is no `TestCrypto` module. Replace the services a test touches with `Layer.mock`, which accepts a partial implementation and makes any unimplemented method die with an `UnimplementedError`. For reproducible random output, build a service with `SecureRandom.make` from a deterministic byte source; Ed25519 and X25519 key generation, and every family's symmetric `generateKey`, draw from that `SecureRandom`, but ECDSA, ECDH, and RSA keys use WebCrypto's own randomness and cannot be seeded, so test those with round trips such as `verify(sign(data))`.
+**Testing.** There is no `TestCrypto` module. Replace the services a test touches with `Layer.mock`, which accepts a partial implementation and makes any unimplemented method die with an `UnimplementedError`. For reproducible random output, build a service with `SecureRandom.make` from a deterministic byte source; Ed25519, ML-DSA, and X25519 key generation, and every family's symmetric `generateKey`, draw from that `SecureRandom`, but ECDSA, ECDH, and RSA keys, and ECDSA, RSA-PSS, and ML-DSA signatures, use WebCrypto's own randomness and cannot be seeded, so test those with round trips such as `verify(sign(data))`.
 
 ```ts
 import { Effect, Layer } from "effect"
@@ -198,7 +199,7 @@ Unauthenticated AES-CTR (`Cipher.aes128Ctr`, `aes256Ctr`) and AES-CBC with PKCS#
 
 The `Kdf` service has one method, `derive(algorithm, secret, { salt, length, info? })`, which returns plain bytes. Turn them into a typed key with the target family's constructor, such as `Aead.key` or `Mac.key`. Algorithms are `Kdf.hkdfSha1` … `hkdfSha512` (or `Kdf.hkdf(Digest.sha256)`), `Kdf.pbkdf2Sha256` (600,000 iterations) or `Kdf.pbkdf2({ hash, iterations })`, and `Kdf.argon2id({ memory?, passes?, parallelism? })`, which defaults to 64 MiB, 3 passes, and 4 lanes.
 
-The secret is bytes, so encode passwords yourself, normalizing Unicode first when users type on different platforms. `Kdf.layerWebCrypto` cannot run Argon2id and fails with an `Unsupported` reason, so a portable program can fall back to PBKDF2; `NodeCrypto.layerKdf` supports it on Node.js 24.7+ and Bun 1.4.
+The secret is bytes, so encode passwords yourself, normalizing Unicode first when users type on different platforms. To *store* passwords for login, use [`Password`](#password), which records the algorithm, costs, and salt alongside the hash. `Kdf.layerWebCrypto` cannot run Argon2id and fails with an `Unsupported` reason, so a portable program can fall back to PBKDF2; `NodeCrypto.layerKdf` supports it on Node.js 24.7+ and Bun 1.4.
 
 ```ts
 import { Effect } from "effect"
@@ -215,13 +216,51 @@ export const passwordKey = (password: string, salt: Uint8Array) =>
   })
 ```
 
+## Password
+
+`effect/crypto/Password` — unstable
+
+Password storage as self-describing PHC strings. `Password.layer({ algorithm })` takes `Kdf.argon2id(...)` or a `Kdf.pbkdf2(...)` algorithm (there is no default; `Kdf.argon2id()` and `Kdf.pbkdf2Sha256` carry recommended costs) and requires `Kdf | SecureRandom`. The service has three methods:
+
+| Method | Behavior |
+| --- | --- |
+| `hash(password)` | Accepts a `string` or `Redacted`; hashes with the configured algorithm, a 16-byte random salt, and a 32-byte output; returns a PHC string such as `$argon2id$v=19$m=65536,t=3,p=4$<salt>$<hash>` |
+| `verify(password, stored)` | Reads the algorithm, costs, and salt from `stored`, so hashes made under an older policy keep verifying. A wrong password is `false`; a malformed or unsupported stored string fails with `InvalidArgument` |
+| `needsRehash(stored)` | `true` when the stored hash uses another algorithm or cost, or a salt or output length other than 16 and 32 bytes; rehash after a successful `verify` |
+
+`Password.decode(phc)` parses Argon2id (`v=19` only) and `pbkdf2-sha1/256/384/512` PHC strings into a `PasswordHash` (`{ algorithm, salt, hash }`) without a service; everything else, including bcrypt, scrypt, and other Argon2 variants, fails with `InvalidArgument`. `Password.encode` formats one back.
+
+```ts
+import { Effect, Layer, Redacted } from "effect"
+import { Kdf, Password } from "effect/crypto"
+import { NodeCrypto } from "@effect/platform-node"
+
+// Verify a login and upgrade an old hash in the same request.
+export const login = (password: Redacted.Redacted, stored: string, save: (hash: string) => Effect.Effect<void>) =>
+  Effect.gen(function*() {
+    const passwords = yield* Password.Password
+    if (!(yield* passwords.verify(password, stored))) return false
+    if (yield* passwords.needsRehash(stored)) yield* save(yield* passwords.hash(password))
+    return true
+  })
+
+// Argon2id needs a Kdf layer that provides it (NodeCrypto.layerKdf on Node.js 24.7+).
+export const PasswordLive = Password.layer({ algorithm: Kdf.argon2id() }).pipe(
+  Layer.provide(NodeCrypto.layer)
+)
+```
+
+- Passwords are UTF-8 encoded **without** Unicode normalization, as other PHC implementations do; normalize them yourself, consistently at hashing and verification, if users type on different platforms.
+- `verify` spends whatever cost the stored string states. Stored hashes are trusted input: for hashes from an untrusted source, `decode` them and check the algorithm and costs first.
+- On WebCrypto-only runtimes (`Kdf.layerWebCrypto`, browsers, Deno) Argon2id fails with `Unsupported`; configure PBKDF2 there.
+
 ## Signature
 
 `effect/crypto/Signature` — unstable
 
-Digital signatures with `Signature.ed25519`, `ecdsaP256` / `ecdsaP384` / `ecdsaP521` (hashed with SHA-256/384/512, as JOSE ES256/384/512), and RSA-PSS or RSASSA-PKCS1-v1_5 (`rsaPssSha256`, `rsaPkcs1v15Sha256`, … at 3072 bits, or `Signature.rsaPss({ hash, modulusLength })`). The service has `generateKeyPair(algorithm)`, `sign(privateKey, data)`, `verify(publicKey, signature, data)` (a `boolean`), and `publicKeyOf(privateKey)`.
+Digital signatures with `Signature.ed25519`, `ecdsaP256` / `ecdsaP384` / `ecdsaP521` (hashed with SHA-256/384/512, as JOSE ES256/384/512), RSA-PSS or RSASSA-PKCS1-v1_5 (`rsaPssSha256`, `rsaPkcs1v15Sha256`, … at 3072 bits, or `Signature.rsaPss({ hash, modulusLength })`), and the post-quantum ML-DSA of FIPS 204 (`Signature.mlDsa44`, `mlDsa65`, `mlDsa87`, with an empty context). The service has `generateKeyPair(algorithm)`, `sign(privateKey, data)`, `verify(publicKey, signature, data)` (a `boolean`), and `publicKeyOf(privateKey)`.
 
-Only Ed25519 private keys (the 32-byte seed) and Ed25519 or uncompressed-point ECDSA public keys have raw constructors (`Signature.privateKey`, `Signature.publicKey`); other keys come from `generateKeyPair`, `privateKeyFromCryptoKey` / `publicKeyFromCryptoKey`, or [`KeyFormat`](#keyformat). Ed25519 needs Chrome 137, Firefox 129, or Safari 17 in browsers.
+Only Ed25519 and ML-DSA private keys (the 32-byte seed) and Ed25519, uncompressed-point ECDSA, or raw FIPS 204 ML-DSA public keys have raw constructors (`Signature.privateKey`, `Signature.publicKey`); other keys come from `generateKeyPair`, `privateKeyFromCryptoKey` / `publicKeyFromCryptoKey`, or [`KeyFormat`](#keyformat). Ed25519 needs Chrome 137, Firefox 129, or Safari 17 in browsers. ML-DSA needs Node.js 24.7 or Chrome 155; Firefox and Safari lack it, and runtimes without it fail with `Unsupported`. ML-DSA keys and signatures are large (ML-DSA-65: 1952-byte public keys, 3309-byte signatures), and signatures are hedged, so signing the same data twice gives different bytes; JOSE has no ML-DSA algorithm here.
 
 ```ts
 import { Effect } from "effect"
@@ -275,9 +314,9 @@ AES-KW (`KeyWrap.aes128Kw`, `aes256Kw`) and RSA-OAEP (`rsaOaepSha256`, `rsaOaepS
 
 `effect/crypto/KeyFormat` — unstable
 
-Plain functions, not a service, that run on the [`WebCrypto`](#webcrypto) reference and require nothing: `decodePublic(format, algorithm, data)`, `decodePrivate(...)`, `decodeSecret(...)`, and `encode(format, key)`. Formats are `KeyFormat.spki` (public DER), `pkcs8` (private DER), `jwk` (every role), import-only `pkcs1` (RSA) and `sec1` (EC), and `KeyFormat.pem(format)` for PEM text with 64-column lines. The algorithm decides the family of the result: decoding with `Signature.ecdsaP256` gives a `Signature` key, with `KeyAgreement.ecdhP256` a `KeyAgreement` key. Secret keys are read and written only as JWK.
+Plain functions, not a service, that run on the [`WebCrypto`](#webcrypto) reference and require nothing: `decodePublic(format, algorithm, data)`, `decodePrivate(...)`, `decodeSecret(...)`, and `encode(format, key)`. Formats are `KeyFormat.spki` (public DER), `pkcs8` (private DER), `jwk` (every role except ML-DSA keys, which have no JWK form and fail with `Unsupported`), import-only `pkcs1` (RSA) and `sec1` (EC), and `KeyFormat.pem(format)` for PEM text with 64-column lines. The algorithm decides the family of the result: decoding with `Signature.ecdsaP256` gives a `Signature` key, with `KeyAgreement.ecdhP256` a `KeyAgreement` key. Secret keys are read and written only as JWK.
 
-Malformed data or a key of another algorithm fails with `InvalidKey`; encoding a non-extractable `CryptoKey` fails with `NotExtractable`. EC private keys must include their public point, written JWKs contain only `kty`, `crv`, and the key material, and callers parse and stringify JSON themselves. JWK data is typed as `KeyFormat.JsonWebKey`, the module's own declaration of the RFC 7517 members, so code that reads or writes JWKs type-checks without the DOM library. For JWKs that carry `kid`, `alg`, and `use`, use [`Jwk`](#jwk).
+ML-DSA keys are read and written as SPKI and PKCS#8: a PKCS#8 key holding both the seed and the expanded key, as OpenSSL writes by default, is reduced to its seed, and one with only the expanded key fails with `Unsupported`. Malformed data or a key of another algorithm fails with `InvalidKey`; encoding a non-extractable `CryptoKey` fails with `NotExtractable`. EC private keys must include their public point, written JWKs contain only `kty`, `crv`, and the key material, and callers parse and stringify JSON themselves. JWK data is typed as `KeyFormat.JsonWebKey`, the module's own declaration of the RFC 7517 members, so code that reads or writes JWKs type-checks without the DOM library. For JWKs that carry `kid`, `alg`, and `use`, use [`Jwk`](#jwk).
 
 ```ts
 import { Effect } from "effect"
@@ -471,6 +510,7 @@ The `Jwks.Jwks` service resolves a verification key for a `Selection` of `{ algo
 | `timeout` | 5 seconds | Covers the request and reading the body |
 | `maxResponseBytes` | 131072 | A larger body fails the fetch |
 | `maxKeys` | 64 | Counts every key in the document, including unsupported ones |
+| `filter` | none | `(jwk) => boolean` over each raw member of `keys` before decoding, with members such as `x5c` or provider-specific fields still present; drops the keys it rejects. `maxKeys` counts before filtering |
 
 A lookup that finds no key in a fresh set refetches, unless the last attempt was within `cooldown`; then it fails with `KeyNotFound`. Unknown `kid`s cannot drive one request per token, and a key published seconds after a fetch is found only once the cooldown has passed. When there is no fresh set (first use, or after `timeToLive`), a failed fetch (non-`200` status, another URL, invalid document, size or key limits, timeout, transport error) fails every waiting lookup with `KeySetUnavailable`, and later lookups fail fast with the same reason until `cooldown` passes. There is no fallback to the expired set. A failed refetch for an unknown key fails only that lookup and keeps the fresh set in use. Closing the layer's scope interrupts a fetch in flight, and later lookups fail with `KeySetUnavailable`.
 
@@ -491,6 +531,9 @@ Every `effect/jose` failure is one `JoseError` whose `reason` says what went wro
 | `SignatureVerificationFailed` / `DecryptionFailed` | Authentication failed |
 | `KeyNotFound` / `AmbiguousKey` | No key, or more than one key, matches the algorithm and `kid` |
 | `KeySetUnavailable` | A remote key set cannot be fetched or read, is cooling down after a failed fetch, or belongs to a closed layer |
+| `CryptoFailed` | The crypto backend failed for a reason other than a rejected key, such as an algorithm the provided layer does not support; carries `module`, `method`, and the `CryptoError` reason tag, never the backend's message |
 | `ClaimValidationFailed` | `claim` is one of `iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`, or `typ`, and `reason` is `invalid`, `missing`, `mismatch`, `expired`, `notYetValid`, `tooOld`, or `future` |
+
+**Migration:** an unsupported signing or encryption provider used to surface as `InvalidKey`; it is now `CryptoFailed`, and only a rejected key remains `InvalidKey`. Handlers that treated `InvalidKey` as "misconfigured backend" should match `CryptoFailed` too.
 
 Match reasons with `Effect.catchReason("JoseError", "ClaimValidationFailed", ...)` and narrow unknown values with `JoseError.isJoseError` / `isJoseErrorReason`. Like `CryptoError`, it is not a schema; map it at the boundary to one vague response, such as a 401 for every authentication and claim failure, because telling a client which check failed helps an attacker.

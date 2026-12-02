@@ -79,7 +79,7 @@ const allFails = cause.reasons.filter(Cause.isFailReason)
 
 **Constructing and re-raising.** Build causes with `Cause.fail(error)`, `Cause.die(defect)`, `Cause.interrupt(fiberId?)`, and `Cause.combine`; fail with one through `Effect.failCause(cause)` (a die-only or interrupt-only cause leaves `E = never`). After `Effect.catchCause`, propagate what you cannot handle with `Effect.failCause(cause)` *unchanged* — `Effect.fail(Cause.squash(cause))` collapses the record to a single value. `Interrupt.fiberId` is `number | undefined`.
 
-**Rendering.** `Cause.pretty(cause)` is for humans: an empty cause renders as the empty string, a non-`Error` failure is wrapped as `Error: <value>`, and a combined cause renders one block per reason. `Cause.prettyErrors(cause)` returns the per-reason `Error` objects for a reporter. Both are diagnostics that change between releases — never assert on them.
+**Rendering.** `Cause.pretty(cause)` is for humans: an empty cause renders as the empty string, a non-`Error` failure is wrapped as `Error: <value>`, and a combined cause renders one block per reason. `Cause.prettyErrors(cause)` returns the per-reason `Error` objects for a reporter. Both are diagnostics that change between releases — never assert on them. `Cause.annotate(cause, annotations)` merges tracing metadata into every reason, keeping existing keys unless `{ overwrite: true }`; the runtime and `Cause.annotate` merge into reasons directly and never call a reason object's own `annotate` method, so overriding that method on a custom reason has no effect.
 
 Official guides: [Cause](https://effect.website/docs/v4/data-types/cause), [Parallel and Sequential Errors](https://effect.website/docs/v4/error-management/parallel-and-sequential-errors), [Sandboxing](https://effect.website/docs/v4/error-management/sandboxing).
 
@@ -292,6 +292,56 @@ Official guide: [Tracking Fibers](https://effect.website/docs/v4/observability/t
 
 **Reach for it when** you spawn many independent throwaway fibers and want them tracked as a group — interrupted together on scope close, or awaited together with `awaitEmpty`.
 
+## Supervisor
+
+`effect/Supervisor` — experimental
+
+An observer of fiber lifecycles. A `Supervisor` is a plain object with four synchronous hooks — `onStart(fiber, parent)`, `onBlock(fiber, blockedOn)`, `onUnblock(fiber)`, and `onEnd(fiber, exit)` — that the runtime calls for every fiber created where it is installed. It only observes: it cannot restart, interrupt, or reschedule anything. Typical uses are a test harness that reports fibers a test left running, or a diagnostic dump of what each fiber of a hung program is waiting on.
+
+```ts
+// @effect-diagnostics experimentalApiUsage:off
+import { Deferred, Effect, Fiber, Supervisor } from "effect"
+
+// Record which review fibers block on a Deferred, without changing the program.
+const events: Array<string> = []
+const recorder: Supervisor.Supervisor = {
+  onStart: (fiber) => events.push(`start #${fiber.id}`),
+  onBlock: (fiber, blockedOn) =>
+    events.push(`#${fiber.id} waits on ${Deferred.isDeferred(blockedOn) ? "a Deferred" : "something external"}`),
+  onUnblock: () => {},
+  onEnd: (fiber, exit) => events.push(`end #${fiber.id}: ${exit._tag}`)
+}
+
+const reviewCycle = Effect.gen(function*() {
+  const approved = yield* Deferred.make<number>()
+  const planner = yield* Effect.forkChild(Deferred.await(approved))
+  yield* Effect.yieldNow
+  yield* Deferred.succeed(approved, 2_400_000)
+  return yield* Fiber.join(planner)
+})
+
+// Observes the region's own fiber and everything it forks.
+const observed = Effect.withSupervisor(reviewCycle, recorder)
+```
+
+**Where it is installed decides what it sees.** A fiber reads the Supervisor once, when it is created, and reports to it for its whole life.
+
+| Install with | Observes |
+| --- | --- |
+| `Effect.withSupervisor(effect, supervisor)` | runs `effect` in a new child fiber, so that fiber and everything it forks — use it around `main` |
+| `Supervisor.layer(supervisor)` | the root fibers of a built `ManagedRuntime` and what they fork; under `Layer.launch`, a platform `runMain`, or `Effect.provide` inside a fiber, only fibers forked after the layer is built |
+| `Effect.provideService(Supervisor.Supervisor, supervisor)` | only fibers forked inside the region, and it *replaces* any Supervisor already in place; providing `undefined` opts the region's forks out |
+
+`withSupervisor` and `layer` add to whatever Supervisor is in place (the existing one is called first), and `Supervisor.combine(outer, inner)` merges two explicitly; a Supervisor already in the combination is called only once.
+
+**What a blocked fiber waits on.** `onBlock` receives the object behind the wait when only the program itself can complete it: the `Deferred`, `Queue`, `Latch`, `Semaphore`, `PartitionedSemaphore`, or `Pool`; the `PubSub` for a back-pressured publish and the `PubSub.Subscription` for a take; the awaited fiber, or an array of fibers for `Fiber.awaitAll` / `joinAll`; a `Set` of forked fibers for races and concurrent `forEach`; an array of the `TxRef`s a retrying transaction read; and `Effect.never` itself. It receives `undefined` when something outside the program may complete the wait — a promise, I/O, or a live-clock sleep. Narrow it with the guards `Deferred.isDeferred`, `Queue.isQueue`, `PubSub.isPubSub`, `PubSub.isSubscription`, `Latch.isLatch`, `Semaphore.isSemaphore`, `PartitionedSemaphore.isPartitionedSemaphore`, `Pool.isPool`, `Fiber.isFiber`, and `TxRef.isTxRef`. A custom primitive built on [`Effect.callback`](core-runtime-execution#1-creating-effects) labels its own waits with the `{ blockedOn }` option, and a `TestClock` sleep reports the `Latch` that `TestClock.stateUnsafe()` lists for that pending sleep.
+
+- **Hooks run synchronously inside the runtime.** They may read the fiber (`id`, `getRef`, `pollUnsafe`) and update the Supervisor's own state, and must be cheap. They must not throw, and must not act on the runtime — no interrupting, completing a `Deferred`, offering to a `Queue`, forking, or running effects. Defer any action with `queueMicrotask`; a hook that throws or acts leaves the runtime in an unspecified state.
+- **Order per fiber is fixed**: `onStart`, then `onBlock`/`onUnblock` pairs, then at most one `onEnd`. Across fibers, the only promises are that a child's `onStart` precedes its forker continuing and a fiber's `onEnd` precedes the wake-up of anyone waiting on it.
+- **Hold fibers weakly in a long-lived Supervisor.** A fiber that never unblocks gets no further events, so a strong set of "live" fibers leaks; key per-fiber state with a `WeakMap` or `WeakRef`.
+
+**Reach for it when** a test, diagnostic, or devtool needs to know which fibers exist and what each is blocked on. Lifetimes are still owned by [fork owners](#choosing-a-fork-by-its-owner) and [FiberSet](#fiberset)-style handles; a Supervisor never replaces them.
+
 ## Runtime
 
 `effect/Runtime` — stable
@@ -426,7 +476,7 @@ Official guide: [Scope](https://effect.website/docs/v4/resource-management/scope
 
 `effect/Scheduler` — stable
 
-Decides *when* queued fiber work runs on the JavaScript thread, and when a long-running fiber should yield. The default is a `MixedScheduler` in `"async"` mode, installed as a `Context.Reference` so it can be swapped: it batches queued tasks by priority (FIFO within a priority) and dispatches each batch with `setImmediate`, or `setTimeout(0)` where `setImmediate` does not exist. It falls back to a Promise microtask when setting that timer throws — Cloudflare Workers forbid timers in global scope — so an effect run at module load can still yield. `new MixedScheduler("sync")` dispatches through microtasks. Effect's fibers are cooperative — they run in bursts and periodically yield to keep the event loop responsive. Two useful knobs: `Scheduler.MaxOpsBeforeYield` (operations before yielding, default 2048) and `PreventSchedulerYield` (disable yielding for controlled workloads).
+Decides *when* queued fiber work runs on the JavaScript thread, and when a long-running fiber should yield. The default is a `MixedScheduler` in `"async"` mode, installed as a `Context.Reference` so it can be swapped: it batches queued tasks by priority (FIFO within a priority) and dispatches each batch with `setImmediate`. Where `setImmediate` does not exist — browsers — it uses `scheduler.postTask` when available, which avoids the 4 ms clamp browsers apply to nested `setTimeout(0)` calls, and `setTimeout(0)` otherwise. It falls back to a Promise microtask when setting that timer throws — Cloudflare Workers forbid timers in global scope — so an effect run at module load can still yield. `new MixedScheduler("sync")` dispatches through microtasks. Effect's fibers are cooperative — they run in bursts and periodically yield to keep the event loop responsive. Two useful knobs: `Scheduler.MaxOpsBeforeYield` (operations before yielding, default 2048) and `PreventSchedulerYield` (disable yielding for controlled workloads).
 
 ```ts
 import { Effect, Scheduler } from "effect"
@@ -547,7 +597,7 @@ Official guide: [Deferred](https://effect.website/docs/v4/concurrency/deferred) 
 
 A *reusable* open/closed gate. While a `Latch` is closed, `await` (and `whenOpen`) suspend; `open` releases current and future waiters; `release` frees only current waiters; `close` makes future waiters suspend again. Where `Deferred` is one-shot, a `Latch` resets — open it, close it, open it again.
 
-`Latch.isOpen(latch)` (or the instance's `.isOpen()`) is a synchronous, non-mutating status check; use it for observation, never as a substitute for `await` when correctness depends on the gate remaining open.
+`Latch.isOpen(latch)` (or the instance's `.isOpen()`) is a synchronous, non-mutating status check; use it for observation, never as a substitute for `await` when correctness depends on the gate remaining open. `Latch.isLatch(u)` narrows an unknown value, for example the object a [Supervisor](#supervisor) reports a fiber blocked on.
 
 ```ts
 import { Effect, Latch } from "effect"

@@ -342,6 +342,40 @@ const observed = Effect.withSupervisor(reviewCycle, recorder)
 
 **Reach for it when** a test, diagnostic, or devtool needs to know which fibers exist and what each is blocked on. Lifetimes are still owned by [fork owners](#choosing-a-fork-by-its-owner) and [FiberSet](#fiberset)-style handles; a Supervisor never replaces them.
 
+## FiberDiagnostics
+
+`effect/FiberDiagnostics` — experimental
+
+A ready-made [`Supervisor`](#supervisor) for finding stuck and leaked fibers. Create one with `FiberDiagnostics.make()` (or `makeUnsafe()` outside an Effect) and install it like any Supervisor, usually `Effect.withSupervisor(main, diagnostics)`. It then answers:
+
+| Read | Returns |
+| --- | --- |
+| `snapshot` / `snapshotUnsafe` | Every live fiber in start order as a `FiberState`: `Running` (not waiting), `Blocked` (with the `blockedOn` primitive, as `onBlock` reports it), or `Pending` (waiting on I/O, a live timer, or a promise). Each carries the `fiber`, whose `id` matches its log entries and whose `context` holds `Effect.fn` frames, spans, and log annotations, and its observed `parent`. |
+| `stats` / `statsUnsafe` | `started` and `changes` counters, plus live `running`, `blocked`, and `pending` counts |
+| `watch(diagnostics, { quietFor, onStall })` | A scoped host timer, independent of Effect's clock, that calls `onStall(snapshot)` once per period with live fibers and no start, block, unblock, or end event |
+| `settle` | Waits up to 10 scheduler turns for finishing fibers, returning early when none are left or all remaining fibers are `Blocked` and nothing changed — run it before checking what a test region left running |
+| `unjoinedDefects(diagnostics, { except? })` | The last 100 causes of fibers that died with a defect while no observed fiber was joining or awaiting them; typed failures and interruptions never count |
+
+```ts
+// @effect-diagnostics experimentalApiUsage:off
+import { Effect, FiberDiagnostics } from "effect"
+
+declare const main: Effect.Effect<void>
+
+export const program = Effect.gen(function*() {
+  const diagnostics = yield* FiberDiagnostics.make()
+  yield* FiberDiagnostics.watch(diagnostics, {
+    quietFor: "30 seconds",
+    onStall: (snapshot) => {
+      for (const entry of snapshot) console.error(`#${entry.fiber.id} ${entry._tag}`)
+    }
+  })
+  yield* Effect.withSupervisor(main, diagnostics)
+}).pipe(Effect.scoped)
+```
+
+A quiet period is a lead, not proof of a deadlock: a `Running` fiber may be computing, a `Pending` one may still get its I/O, and a `Blocked` one may still be woken by a callback or, under `TestClock`, by advancing the clock. It keeps every live fiber until that fiber ends, so a fiber blocked forever stays in every snapshot. A join that happens after the fiber already died does not block and is not seen, so that defect is still listed.
+
 ## Runtime
 
 `effect/Runtime` — stable
@@ -476,7 +510,7 @@ Official guide: [Scope](https://effect.website/docs/v4/resource-management/scope
 
 `effect/Scheduler` — stable
 
-Decides *when* queued fiber work runs on the JavaScript thread, and when a long-running fiber should yield. The default is a `MixedScheduler` in `"async"` mode, installed as a `Context.Reference` so it can be swapped: it batches queued tasks by priority (FIFO within a priority) and dispatches each batch with `setImmediate`. Where `setImmediate` does not exist — browsers — it uses `scheduler.postTask` when available, which avoids the 4 ms clamp browsers apply to nested `setTimeout(0)` calls, and `setTimeout(0)` otherwise. It falls back to a Promise microtask when setting that timer throws — Cloudflare Workers forbid timers in global scope — so an effect run at module load can still yield. `new MixedScheduler("sync")` dispatches through microtasks. Effect's fibers are cooperative — they run in bursts and periodically yield to keep the event loop responsive. Two useful knobs: `Scheduler.MaxOpsBeforeYield` (operations before yielding, default 2048) and `PreventSchedulerYield` (disable yielding for controlled workloads).
+Decides *when* queued fiber work runs on the JavaScript thread, and when a long-running fiber should yield. The default is a `MixedScheduler` in `"async"` mode, installed as a `Context.Reference` so it can be swapped: it batches queued tasks by priority (FIFO within a priority) and dispatches each batch with `setImmediate`. Where `setImmediate` does not exist — browsers — it uses `scheduler.postTask` when available, then a `MessageChannel` in pages and dedicated workers (Safari and other WebKit browsers), both of which avoid the 4 ms clamp browsers apply to nested `setTimeout(0)` calls, and `setTimeout(0)` otherwise. It falls back to a Promise microtask when setting that timer throws — Cloudflare Workers forbid timers in global scope — so an effect run at module load can still yield. `new MixedScheduler("sync")` dispatches through microtasks. Effect's fibers are cooperative — they run in bursts and periodically yield to keep the event loop responsive. Two useful knobs: `Scheduler.MaxOpsBeforeYield` (operations before yielding, default 2048) and `PreventSchedulerYield` (disable yielding for controlled workloads).
 
 ```ts
 import { Effect, Scheduler } from "effect"

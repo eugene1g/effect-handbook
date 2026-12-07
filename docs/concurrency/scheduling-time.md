@@ -2,7 +2,7 @@
 
 _Effect provides a composable time stack: typed duration values, a testable clock-aware date/time system, a cron parser, an effect-native PRNG, and `Schedule`, the algebraic policy engine powering retry and repeat._
 
-> **Official companions:** Effect's release-matched `ai-docs` corpus has executable [Schedule](https://github.com/Effect-TS/effect/tree/effect%404.2.0/ai-docs/src/06_schedule) and [DateTime](https://github.com/Effect-TS/effect/tree/effect%404.2.0/ai-docs/src/07_datetime) examples.
+> **Official companions:** Effect's release-matched `ai-docs` corpus has executable [Schedule](https://github.com/Effect-TS/effect/tree/effect%404.2.1/ai-docs/src/06_schedule) and [DateTime](https://github.com/Effect-TS/effect/tree/effect%404.2.1/ai-docs/src/07_datetime) examples.
 
 > **Official guides:** [Using schedules](https://effect.website/docs/v4/scheduling/using-schedules) introduces `Effect.repeat`, `Effect.schedule`, and `Effect.retry`; [Choosing and combining schedules](https://effect.website/docs/v4/scheduling/choosing-and-combining-schedules) walks through the constructors, limiters, and combinators; the [Schedule cookbook](https://effect.website/docs/v4/scheduling/cookbook) has complete retry and polling programs. Section-specific guides are linked where they apply. These track Effect's `main` branch rather than this edition's audited release, so where they differ, this page and the tagged source win.
 
@@ -627,7 +627,7 @@ const grantDate = DateTime.makeUnsafe("2023-01-15T00:00:00Z")
 
 `DateTime.Input` is an existing `DateTime`, a JavaScript `Date`, epoch milliseconds, a partial parts object such as `{ year: 2026, month: 4 }` (missing parts default to the start of the period, in UTC), or a string.
 
-> **Warning:** **A zone-less string and a zone-less `Date` do not mean the same thing.** `DateTime.make("2026-01-01 04:00:00")` treats the text as UTC and yields `04:00Z` — as does every string without a zone designator, including loose forms such as `"2024-1-15"` or `"Jan 15 2024 10:00"`, which JavaScript's `Date` would read as host local time. A trailing `Z`, offset, `GMT`/`UT`/`UTC`, or US abbreviation such as `PDT` (optionally followed by a parenthesized comment) is honored instead. `DateTime.make(new Date("2026-01-01 04:00:00"))` inherits JavaScript's rule that a zone-less date-time string is *host local time*, so the same text becomes `03:00Z` on a machine running at UTC+1 — and a different instant on every other machine. Pass strings, not pre-built `Date` objects, and when the text is a wall-clock reading in a known zone, use [`makeZoned` with `adjustForTimeZone`](#constructing-zoned-values-from-wall-clock-input). `DateTime.fromDateUnsafe` throws on an invalid `Date`.
+> **Warning:** **A zone-less string and a zone-less `Date` do not mean the same thing.** `DateTime.make("2026-01-01 04:00:00")` treats the text as UTC and yields `04:00Z` — as does every string without a zone designator, including loose forms such as `"2024-1-15"`, `"Jan 15 2024 10:00"`, or the 12-hour `"1/15/2024 10:00 PM"`, which JavaScript's `Date` would read as host local time. A trailing `Z`, offset, `GMT`/`UT`/`UTC`, or US abbreviation such as `PDT` (optionally followed by a parenthesized comment) is honored instead. `DateTime.make(new Date("2026-01-01 04:00:00"))` inherits JavaScript's rule that a zone-less date-time string is *host local time*, so the same text becomes `03:00Z` on a machine running at UTC+1 — and a different instant on every other machine. Pass strings, not pre-built `Date` objects, and when the text is a wall-clock reading in a known zone, use [`makeZoned` with `adjustForTimeZone`](#constructing-zoned-values-from-wall-clock-input). `DateTime.fromDateUnsafe` throws on an invalid `Date`.
 
 ### Time zones (IANA)
 
@@ -664,7 +664,7 @@ A zone is a value of its own, `DateTime.TimeZone`, with two variants: `TimeZone.
 
 | Constructor | Accepts | Result |
 | --- | --- | --- |
-| `DateTime.zoneFromString(text)` | `"+05:30"` or `"Asia/Kolkata"` | `Option<TimeZone>` |
+| `DateTime.zoneFromString(text)` | `"+05:30"` or `"Asia/Kolkata"`; malformed or out-of-range offsets are `None` | `Option<TimeZone>` |
 | `DateTime.zoneMakeNamed(id)` | IANA id | `Option<TimeZone.Named>` |
 | `DateTime.zoneMakeNamedEffect(id)` | IANA id | Effect failing with `IllegalArgumentError` |
 | `DateTime.zoneMakeNamedUnsafe(id)` | IANA id you control | Throws on an unknown id |

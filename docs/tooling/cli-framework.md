@@ -2,7 +2,7 @@
 
 The CLI modules define parsers, help, completions, prompts, and command handlers as typed values that compose with ordinary Effects and Layers. Import the barrel with `import { Argument, Command, Flag, Prompt } from "effect/cli"`, or use the module paths shown in each section.
 
-> **Warning:** The framework lives under `effect/cli`; pin the Effect version because this surface can change between minor releases. The release-matched [`ai-docs` CLI example](https://github.com/Effect-TS/effect/tree/effect%404.2.0/ai-docs/src/70_cli) provides a compact runnable companion.
+> **Warning:** The framework lives under `effect/cli`; pin the Effect version because this surface can change between minor releases. The release-matched [`ai-docs` CLI example](https://github.com/Effect-TS/effect/tree/effect%404.2.1/ai-docs/src/70_cli) provides a compact runnable companion.
 
 ## CliConfig
 
@@ -379,6 +379,8 @@ const _ = [approver, planSource, planSourceTagged, optionalPlanSource]
 | Situation | Behavior |
 | --- | --- |
 | Neither flag of an `orElse` chain is given | the chain fails with `MissingOption` naming the *last* alternative; wrap it in `Flag.optional` or `Flag.withDefault` to make absence legal |
+| The primary flag of an `orElse`/`orElseResult` chain is given an invalid value and the alternative is absent | fails with the primary's `InvalidValue`, even under `Flag.withDefault`: a default covers absence, not a bad value. A valid alternative still wins; when both are invalid, the error names the last one |
+| `filter`, `filterMap`, `mapTryCatch`, or `withSchema` rejects the value an `orElse` chain selected | `CliError.ValidationError` with the validation message, not a defect |
 | A `KeyValuePair` value contains `=` | only the first `=` splits: `--label note=a=b` yields `{ note: "a=b" }` |
 | A value begins with `-` and parses as a number (`-3`, `-3.70`, `-2e5`) | parses as a value either way: `--delta -5` and `--delta=-5` both set `delta` to `-5` |
 | A value begins with `-` but is not numeric, such as a string flag value of `-x` | write it inline: `--label=-x`. The spaced form `--label -x` reads `-x` as another flag and fails with `UnrecognizedOption` |

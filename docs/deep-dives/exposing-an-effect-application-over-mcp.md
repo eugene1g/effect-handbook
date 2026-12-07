@@ -1079,7 +1079,7 @@ it.effect("serves the catalog and calls over stateless HTTP", () =>
   }))
 ```
 
-When the HTTP admission rules are not what is under test, [`McpTest.makeClient(registrations, { protocols })`](../systems/mcp#mcptest) is lighter: it runs the same registrations, middleware, visibility, and JSON-RPC encoding in memory, performs the handshake for you, and returns typed `listTools` / `callTool` / `readResource` methods. Request-level dependencies still have to be met by MCP middleware there, so a test supplies a fake `Principal` with a test `McpServer.middleware`, not with `Layer.provide`.
+When the HTTP admission rules are not what is under test, [`McpTest.makeClient(registrations, { protocols })`](../systems/mcp#mcptest) is lighter: it runs the same registrations, middleware, visibility, and JSON-RPC encoding in memory, performs the handshake for you, and returns typed `listTools` / `callTool` / `readResource` methods. On `2026-07-28` its `callTool` fails with `McpSchema.InputRequired` when a handler pauses, so the input round trip can be tested there too. Request-level dependencies still have to be met by MCP middleware there, so a test supplies a fake `Principal` with a test `McpServer.middleware`, not with `Layer.provide`.
 
 Build the rest of the suite on the same harness:
 

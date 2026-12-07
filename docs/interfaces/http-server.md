@@ -324,7 +324,7 @@ Connection details: `remoteAddress` (replaced by trusted proxy middleware), `pee
 
 `effect/http/HttpServerResponse` — unstable
 
-Response builder. Constructors: `text`, `json`, `html`/`htmlStream`, `uint8Array`, `stream`, `file`/`fileWeb`, `redirect`, `empty`, `raw`. Pipeable modifiers: `setStatus`, `setHeader(s)`, cookie family. `schemaJson(schema)` encodes a domain value through a Schema into a JSON response — the symmetric partner of the request decoders.
+Response builder. Constructors: `text`, `json`, `html`/`htmlStream`, `uint8Array`, `stream`, `file`/`fileWeb`, `redirect`, `empty`, `raw`. Pipeable modifiers: `setStatus`, `setHeader(s)`, cookie family. `schemaJson(schema)` encodes a domain value through a Schema into a JSON response — the symmetric partner of the request decoders. `fromWeb(response)` adapts a Web `Response` (for example from a proxied `fetch`), exposing its body as an Effect stream that request finalizers wait for; `fromWeb(response, { raw: true })` hands the original `ReadableStream` to the runtime instead, so the response's reader owns its cancellation and the request scope may close before the body is read. Either way `content-length` is kept, so drop it from a copy when `fetch` already decompressed the body.
 
 **Mental model.** An immutable value assembled with pipes, just like a client request.
 

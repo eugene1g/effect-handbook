@@ -1,6 +1,6 @@
 # User Interfaces with effect/ui
 
-> **Note:** `effect/ui` is a complete UI framework built from Effect parts, with no React underneath. A **component** is a value: Schemas for its props, Model, messages and events, plus pure `init`, `update` and `view` functions. `update` returns the next Model, optionally with **Commands** (side effects as data that the runtime runs, feeding each result back as a message). A **view** is a tree value that a **host** (the browser DOM, a server renderer, a test host, a terminal, or React Native) renders. **Queries** are a keyed data cache that components watch, **Subscriptions** are keyed Streams that run while the Model asks for them, and the **Router** turns the URL into a Schema-typed route value. Every service a component needs, from a Command implementation to the Router, shows up in its requirements type and is provided with a Layer, so a missing one is a compile error at mount. Every module is unstable.
+> **Note:** `effect/ui` is a complete UI framework built from Effect parts, with no React underneath. A **component** is a value: Schemas for its props, Model, messages and events, plus pure `init`, `update` and `view` functions. `update` returns the next Model, optionally with **Commands** (side effects as data that the runtime runs, feeding each result back as a message). A **view** is a tree value that a **host** (the browser DOM, a server renderer, a test host, a terminal, or React Native) renders. **Queries** are a keyed data cache that components watch, **Subscriptions** are keyed Streams that run while the Model asks for them, and the **Router** turns the URL into a Schema-typed route value. Every service a component needs, from a Command implementation to the Router, shows up in its requirements type and is provided with a Layer, so a missing one is a compile error at mount. Every module is experimental, so a patch release may break it: pin the exact `effect` version.
 
 The library has four entry points inside the `effect` package and three companion packages:
 
@@ -40,18 +40,20 @@ How the pieces fit: a component's definition lists Schemas and, optionally, the 
 
 ## Component
 
-`effect/ui/Component` — unstable
+`effect/ui/Component` — experimental
 
 A component is built in two steps. `Component.define` takes the name and Schemas: `props` (optional), `model`, `message`, `events` (optional), and optionally `queries`, `reads`, `shares`, `slots`, `children` and `restore`. `.make` on the definition takes:
 
 - `init($)`: the first Model, or a step such as `$.set(model).run(command)`. `$.props` holds the props.
-- `update($, message)`: a function, or a record with one handler per message `_tag`. It returns either a plain Model or a **step** built from `$`: `$.set(model)`, `$.evolve({ field: value | (old) => new })`, `.run(...commands)`, `.emit(...events)` to the parent, `$.send(owner, message)` to a shared-state owner above, `.loadMore(name)` / `.reset(name)` for infinite queries, and `.viewTransition(types)` to animate the resulting DOM update.
+- `update($, message)`: a function, or a record with one handler per message `_tag`. It returns either a plain Model or a **step** built from `$`: `$.set(model)`, `$.evolve({ field: value | (old) => new })`, `.run(...commands)`, `.emit(...events)` to the parent, `$.send(provider, message)` to a shared-state provider above, `.loadMore(name)` / `.reset(name)` for infinite queries, and `.viewTransition(types)` to animate the resulting DOM update.
 - `view(h, model)`: the view tree. `h.props`, `h.queries.<name>` (an `AsyncResult`), `h.reads.<name>` and `h.isRunning(Command, args?)` are available on `h`.
+- `onPropsChange(props, previous)` (optional): turns a props change into a message for `update`, or `undefined` for none, so the Model can follow the new props before the next render. Mounting and equal props send nothing.
 - `subscriptions({ model, props, queries })` and `head({ model, props, queries })` (both optional).
 
 `update` and `view` must stay pure; everything effectful is a Command, a Subscription, a Query or a Mount. The component's type parameter `R` collects the services its Commands, queries and features need, never what *their* implementations need. Host vocabularies wrap `define`: `Html.component`, `Native.component` and `OpenTui.component` put that host's element names on `h`, and `Component.withElements` builds such a constructor for a custom host. A definition's `logic` gives a view-less component that several hosts can finish.
 
 ```ts
+// @effect-diagnostics experimentalApiUsage:off
 import { Effect, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { Command, Query, UiSchema } from "effect/ui"
@@ -121,19 +123,19 @@ export const TodoList = Html.component({
 })
 ```
 
-`TodoList` requires `ListTodos | SetDone`. Provide their Layers at the mount, or attach them to the component with `Component.provide(TodoList, [ListTodos.layer, SetDone.layer])` (shared per environment; `{ local: true }` builds one per instance, and `{ key, layer }` builds a fresh Layer whenever the key computed from props and Model changes). The mount owns the query cache, so the app never provides `Query.Cache` itself.
+`TodoList` requires `ListTodos | SetDone`. Provide their Layers at the mount, or attach them to the component with `Component.provide(TodoList, [ListTodos.layer, SetDone.layer])` (shared per environment; `{ local: true }` builds one per instance, and `{ key, layer }` builds a fresh Layer whenever the key computed from props and Model changes). The same list can host shared-state providers next to Layers: `Component.provide(Shell, [Sidebar])`, or `{ provider: Session, props: (props) => ({ user: props.user }) }` to derive a provider's props from the host's. A provider that emits events is rejected at compile time, because `provide` has nowhere to handle them; place it in a view with `onEmit`. The mount owns the query cache, so the app never provides `Query.Cache` itself.
 
 Other key APIs:
 
 - `Component.noop` / `Component.Noop`: the message that sends nothing, for Commands and mounts with nothing to report.
 - `Component.child` / `Component.childMany`: children bound in `define`'s `children`, running whether or not the view places them; `h.children.<name>` places them.
 - `Component.lazy`: a child loaded with a dynamic `import()`, with a fallback while it loads.
-- `shares` / `reads` / `Component.sharedKey`: a headless *owner* shares a value with the readers below it and receives messages they `$.send`; readers re-render when the value changes.
+- `shares` / `reads` / `Component.sharedKey`: a headless *provider* shares a value with the readers below it and receives messages they `$.send`; readers re-render when the value changes. A `reads` entry names it as `{ provider: Sidebar, optional: true }` (or just `Sidebar`), and its requirement types are `Component.SharedProvider` and `Component.Shared.Provider`.
 - `restore`: what Back, forward and a reload bring back. By default the Router saves each instance's Model and query results in `history.state`; `false` saves nothing.
 
 ## View
 
-`effect/ui/View` — unstable
+`effect/ui/View` — experimental
 
 A view is a value: a tree of element, text and child nodes. The core `h` has only `h.el(tag, ...children)` and `h.text`; a vocabulary such as `Html` adds named builders (`h.div`, `h.button`, `h.svg`).
 
@@ -142,6 +144,7 @@ Elements are chains: `h.el("form").on("submit", message).children(...)`, and `.c
 Handlers take either a message or a function from the host's plain payload to a message (or `undefined` for none); a host never passes the DOM event. Reusable fragments are functions of `h`: type them with `View.Helper<Msg, Props>` for host-neutral code or `Html.H<Msg>` for HTML.
 
 ```ts
+// @effect-diagnostics experimentalApiUsage:off
 import type { View } from "effect/ui"
 import { UiSchema } from "effect/ui"
 import { Schema } from "effect"
@@ -167,7 +170,7 @@ export const choices = (
 
 ## Command
 
-`effect/ui/Command` — unstable
+`effect/ui/Command` — experimental
 
 Commands are side effects as data. `update` and `init` return them through `$.run`; the runtime runs each one in the instance's own Scope and sends its result back as a message, so `update` stays pure and a `Story` test can assert on what was issued without running anything. A run ends when its instance unmounts.
 
@@ -183,6 +186,7 @@ A body that returns the component's own message is the common case. For a Comman
 A Command starts synchronously once its `update` is applied, still inside the DOM event's listener, so a call that needs user activation (clipboard, fullscreen, `showPicker`) works if it comes before the body's first wait.
 
 ```ts
+// @effect-diagnostics experimentalApiUsage:off
 import { Effect, Schema } from "effect"
 import { Command, Component, Router, Route, UiSchema } from "effect/ui"
 
@@ -226,7 +230,7 @@ export const Toolbar = Component.define({
 
 ## Query
 
-`effect/ui/Query` — unstable
+`effect/ui/Query` — experimental
 
 A keyed data cache. A query is a class service with a name, `args`, `success` and `error` Schemas, and a required `staleTime`; optional `idleTimeToLive` (5 minutes by default), `refetchInterval`, `tags` (made with `Query.Tag`) and `persist`.
 
@@ -237,6 +241,7 @@ A component lists queries in `define`: `queries: { user: { query: GetUser, args:
 Plain Effect code uses the same queries with `Query.layer()`:
 
 ```ts
+// @effect-diagnostics experimentalApiUsage:off
 import { Effect, Layer, Schema } from "effect"
 import { Query } from "effect/ui"
 
@@ -257,25 +262,40 @@ export const program = Effect.gen(function*() {
 }).pipe(Effect.provide(Layer.merge(GetUser.layer, Query.layer())))
 ```
 
-Other key APIs: `get`, `prefetch`, `peek`, `changes` (a Stream of results), `invalidate`, and for Command declarations `entry`, `patch`, `patchAll` and `set`. `Query.InfiniteService` keeps pages and loads the next with `$.loadMore`; `Query.StreamService` follows a Stream instead of fetching. Problems such as a duplicate query name or an invalid patch are not thrown: they go to the `Query.Problems` reference, which tests check. Every time rule runs on the `Clock`, so `TestClock` drives it. Server dehydration omits any entry whose Schemas hold a `Schema.Redacted`; the client fetches those itself.
+Other key APIs: `get`, `prefetch`, `peek`, `changes` (a Stream of results), `invalidate`, and for Command declarations `entry`, `patch`, `patchAll` and `set`. `Query.InfiniteService` keeps pages and loads the next with `$.loadMore`; `Query.StreamService` follows a Stream instead of fetching. Problems such as a duplicate query name or an invalid patch are not thrown: they go to the `Query.Problems` reference, which tests check. `server: false` on `Query.Service`, `InfiniteService` or `StreamService` keeps a query out of server renders; the client fetches it after hydration. A `StreamService` stream that yields `Query.reconnecting` (for example from `Stream.tapError` before a `Stream.retry`) keeps the last value visible with `waiting: true` while it reconnects. `Query.Args<Q>`, `Query.Success<Q>`, `Query.Error<Q>` and `Query.Result<Q>` (the watched `AsyncResult`) name a query's types. Every time rule runs on the `Clock`, so `TestClock` drives it. Server dehydration omits any entry whose Schemas hold a `Schema.Redacted`; the client fetches those itself.
 
 ## QueryPersistence
 
-`effect/ui/QueryPersistence` — unstable
+`effect/ui/QueryPersistence` — experimental
 
 `QueryPersistence.layerKvs({ prefix, maxAge, version })` saves the successes of `persist: true` queries to a `KeyValueStore` and restores them into the next cache before the first frame, so a reload (even offline) shows the last data while it refetches.
 
 Restored entries start stale. Failures and optimistic patches are not saved, queries with `Schema.Redacted` in their Schemas are never saved, and signed-out users' entries are not cleared automatically, so put the user id in `prefix`. Writes batch for one second while visible and flush when the app is hidden or the Scope closes. Without the Layer, `persist: true` does nothing. A save that fails to encode or write is reported as a `SaveFailed` problem on `Query.Problems`; the cache and the store keep what they held.
 
+## UiHttpApi
+
+`effect/ui/UiHttpApi` — experimental
+
+Derives a Query or a Command from an [`HttpApi`](../interfaces/http-api) endpoint, so its args, success and error Schemas are the endpoint's. `UiHttpApi.QueryService<Self>()(key, { api, client, group, endpoint, staleTime })` and `UiHttpApi.CommandService<Self>()(key, { api, client, group, endpoint, invalidates })` take the options of `Query.Service` and `Command.Service` minus the Schemas (and, for queries, `server`), plus optional `args` / `request` to reshape the arguments; `client` is a service holding `HttpApiClient.ForApi<typeof Api>`, and the generated `layer` calls it. By default the args are the endpoint's request object (`{ params, query, payload, headers }`).
+
+Transport and decode failures reach the query or Command as [`HttpApiClientError`](../interfaces/http-api#httpapiclienterror), which serializes without URLs, headers or bodies, so a server render can ship the failure to the page. Declared endpoint and middleware errors pass through unchanged, so their Schemas must be safe to show in the page as well.
+
+## UiRpc
+
+`effect/ui/UiRpc` — experimental
+
+The same for an [`RpcGroup`](../interfaces/rpc): `UiRpc.QueryService`, `UiRpc.StreamService` (a `Query.StreamService` for a streaming RPC) and `UiRpc.CommandService` take `{ group, client, tag }` plus the usual Query or Command options. `client` holds an `RpcClient.FromGroup` (object or `flatten: true` client). `RpcClientError` failures become `UiRpcError`, which keeps only the failure kind, an optional HTTP status and an optional socket close code; declared RPC and middleware errors pass through unchanged.
+
 ## Subscription
 
-`effect/ui/Subscription` — unstable
+`effect/ui/Subscription` — experimental
 
 Subscriptions are keyed Streams an instance runs while it asks for them.
 
 `subscriptions: ({ model, props }) => [...]` is re-run on mount, after each `update` and on a props change; the result is diffed by key, a key that disappears has its Scope closed, and a new key starts in a child Scope. Each element the Stream emits is dispatched as a message. `false` entries are skipped, so `model.running && Subscription.make(...)` turns a subscription on and off.
 
 ```ts
+// @effect-diagnostics experimentalApiUsage:off
 import { Schema, Stream } from "effect"
 import { Subscription, UiSchema } from "effect/ui"
 
@@ -297,13 +317,14 @@ Rule of thumb: if the lifetime is an event (one upload, one request), use a Comm
 
 ## Mount
 
-`effect/ui/Mount` — unstable
+`effect/ui/Mount` — experimental
 
 A mount is the work an element starts with its host node, such as drawing on a canvas, measuring a box, or embedding a third-party widget.
 
 `Mount.make(name, { args }, body)` returns a factory; the view calls it with args and passes the result to the element's `onMount`. The runtime runs the body once the element is committed, in a Scope that closes when the element goes, and gives it the host node, the args, and a Stream of the args that starts with the latest and follows later changes. Map the body's result to a message with `Mount.map`, or end with `Component.noop`. `Mount.makeStream` is for a widget that reports as it goes: its body is a Stream of results.
 
 ```ts
+// @effect-diagnostics experimentalApiUsage:off
 import { Effect, Schema, Stream } from "effect"
 import { Component, Mount } from "effect/ui"
 import { Html } from "effect/ui/html"
@@ -336,13 +357,14 @@ export const Chart = Html.component({
 
 ## Route
 
-`effect/ui/Route` — unstable
+`effect/ui/Route` — experimental
 
 `Route.make(template, { params, search })` declares one route; `Route.union({ ... }, ...redirects)` makes a `Schema.TaggedUnion` of them with a parser and printer that agree.
 
 Params and search decode through their Schemas from strings, so `{ id: Schema.Number }` works directly. A literal segment beats a param and a param beats a trailing `*` rest, whatever the declaration order; a path param that fails to decode falls through to the next route. Optional search fields that fail to decode are dropped (the Router rewrites the URL), and a required one that fails makes the URL resolve to the `"/*"` catch-all. `Route.redirect(template, to)` takes part in matching, so the server and client agree.
 
 ```ts
+// @effect-diagnostics experimentalApiUsage:off
 import { Option, Schema } from "effect"
 import { Route } from "effect/ui"
 
@@ -374,7 +396,7 @@ Other key APIs on a union: `print`, `printPath` (the page key), `match`, `subset
 
 ## Router
 
-`effect/ui/Router` — unstable
+`effect/ui/Router` — experimental
 
 The Router is a host service holding the current URL as a route value, plus the navigation Commands `Push`, `Replace`, `PatchSearch`, `Back`, `Forward`, `Load` and `Retry`.
 
@@ -383,6 +405,7 @@ Its Layers are `Router.memory({ routes, url })` for tests, `Router.static` for s
 The root's Model holds the route. Mount it with `Router.props(AppRoute)`, which reads `{ route }` from the Router, and follow later changes with `Router.subscription(AppRoute, model, toMessage)`. Choose the page with the union's exhaustive `match`, keyed by `AppRoute.printPath(route)` so a new path mounts a fresh page while a search-only change updates it in place. Links are plain anchors with a printed href; `BrowserRouter` intercepts clicks on hrefs its routes parse.
 
 ```ts
+// @effect-diagnostics experimentalApiUsage:off
 import { Effect, Layer, Schema } from "effect"
 import { Route, Router, UiSchema } from "effect/ui"
 import { BrowserHost, BrowserRouter, Html } from "effect/ui/html"
@@ -423,11 +446,11 @@ BrowserHost.mount(App, Router.props(AppRoute), document.getElementById("app")!).
 )
 ```
 
-View state such as a search box or page number can live in the search params alone: the page takes its route as props, reads `h.props.route.search`, and writes it with `Router.patchSearch` (a quiet navigation that neither scrolls nor announces). Other key APIs: `Router.navigable(routes)` (typed `push`/`replace` per route), `Router.blocked` (hold navigation while a form is dirty), `Router.unsettled` (a Subscription that delays scroll, focus and the announcement until the page is ready), `Router.prefetch` with `Router.page` (warm a page's queries when a link is hovered, focused or touched), and `Router.currentRoute`. After a navigation settles, `BrowserRouter` scrolls, announces the page in a live region and moves focus.
+View state such as a search box or page number can live in the search params alone: the page takes its route as props, reads `h.props.route.search`, and writes it with `Router.patchSearch` (a quiet navigation that neither scrolls nor announces). Other key APIs: `Router.navigable(routes)` (typed `push`/`replace` per route), `Router.blocked` (hold navigation while a form is dirty), `Router.unsettled` (a Subscription that delays scroll, focus and the announcement until the page is ready), `Router.prefetch` with `Router.page` (warm a page's queries when a link is hovered, focused or touched), `Router.awaitPrefetch` (a Command that waits for the destination's declared queries and lazy pages, returning `"ready"` or `"timedOut"`; pair it with `Router.unsettled` to keep the current page up while they load), and `Router.currentRoute`. After a navigation settles, `BrowserRouter` scrolls, announces the page in a live region and moves focus.
 
 ## RouterStack
 
-`effect/ui/RouterStack` — unstable
+`effect/ui/RouterStack` — experimental
 
 A screen stack on the Router for terminal and native apps: each history entry is a screen, and earlier screens stay mounted (Model, scroll, focus, Commands in flight) under the current one, so Back shows a screen as it was left.
 
@@ -435,7 +458,7 @@ The root's Model is a `RouterStack.Stack(routes)`, mounted with `RouterStack.pro
 
 ## Renderer
 
-`effect/ui/Renderer` — unstable
+`effect/ui/Renderer` — experimental
 
 The renderer mounts a component tree on a `Host` and keeps it in step with each Model.
 
@@ -443,7 +466,7 @@ Rendering is a virtual DOM bounded by components: a message re-runs only the rec
 
 ## Feature
 
-`effect/ui/Feature` — unstable
+`effect/ui/Feature` — experimental
 
 A feature is a component a parent refers to by service instead of by value.
 
@@ -451,7 +474,7 @@ A feature is a component a parent refers to by service instead of by value.
 
 ## Head
 
-`effect/ui/Head` — unstable
+`effect/ui/Head` — experimental
 
 The host-neutral document head. A component's `head` option returns entries from its Model, props and queries; `Head.title` and `Head.titleTemplate` are available on every host, and `HtmlHead` adds meta, link, JSON-LD and `<html>`/`<body>` attributes.
 
@@ -459,7 +482,7 @@ The runtime folds the placed tree's entries so a descendant overrides its ancest
 
 ## MessageLog
 
-`effect/ui/MessageLog` — unstable
+`effect/ui/MessageLog` — experimental
 
 The development and test hook the runtime calls once per `update` and at every lifecycle step (mount, props change, Command start and end, Subscription start and stop, Layer build, query fetch).
 
@@ -467,7 +490,7 @@ It is off by default and costs nothing until provided: `MessageLog.memory({ size
 
 ## UiAtom
 
-`effect/ui/UiAtom` — unstable
+`effect/ui/UiAtom` — experimental
 
 Shares an `Atom` from [`effect/reactivity`](../systems/reactivity-atom#atom) with components.
 
@@ -475,7 +498,7 @@ Shares an `Atom` from [`effect/reactivity`](../systems/reactivity-atom#atom) wit
 
 ## UiSchema
 
-`effect/ui/UiSchema` — unstable
+`effect/ui/UiSchema` — experimental
 
 `UiSchema.TaggedEnum({ Case: fields, ... })` takes the same input as `Schema.TaggedUnion` and attaches one constructor per case plus `is` and `match`.
 
@@ -483,7 +506,7 @@ The constructors skip validation, so a message built in a hot path costs no more
 
 ## UiStruct
 
-`effect/ui/UiStruct` — unstable
+`effect/ui/UiStruct` — experimental
 
 `UiStruct.evolve(struct, { field: value | (old) => new })` changes some fields of a plain struct and keeps the rest, with the same rules as `$.evolve` in `update`; fields can't change type.
 
@@ -491,7 +514,7 @@ It is dual: `UiStruct.evolve<Coupon>({ status: "Idle" })` returns a function, ha
 
 ## Validation
 
-`effect/ui/Validation` — unstable
+`effect/ui/Validation` — experimental
 
 Form validation whose per-field state is derived, never stored.
 
@@ -499,15 +522,15 @@ Form validation whose per-field state is derived, never stored.
 
 ## Virtualizer
 
-`effect/ui/Virtualizer` — unstable
+`effect/ui/Virtualizer` — experimental
 
 The host-free arithmetic of a virtual list: which items to render as the list scrolls, how much space to leave for the rest, and where a scroll request puts the viewport.
 
-A list keeps a `Virtualizer.Model`, feeds it the scroll offsets and measured item sizes its host reports, and draws what `Virtualizer.plan` returns. Apps use `VirtualList` and `VirtualGrid` from `effect/ui/kit` (or `@effect/ui-native/kit`) rather than this module.
+A list keeps a `Virtualizer.Model`, feeds it the scroll offsets and measured item sizes its host reports, and draws what `Virtualizer.plan` returns. Apps use `VirtualList` and `VirtualGrid` from `effect/ui/kit` (or `@effect/ui-native/kit`) rather than this module. Their `Scrolled` event reports `firstOffset`, how far the viewport starts into the `first` visible item; save `first` and `firstOffset`, and an `Index` or `Key` scroll target with that `offset` brings a remounted list back to the same place. Code that builds `Scrolled` values or sends `ScrolledViewport` itself must supply `firstOffset` and `anchor` (or `null`).
 
 ## The HTML host (effect/ui/html)
 
-`effect/ui/html` — unstable
+`effect/ui/html` — experimental
 
 `effect/ui/html` holds the HTML vocabulary and everything that touches a document:
 
@@ -518,14 +541,16 @@ A list keeps a `Virtualizer.Model`, feeds it the scroll offsets and measured ite
 | `BrowserRouter` | `layer`, `layerHash`: `window.history` behind the Router, with link and GET-form interception, scroll restoration, route announcements and focus |
 | `HtmlCommand` | `focus`, `blur`, `scrollIntoView`, `measure`, `select`, `requestSubmit`, `showPicker`, `waitForAnimations`, `waitForPaint`, each on an `Html.ref` after the render commits |
 | `HtmlSubscription` | `onDocument`, `shortcuts`, `keySequences`, `onWindow`, `onCustomEvent`, `onAnimationFrame`, `onMediaQuery`, `onVisibility`, `onConnectivity` |
-| `HtmlHead` | `meta`, `link`, `jsonLd`, `lang`, `dir`, `htmlClass`, `bodyClass`, `htmlData`, `bodyData`; importing it turns on document head sync |
+| `HtmlHead` | `meta`, `link`, `style` (deduplicated inline styles carrying the CSP nonce), `jsonLd`, `lang`, `dir`, `htmlClass`, `bodyClass`, `htmlData`, `bodyData`; importing it turns on document head sync |
 | `HtmlServer`, `HtmlHydrate` | Server rendering and hydration ([below](#server-rendering-and-hydration)) |
-| `Markdown`, `MarkdownParser` | Markdown documents as data (CommonMark without raw HTML, plus GFM tables, strikethrough, task lists and island directives) rendered with `Markdown.view` |
+| `Markdown`, `MarkdownParser` | Markdown documents as data (CommonMark without raw HTML, plus GFM tables, strikethrough, task lists and island directives) rendered with `Markdown.view`. Block islands are `::Name{...}`; inline islands in prose and table cells are `:Name[label]{...}` and are enabled with the `inlineIslands` option, and strict parsing rejects a block island inside prose. Nesting is capped at 100 levels |
+| `HtmlMount` | Mounts that follow one element: `HtmlMount.OnScreen({ rootMargin })` reports whether the element is on screen, so a row can start a query or an animation only while visible |
 | `Canvas`, `HtmlFiles`, `HtmlImages`, `HtmlKeyboard`, `HtmlScheduler` | Canvas drawing, file pickers and drops, image loading, a shortcut matcher, and the browser scheduler that Commands and Subscriptions run on |
 
 Event handlers get plain payloads (`input` has `value`, `keydown` has `key` and modifiers, `submit` has the form's `fields`), never the DOM event. A form with a `submit` handler is always cancelled; `{ preventDefault: true }` cancels another event's default only when the handler returns a message. Propagation is never stopped: only the innermost element with a handler for an event receives it. The server renders attributes and controlled properties only, so set what the served HTML needs, such as `hidden` or `disabled`, with `attr`.
 
 ```ts
+// @effect-diagnostics experimentalApiUsage:off
 import { Component, UiSchema } from "effect/ui"
 import { Html, HtmlCommand, HtmlSubscription } from "effect/ui/html"
 import { Schema } from "effect"
@@ -558,6 +583,7 @@ export const Search = Html.component({
 On the client, `HtmlHydrate.hydrate(App, props, container, state)` (a Layer) or `hydrateEffect` mounts the same component with the same props over the server's nodes, adopting each instance's Model and the shipped query entries. Props that differ between server and client show up as instances that don't adopt; `ssr` from `effect/ui/html/testing` checks this in a test.
 
 ```ts
+// @effect-diagnostics experimentalApiUsage:off
 import { Effect, Schema } from "effect"
 import { Head } from "effect/ui"
 import { Html, HtmlHead, HtmlServer } from "effect/ui/html"
@@ -587,23 +613,26 @@ export const render = Effect.gen(function*() {
 // Client: HtmlHydrate.hydrate(Page, {}, container, JSON.parse(stateScript.textContent!))
 ```
 
+For a Content Security Policy, pass `nonce` to `renderToHtml` (or provide `HtmlServer.Nonce`); `renderToHtml` puts it on `HtmlHead.style` tags, and `HtmlServer.document` adds it to the hydration state script and fills the template's `noncePlaceholder` (`virtual:effect/ui/document` defaults it to Vite's `html.cspNonce`). Set `NODE_ENV=production` on both server and client: it turns off the development checks and hot-reload runtime, and the two sides must render the same views.
+
 Separate entry points keep server code out of browser bundles; `effect/ui/html` re-exports none of them:
 
 - `effect/ui/html/HtmlServerHttp`: `layerHttp` serves a routed app through `HttpRouter`, resolving each URL, answering 404s and redirects, and rendering with `Router.props(routes)`.
 - `effect/ui/html/HtmlServerVite`: `plugin({ entry })` renders on the server in `vite dev` and prerenders the server entry's `prerender` paths in `vite build`, writing `<path>.html` and `404.html`; with `serverOutDir` it also emits a server bundle exporting `handler` and `dispose`. The entry renders with `document` from `virtual:effect/ui/document`; add `effect/ui/html/HtmlServerViteDocument` to `compilerOptions.types` for its types. For a non-root Vite `base`, pass `import.meta.env.BASE_URL` to `layerHttp` and `BrowserRouter.layer`. `effect` and any component library that imports `effect/ui` must be loaded the same way (both external or both bundled in `ssr.noExternal`), or the server loads two copies and the library's views fail.
-- `effect/ui/html/MarkdownVite`: `markdown({ frontmatter, islands })` compiles `.md` imports to encoded documents at build time, so no parser ships to the browser. Add `effect/ui/html/MarkdownContent` to `compilerOptions.types` for the `*.md` module types, then `Markdown.decodeDocument` and `Markdown.view` render them.
+- `effect/ui/html/MarkdownVite`: `markdown({ frontmatter, islands, inlineIslands })` compiles `.md` imports to encoded documents at build time, so no parser ships to the browser. `frontmatter` also takes ordered `{ files, schema }` rules, so blog posts and docs pages validate against different Schemas; the first rule that selects a file applies. Add `effect/ui/html/MarkdownContent` to `compilerOptions.types` for the `*.md` module types, then `Markdown.decodeDocument` and `Markdown.view` render them.
 
 ## Headless components (effect/ui/kit)
 
-`effect/ui/kit` — unstable
+`effect/ui/kit` — experimental
 
 The kit is a library of unstyled, accessible components: they own ids, ARIA, keyboard handling, focus, dismissal, data attributes and form fields, and the consumer draws every element.
 
-Each is exported by its own name (`import { Dialog, Switch } from "effect/ui/kit"`), and helper modules (`Positioning`, `Dismissal`, `ListNavigation`, `Typeahead`, `Swipe`, `VirtualKeyboard`) are namespaces. The set covers Accordion, AlertDialog, Autocomplete, Avatar, Button, Calendar and RangeCalendar, Checkbox and CheckboxGroup, Collapsible, Combobox, ContextMenu, DateField, DatePicker, TimeField, Dialog, Drawer, DirectionProvider, Field, Fieldset, FileDrop, Form, Input, Menu, Menubar, Meter, NavigationLinks, NavigationMenu, NumberField, OTPField, Popover, PreviewCard, Progress, RadioGroup, ScrollArea, Select, Separator, Slider, SortableList, Switch, Tabs, ToastProvider and Toaster, Toggle and ToggleGroup, Toolbar, Tooltip, and VirtualList and VirtualGrid.
+Each is exported by its own name (`import { Dialog, Switch } from "effect/ui/kit"`), and helper modules (`Positioning`, `Dismissal`, `ListNavigation`, `Typeahead`, `Swipe`, `VirtualKeyboard`) are namespaces. The set covers Accordion, AlertDialog, Autocomplete, Avatar, Button, Calendar and RangeCalendar, Checkbox and CheckboxGroup, Collapsible, Combobox, ContextMenu, DateField, DatePicker, TimeField, Dialog, Drawer, DirectionProvider, Field, Fieldset, FileDrop, Form, Input, Menu, Menubar, Meter, NavigationLinks, NavigationMenu, NumberField, OTPField, Popover, PreviewCard, Progress, RadioGroup, ScrollArea, Select, Separator, Slider, SortableList and SortableGroup (drag rows within and between lists by touch, pen, mouse or keyboard), Switch, Tabs, ToastProvider and Toaster, Toggle and ToggleGroup, Toolbar, Tooltip, and VirtualList and VirtualGrid.
 
 The shape is the same everywhere: call the component with `h`, controlled `props`, `on…` handlers that return your messages, and a `view` that receives `parts`. Each part takes your builder and returns it with the behaviour applied, so you keep chaining. Stateless controls such as `Switch` are view functions that take no `key`; `Dialog`, `Menu`, `Select`, `ToastProvider` and the other stateful ones are headless child components that keep their own focus, highlight and transition state and report through `onEmit`. The consumer owns the value (`checked`, `open`, `value`) and stores what the events report, so a `Dialog` can refuse a close.
 
 ```ts
+// @effect-diagnostics experimentalApiUsage:off
 import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Html } from "effect/ui/html"
@@ -637,7 +666,7 @@ Style through the data attributes each part sets (`data-checked`, `data-open`, `
 
 ## Testing components
 
-`effect/ui/testing` — unstable
+`effect/ui/testing` — experimental
 
 Four kinds of test, from narrowest to widest. All are scoped Effects, and all resolve time with `TestClock`.
 
@@ -651,6 +680,7 @@ Four kinds of test, from narrowest to widest. All are scoped Effects, and all re
 Stories and scenes follow an *acknowledgement rule*: each Command issued, event emitted, and ignored interaction must be acknowledged (`expectExact`, `resolve`, `emitted`, `expectIgnored`) before the next step, and the test fails at scope close on anything left pending. `Locator` finds nodes in any of these trees (`text`, `tag`, `attr`, `testId`, `inside`, `and`, `not`). `Case.make` writes component states as data that run in a `Play` and in the DevTools workbench. `TestQuery.layer()` is a query cache harness with fetch records for plain Effect code.
 
 ```ts
+// @effect-diagnostics experimentalApiUsage:off
 import { Command, Component, UiSchema } from "effect/ui"
 import { Locator, Play, Story, TestHost } from "effect/ui/testing"
 import { Effect, Schema } from "effect"

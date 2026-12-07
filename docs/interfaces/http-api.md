@@ -4,7 +4,7 @@ Describe the API once as data: groups of endpoints, each with Schema-typed path 
 
 > **Tip:** Keep the API *definition* (`HttpApi`, groups, endpoints, error schemas, middleware interfaces) in a module with **no server code**. The server implements handlers against it; clients derive from it. This lets a frontend import the exact same contract the backend serves, with zero server code crossing the boundary.
 
-> **Official example:** Effect's release-matched [`ai-docs` HttpApi server example](https://github.com/Effect-TS/effect/tree/effect%404.2.0/ai-docs/src/51_http-server) connects a schema-first contract, handlers, middleware, serving, and a generated client.
+> **Official example:** Effect's release-matched [`ai-docs` HttpApi server example](https://github.com/Effect-TS/effect/tree/effect%404.2.1/ai-docs/src/51_http-server) connects a schema-first contract, handlers, middleware, serving, and a generated client.
 
 ![Diagram: an HttpApi request passes middleware and decoding, then the handler; invalid input is a 400, declared errors use their declared status, defects and encoding failures are 500s, and a disconnect interrupts the request fiber](/diagrams/httpapi-request-lifecycle.svg)
 
@@ -771,6 +771,29 @@ Path parameters equal to `.` or `..` are rejected so they cannot rewrite the req
 **Migration:** client spans used to be named after the method alone (`GET`). Update dashboards, alerts, and sampling rules to the `GET /comp/employees/:id` form or to `url.template`, or provide `HttpClient.SpanNameGenerator` with `(request) => request.method` to keep the old names ([HTTP client tracing](http-client#tracing-span-names-and-baggage)).
 
 **Reach for it when** consuming an `HttpApi` from another service or frontend and wanting a typed client that can never silently drift from the server.
+
+## HttpApiClientError
+
+`effect/http-api/HttpApiClientError` — unstable
+
+`HttpApiClientError.wrap(effect)` replaces the `HttpClientError` and `Schema.SchemaError` failures of an `HttpApiClient` call with one serializable `HttpApiClientError { kind, status? }`, and leaves declared endpoint and middleware errors unchanged. `kind` is the `HttpClientError` reason tag (`TransportError`, `StatusCodeError`, `DecodeError`, …) or `"SchemaError"`, and `status` is the response status when there was one. The encoded error has no URL, headers, body, or cause, so it is safe to send to a browser or embed in a server-rendered page. When an error response body also fails to decode, it keeps the `StatusCodeError` and its status.
+
+```ts
+import { Effect, Schema } from "effect"
+import { HttpApi, HttpApiClient, HttpApiClientError, HttpApiEndpoint, HttpApiGroup } from "effect/http-api"
+
+const Api = HttpApi.make("Api").add(
+  HttpApiGroup.make("todos").add(HttpApiEndpoint.get("list", "/todos", { success: Schema.Array(Schema.String) }))
+)
+
+// Fails with HttpApiClientError only; no request or response details leak.
+export const listTodos = Effect.gen(function*() {
+  const client = yield* HttpApiClient.make(Api, { baseUrl: "http://todos.internal" })
+  return yield* HttpApiClientError.wrap(client.todos.list())
+})
+```
+
+Keep the full `HttpClientError` where server code logs or retries the failure; wrap at the boundary that serializes it. [`UiHttpApi`](../systems/ui#uihttpapi) applies `wrap` for you.
 
 ## OpenApi
 

@@ -5,8 +5,8 @@
   "versions": [
     {
       "id": "4.2",
-      "effectVersion": "4.2.0",
-      "auditedAt": "2026-12-02",
+      "effectVersion": "4.2.1",
+      "auditedAt": "2026-12-07",
       "ref": null
     },
     {

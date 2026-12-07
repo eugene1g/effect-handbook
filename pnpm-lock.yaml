@@ -24,74 +24,74 @@ importers:
   validation:
     dependencies:
       '@effect/ai-amazon-bedrock':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@effect/ai-anthropic':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@effect/ai-openai':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@effect/ai-openrouter':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@effect/ai-typesafe':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@effect/atom-react':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)(react@19.2.8)(scheduler@0.27.0)
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)(react@19.2.8)(scheduler@0.27.0)
       '@effect/chat-discord':
-        specifier: 4.2.0
-        version: 4.2.0(dfx@1.1.2(effect@4.2.0))(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(dfx@1.1.2(effect@4.2.1))(effect@4.2.1)
       '@effect/chat-slack':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@effect/chat-teams':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@effect/chat-telegram':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@effect/chat-whatsapp':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@effect/doctest':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)(vite@8.1.5(@types/node@26.2.0))(vitest@5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.2.0)(vite@8.1.5(@types/node@26.2.0)))
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)(vite@8.1.5(@types/node@26.2.0))(vitest@5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.2.0)(vite@8.1.5(@types/node@26.2.0)))
       '@effect/graphql-generator':
-        specifier: 4.2.0
-        version: 4.2.0(@effect/platform-node@4.2.0(effect@4.2.0)(redis@6.2.1(@opentelemetry/api@1.10.0)))(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.2.1(@opentelemetry/api@1.10.0)))(effect@4.2.1)
       '@effect/opentelemetry':
-        specifier: 4.2.0
-        version: 4.2.0(@opentelemetry/api@1.10.0)(@opentelemetry/resources@3.1.1(@opentelemetry/api@1.10.0))(@opentelemetry/sdk-logs@3.1.1(@opentelemetry/api@1.10.0))(@opentelemetry/sdk-metrics@3.1.1(@opentelemetry/api@1.10.0))(@opentelemetry/sdk-trace@3.1.1(@opentelemetry/api@1.10.0))(@opentelemetry/semantic-conventions@1.43.0)(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(@opentelemetry/api@1.10.0)(@opentelemetry/resources@3.1.1(@opentelemetry/api@1.10.0))(@opentelemetry/sdk-logs@3.1.1(@opentelemetry/api@1.10.0))(@opentelemetry/sdk-metrics@3.1.1(@opentelemetry/api@1.10.0))(@opentelemetry/sdk-trace@3.1.1(@opentelemetry/api@1.10.0))(@opentelemetry/semantic-conventions@1.43.0)(effect@4.2.1)
       '@effect/platform-browser':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@effect/platform-bun':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@effect/platform-cloudflare':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@effect/platform-deno':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@effect/platform-node':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)(redis@6.2.1(@opentelemetry/api@1.10.0))
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)(redis@6.2.1(@opentelemetry/api@1.10.0))
       '@effect/sql-pg':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@effect/sql-pglite':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@effect/ui-devtools':
-        specifier: 4.2.0
-        version: 4.2.0(@effect/platform-node@4.2.0(effect@4.2.0)(redis@6.2.1(@opentelemetry/api@1.10.0)))(effect@4.2.0)
+        specifier: 4.2.1
+        version: 4.2.1(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.2.1(@opentelemetry/api@1.10.0)))(effect@4.2.1)
       '@effect/vitest':
-        specifier: 4.2.0
-        version: 4.2.0(effect@4.2.0)(vitest@5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.2.0)(vite@8.1.5(@types/node@26.2.0)))
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)(vitest@5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.2.0)(vite@8.1.5(@types/node@26.2.0)))
       '@opentelemetry/api':
         specifier: 1.10.0
         version: 1.10.0
@@ -106,10 +106,10 @@ importers:
         version: 3.1.1(@opentelemetry/api@1.10.0)
       dfx:
         specifier: 1.1.2
-        version: 1.1.2(effect@4.2.0)
+        version: 1.1.2(effect@4.2.1)
       effect:
-        specifier: 4.2.0
-        version: 4.2.0
+        specifier: 4.2.1
+        version: 4.2.1
       fast-check:
         specifier: 4.9.0
         version: 4.9.0
@@ -124,8 +124,8 @@ importers:
         version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.2.0)(vite@8.1.5(@types/node@26.2.0))
     devDependencies:
       '@effect/tsgo':
-        specifier: 0.74.1
-        version: 0.74.1
+        specifier: 0.74.2
+        version: 0.74.2
       '@types/node':
         specifier: 26.2.0
         version: 26.2.0
@@ -167,80 +167,80 @@ packages:
   '@docsearch/sidepanel-js@4.7.0':
     resolution: {integrity: sha512-A8r34jCU8kcIk2viECEn2msA28ojUF1BLi/3v5OWWc5G2N3jOuuumBXoeYjfr8dA0UxgFSy5R2bt12dnFJQSyA==}
 
-  '@effect/ai-amazon-bedrock@4.2.0':
-    resolution: {integrity: sha512-akqcs3MCPeSR5yu/Pa0uFp58bU7vR5Rv/DxUFDdrLEbBRot/iRqTa7M7matRDLgwzW7Eal+3D5qCziXdzyBxCA==}
+  '@effect/ai-amazon-bedrock@4.2.1':
+    resolution: {integrity: sha512-WxSLBDvkWdelBlnHRgOc11OieAMB8v3zRi6ZtrB7JU9FzUNHk18OPGmEwDxdceRUSPC+/3hPgXQvI2uPOhQmNg==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
 
-  '@effect/ai-anthropic@4.2.0':
-    resolution: {integrity: sha512-iUWiEKqffmhwkDD6B4+7/8fRy6FeKxxLzgLOI6FR15UY/tiDTpflI5rze9idqDrrRN5/o43DoNXTZUwTrJRNtg==}
+  '@effect/ai-anthropic@4.2.1':
+    resolution: {integrity: sha512-HWES05v3WnIRfg9I7a1+g+uUs5phBK3KFv7ND00IGUV9MJMjZ9107jxL2xCs1ml0B0SIxmYaFCD8mHdvJYvfAQ==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
 
-  '@effect/ai-openai@4.2.0':
-    resolution: {integrity: sha512-kEszw92gQGcPhbRAFfaFuy59fJTxs8SNop6txNZE2aJ0uC2CWYF8pNSnrjc4IxZV394XGzRtj8WTUEuKKQQyhw==}
+  '@effect/ai-openai@4.2.1':
+    resolution: {integrity: sha512-+BIQrddpazg6lvS96MJ8jVYq832vHi3hVriRQQmXyi2IHFkkVQBl7aHe7avYFOke06YNDqglqCa9JvIDnBUnVA==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
 
-  '@effect/ai-openrouter@4.2.0':
-    resolution: {integrity: sha512-JjF0Vfun1LWBPH0QwO0rhxiqacXlGcgKtjwcKLq4v0t97iqsvJ/0tTpSHaGq232vii1FN3eNGnghid6DyuvaXA==}
+  '@effect/ai-openrouter@4.2.1':
+    resolution: {integrity: sha512-lvw+X7JDHir/K0TL0OpAk6wuW1zXWC7pv9SccLURRQV+9X4CifcX8fZ5VoveKONe3k6Mak6DzSN6VFYFF5ZTxA==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
 
-  '@effect/ai-typesafe@4.2.0':
-    resolution: {integrity: sha512-ja9CTtVc2MYWAAe/+et9eiweYWO5Bs/RA+OkVfF1R6YOFykOq2LijXTRpj89+jmyhWo7V32oO0hHaiB4oG7fyA==}
+  '@effect/ai-typesafe@4.2.1':
+    resolution: {integrity: sha512-AQIwBryp+sVeVetzmWEvy2b8ypoETjfg/zrxSWrMfUYYm9OHoTfNZnYCZjIeV4kJNuX+OO4gSF/yg0T61Hy9Gw==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
 
-  '@effect/atom-react@4.2.0':
-    resolution: {integrity: sha512-nOax5yBTt7wPDx5D5+IfmIphpLJE6zchpBZy2EMgKG46M9b8o3apcbegSOfL5SNb8xrzHA+fzIfSNiuQTi5nsA==}
+  '@effect/atom-react@4.2.1':
+    resolution: {integrity: sha512-xM80ymZEG6ZfH3xyGnYZS+haJ2gL6ywkcF7o2bUhXb8/Buh5mGthNM8UDsH07R7L2RFixJu+rWDQtCt1QKGZjQ==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
       react: '>=19.0.0 <20.0.0'
       scheduler: '>=0.25.0 <0.29.0'
 
-  '@effect/chat-discord@4.2.0':
-    resolution: {integrity: sha512-ap9ScDUpKFpJEeqpKBvr6+XIBdBfoQUrOyTyW5AuyhN/NIOndISNbB9RpKY1nOeKu4ijWosnjkq1GCKgY9Q4/w==}
+  '@effect/chat-discord@4.2.1':
+    resolution: {integrity: sha512-aNT3EvOs1Yh9ZqeGAWcRBwp8Otzur3Iuf/xpddBeeIoijSd9x9s68FE02A3tdLUeGbDh1wp7VhNsUJb9xEIW5g==}
     peerDependencies:
       dfx: ^1.1.2
-      effect: ^4.2.0
+      effect: ^4.2.1
 
-  '@effect/chat-slack@4.2.0':
-    resolution: {integrity: sha512-9hpBnRPYMfIYb6kQFpRgXwX6zMLdB7Lh1w2q0ZvJlm9Ic5C4pIUPYMgMDVDIZM7yXuLQE0p7hw6iGGZ0YcRWPw==}
+  '@effect/chat-slack@4.2.1':
+    resolution: {integrity: sha512-yxTIuEoBjRJ2wKkex5rkpCZE23UAA35xm1hZANc7qyEuRWuIqcth1k61ZTM+vhVVaXjk+XoOJHZb8oENmXZshw==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
 
-  '@effect/chat-teams@4.2.0':
-    resolution: {integrity: sha512-NWTp6b5kyYuNuHm42uaHyxoQwfMSKSQLoMgIrLnafJjZ5hH7WnnjDTZQsqfmDyJ8Lxgf1P6ZApf3HsgcL+bfmg==}
+  '@effect/chat-teams@4.2.1':
+    resolution: {integrity: sha512-Y7Z6MYJbtXJlCt+Alm9FJLY/dTh6QoLun3KBe4fiPt/Opm+OsCVm7ae0EI5mmx5GdOaitf9hdX9L6f492PlY7g==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
 
-  '@effect/chat-telegram@4.2.0':
-    resolution: {integrity: sha512-mQcur1Tlao2ZPDOy4CFO7r4py9LsboY9rhyCvsi9PVRMEAWncHxYJ3DuQ5xSppZ6xgAnwPXnZf5tmub3FDyDZw==}
+  '@effect/chat-telegram@4.2.1':
+    resolution: {integrity: sha512-QtchoJLyQ3AXYyrgX7EwOFwEn1brQPYSn6eEFo3kGWEJuxWXPcvGIwsm1YNqdcuszxeBCCRZ0fN91mI9I83FKA==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
 
-  '@effect/chat-whatsapp@4.2.0':
-    resolution: {integrity: sha512-pQ6M/SawoAVuV3sGLSba7M+mIB/61Jzsit2j1WjUHbu67UTwpjNPgDVTKdALgmmfHN20WIuVnJS+zc46/CqOCw==}
+  '@effect/chat-whatsapp@4.2.1':
+    resolution: {integrity: sha512-ejEkl+kOnut2x/YOuB+BCyiBHgouKMulClnRVsFhCxtVc2ixESxXEpB4CMzATe6iwAiFnboQ6kFtFGLNimh+Vw==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
 
-  '@effect/doctest@4.2.0':
-    resolution: {integrity: sha512-/qfwq1h7+K5NfyarcietvY0bZ4JywB/46QosZ9S1+6a4CDOlj8qnEx7sKsSys61kNIvvBMErBrbt6gB0Z77hvQ==}
+  '@effect/doctest@4.2.1':
+    resolution: {integrity: sha512-qd1UvAuSC0kq91J7V1hIhjjYjiTng7JwtZ/SUEzxgXzxOH2OnLs2UXP/YcuaozweSVjrcQb7DpTWNNVEkJw0vg==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
       vite: '>=8.1.5 <9.0.0'
       vitest: '>=5.0.0 <6.0.0'
 
-  '@effect/graphql-generator@4.2.0':
-    resolution: {integrity: sha512-K371cdfQDD2JreLSs5erKVHcCs06H51QM8nq/BhJ2Yiw3e2NHNbsJKL3GxH1XDN8F17qQ/2mrnQcHDatL3/23A==}
+  '@effect/graphql-generator@4.2.1':
+    resolution: {integrity: sha512-AC7daJ4Ysfv056IGgpTZb76n5FfWdfxpCsA/rIekpE/TzPdDnPmeFfm08szY9Xv3KsRkIShp5bz6QMSgH3JCjQ==}
     hasBin: true
     peerDependencies:
-      '@effect/platform-node': ^4.2.0
-      effect: ^4.2.0
+      '@effect/platform-node': ^4.2.1
+      effect: ^4.2.1
 
-  '@effect/opentelemetry@4.2.0':
-    resolution: {integrity: sha512-Yz3lUZntQCUDjXbbZpR4T//2YsvAuViZ/w6JMZcnXcrfkroFzTOTUZ4EcPUFbmygv1yLmkSc87LdqGZRezP4WA==}
+  '@effect/opentelemetry@4.2.1':
+    resolution: {integrity: sha512-BGFDMK3qyHrmnWhxMsE/+96ugBVYXHTUCITF5EE2FZgSb6lHMoDN2PNTGJ5EJ6xdVVIi4dIYlxhgeAEZ5RbXdA==}
     engines: {node: '>=22.19.0'}
     peerDependencies:
       '@opentelemetry/api': '>=1.10.0 <2.0.0'
@@ -249,7 +249,7 @@ packages:
       '@opentelemetry/sdk-metrics': '>=3.0.0 <4.0.0'
       '@opentelemetry/sdk-trace': '>=3.0.0 <4.0.0'
       '@opentelemetry/semantic-conventions': '>=1.33.0 <2.0.0'
-      effect: ^4.2.0
+      effect: ^4.2.1
     peerDependenciesMeta:
       '@opentelemetry/api':
         optional: true
@@ -262,112 +262,112 @@ packages:
       '@opentelemetry/sdk-trace':
         optional: true
 
-  '@effect/platform-browser@4.2.0':
-    resolution: {integrity: sha512-9rU28t5eEv7tJR+NMIZc6NlrCTtflaKtK2Jnfffkz7LU10Z0ZSI204q3O4R8lyLjRl3OmIyz7g+xXSoM1TcglQ==}
+  '@effect/platform-browser@4.2.1':
+    resolution: {integrity: sha512-fb/98o5bprBBYPA1QmsQs8Ce4r/A0Atlz7p7Z2LqtJ8ZRqAMicGQWzgXOuV6y8Rt9hP8pE1NNanHbYhzBNRRbw==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
 
-  '@effect/platform-bun@4.2.0':
-    resolution: {integrity: sha512-cfkZD1TAMFbLqujyMjTrMKiawBS3I6Yaf8piaGXdZvGSyMXYjnGoQaqxi0RB8BG53MWnGnEgprWgQUm/8Rzd9w==}
+  '@effect/platform-bun@4.2.1':
+    resolution: {integrity: sha512-Qlb5gRX487De7gpTTcBkpBhkLqbX2LLF9PXkXDXu1Ayz6FQ7pmWc6396aa/6tGbf1rcOl5ETlprzsGQXMOflMw==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
 
-  '@effect/platform-cloudflare@4.2.0':
-    resolution: {integrity: sha512-v71372CYlCp+OV+mogoIm2WTcNr9qjmZwTh35qYiVIVKhSv6wS5/XH9UzNH56/Ivtpcq6EfLYW1wbZxY1HHVwQ==}
+  '@effect/platform-cloudflare@4.2.1':
+    resolution: {integrity: sha512-8prl3MPeI9rhCS3/7qagfcsV5+MOV/D42lRR5sckTzoQ5byoU++0W6ZK1LqhBwVYOB2xhbYj5wbOJmfIOOjeGw==}
     peerDependencies:
       '@alchemy.run/cloudflare': '>=2.0.0-beta.85 <3'
-      effect: ^4.2.0
+      effect: ^4.2.1
     peerDependenciesMeta:
       '@alchemy.run/cloudflare':
         optional: true
 
-  '@effect/platform-deno@4.2.0':
-    resolution: {integrity: sha512-Pjj4OXaREXcymAyw69ZlmO3ICshZ1zS0XopP4O243NdO/TQN5todZUU7w25CA7kwLd7M7rJNBpxN7iSK2r6IOw==}
+  '@effect/platform-deno@4.2.1':
+    resolution: {integrity: sha512-bTtWx4QcBB4xUzw3H6wSgN2NHu05pVTCI4CFNS2h+aSP4FUxK86wFGLe6bsJrwgTaFJqDBHZxWCg/1LQfpJDwg==}
     engines: {deno: '>=2.9.3'}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
 
-  '@effect/platform-node-shared@4.2.0':
-    resolution: {integrity: sha512-jDUwIMXXv+K0cGVg/3P/rFeDNbmPZw1gMwLBXIl8YWo4tExNtE2BI6fSpiFG2ivF8vQ80ee9IZZ0D2YMoTXIEg==}
+  '@effect/platform-node-shared@4.2.1':
+    resolution: {integrity: sha512-c2dtjIuXQZ9O5NfizsFnV5ecIDGx/AekcS8dMXT1WVAf+hreBypVyYnpWYjkKqCxaJUqBfFkByJWsm8yruzsMQ==}
     engines: {node: '>=22.19.0'}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
 
-  '@effect/platform-node@4.2.0':
-    resolution: {integrity: sha512-WkG7WrPHMqwt4qEZJ7areQD3jrCqErPsfcwpi/qqgC2aw5ylkIf5iabNxKxzVyyqkkrM6Dmp5BKwZZ+9SXQKHw==}
+  '@effect/platform-node@4.2.1':
+    resolution: {integrity: sha512-CnhbuIoM8oxEzgsRznv7cCyaQtN8XBMoDuUtd7z/V759GlJOBZccu6L84Su5LQb+i1ywoZQ+K2laF8ZX9v7rHQ==}
     engines: {node: '>=22.19.0'}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
       redis: '>=5.1.0 <7.0.0'
 
-  '@effect/sql-pg@4.2.0':
-    resolution: {integrity: sha512-NDVY4mmoD3xU2QYH7lfafWYPRkAKwsIJWjEY1bEl0FybMqrjDBs+/P2jxbSpH9yoPu7Luq8/E9b+4sAefelTzQ==}
+  '@effect/sql-pg@4.2.1':
+    resolution: {integrity: sha512-C4WzGmF60i0oss4KAxw4XRgquLIx/dciz3DVFAxNluho0to5DXzfHLYXbvO00YNz/pngc3K89bTO8kmAFweV2w==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
 
-  '@effect/sql-pglite@4.2.0':
-    resolution: {integrity: sha512-eiom/2vnlpUPazrCcjzPvJ5w8vyYegN2tQnQgHxddkK4IA/qd4S1dLiDIQrcSkrZrJ+n1i7kmQBP5oKXLZFFgg==}
+  '@effect/sql-pglite@4.2.1':
+    resolution: {integrity: sha512-fTu3vACVpUD+sprnbaH25GfuBrcc7Nyb1RiB+bKswGJOLOwstsVKO0eIuZ4nC72DprO39VS1A0T3aJPl0MDZuQ==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
 
-  '@effect/sql-sqlite-do@4.2.0':
-    resolution: {integrity: sha512-Z6pniip/9xbgkICSJqdXyVBXOb5kE+m/iusrLViNp5FYH5NwMyCc7kD6miAkbSz/wYG+cL/AHArpFY9FHr8m4A==}
+  '@effect/sql-sqlite-do@4.2.1':
+    resolution: {integrity: sha512-ZtD6B4ngY0szcvwuwKVAdvdegIyHJTUMz4YD/N3nVRL4pCPhBcgN8jArNcIZt/ke08RpSEdxUaXPWWP3xi5vOg==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
 
-  '@effect/tsgo-darwin-arm64@0.74.1':
-    resolution: {integrity: sha512-t4+bXeD8Fzesm2achI/SX3N5K3bId6SFXpOc3fxdmXBASLu0pPAuZlOK6hsI3bsUvezrf3UmixU7Q718Tllveg==}
+  '@effect/tsgo-darwin-arm64@0.74.2':
+    resolution: {integrity: sha512-N5Bum7S3tOAGOY6mASmOepa1ULoc3Q8QgvWAuYImQMyqGDzruVHVHPMC2gxdG6o9gJ70A92j6LVQ6uIde6Vz/A==}
     cpu: [arm64]
     os: [darwin]
 
-  '@effect/tsgo-darwin-x64@0.74.1':
-    resolution: {integrity: sha512-+3D6yNaIfJHG/6c61uWZFO7251NUoJ0bDWr/sC3r0bxJMF1UvejRKszpyaFtHx7cMUCzMiD9sYOR9ZZYxm6NOg==}
+  '@effect/tsgo-darwin-x64@0.74.2':
+    resolution: {integrity: sha512-v9twjfCIb0OkOnEXbVIz+NOIJJ+R0tx4/1RBhWwVEmSUb6NWECBAV0l4kOH719Pa2FxmGCRiEbdDiFWrLO6+mQ==}
     cpu: [x64]
     os: [darwin]
 
-  '@effect/tsgo-linux-arm64@0.74.1':
-    resolution: {integrity: sha512-OVoAOPJM9owq6Jiq73iS5FqDN+iZDoslSvwJVeRq5r3YY+l6KyCstcQUCB+UD0lSJNp70KG1Homp//Q0k0slig==}
+  '@effect/tsgo-linux-arm64@0.74.2':
+    resolution: {integrity: sha512-q6Tsx8e6iyT53WMVAdE70aKHi0sH4guSjNKHdgBds5wi5GcGb4DuL+NXVwJZ6mQEcR7rVwfQPW7BprWx/LeOvg==}
     cpu: [arm64]
     os: [linux]
 
-  '@effect/tsgo-linux-arm@0.74.1':
-    resolution: {integrity: sha512-zBsN6/14tqRngM1VTouEmbf7GzoOCZfyWKxl43MoZ7wvXHPWhgg9aShWUSAHRBtATrCGun7CYoRCjCHs1tBPgA==}
+  '@effect/tsgo-linux-arm@0.74.2':
+    resolution: {integrity: sha512-Uy4hFJrl7mIBGVeMRCpT3doXeKpbZPBiXCZf2FyQ9pMmbnwrpWcugVH9IcjsmZWHHGy/4JjpIJvNzyQX5rYQIQ==}
     cpu: [arm]
     os: [linux]
 
-  '@effect/tsgo-linux-x64@0.74.1':
-    resolution: {integrity: sha512-XeFR22rFGNkHX7IEJOqML99J/MvwLzcxrpPtkU049LjAdeuCzf9ELBm6hxXPoT711YQ3p4rGP1blv0gOUfBCog==}
+  '@effect/tsgo-linux-x64@0.74.2':
+    resolution: {integrity: sha512-aWKD9HBhgYEp0gRC6i9CwSL6vi1z04F+x0uMooDVEBPKLQeMcveu8WgNFm6akmWQM9MRb6Ahy7+mbm4Zk04/VQ==}
     cpu: [x64]
     os: [linux]
 
-  '@effect/tsgo-win32-arm64@0.74.1':
-    resolution: {integrity: sha512-et6/D25yBf+emYWRRxZeIqYtSAhMr1Z924UqbbQmLXhIGl5fW0kAviMrjs6y8vnp2D4mxAQv/jNSzBK2ISNFdw==}
+  '@effect/tsgo-win32-arm64@0.74.2':
+    resolution: {integrity: sha512-qnR4pcw/sE5eMPUWyfa/eBjId0VTRob7Pii/An3nfvrecWv5IjHsLbLugdSIFYJTb+UP3jJ6IPX693tC3FGNwA==}
     cpu: [arm64]
     os: [win32]
 
-  '@effect/tsgo-win32-x64@0.74.1':
-    resolution: {integrity: sha512-QK/FVrXElIXQlVyQFxFPFly2bobOZEfUILhoesyQf5xc4eHlxszD6JdskSjA1pLZYsFmcE+EH5uND//+J0Yn8g==}
+  '@effect/tsgo-win32-x64@0.74.2':
+    resolution: {integrity: sha512-/jCVCK9TWjm79bxRTxEuc0H3s4Hp0jyO809famUFEP0XnZ274lrK8ejUKbYwDcn+EZaVsKTeq+SDpsj+jjqY/A==}
     cpu: [x64]
     os: [win32]
 
-  '@effect/tsgo@0.74.1':
-    resolution: {integrity: sha512-SGfx5zK3mMRDxe5Meli8saW07eQPJTwPhUgFsZ+8uNqWLuHoCHK7Xc2Mv0VWc2X0Z/0YDgwdvwx6bgAsxqxPtw==}
+  '@effect/tsgo@0.74.2':
+    resolution: {integrity: sha512-ywb00ksyRWXlWKF0TxCuhZ1eHBGB39eZ+PuJLM7jkORWaWsz5wifo8mtDnMOaURs4i7NtmI++vCe6WOpicUb9w==}
     hasBin: true
 
-  '@effect/ui-devtools@4.2.0':
-    resolution: {integrity: sha512-E830ux0P0YtfYFI/GgDSc3jY4J+QECp1WRvcCPzGYjxnLCIkxTJlgwuNM9V72WQOsn1L8TCLjuxEpI+c/l1BLw==}
+  '@effect/ui-devtools@4.2.1':
+    resolution: {integrity: sha512-xiVobha7xTKz8WDRn3BK6tNOBsJynsbGFlo1VCbhpxxQ1vLa6ToBoWELySnMHvlNji1k6KRfg0BZkCJ/v0WuYA==}
     hasBin: true
     peerDependencies:
-      '@effect/platform-node': ^4.2.0
-      effect: ^4.2.0
+      '@effect/platform-node': ^4.2.1
+      effect: ^4.2.1
     peerDependenciesMeta:
       '@effect/platform-node':
         optional: true
 
-  '@effect/vitest@4.2.0':
-    resolution: {integrity: sha512-Aifs7PrGY+6tSYrUjHsnWsdA/DY3RmPiwom0kIbF4U7pf3KwVPe5OllrBhUTQabdFiS4+trc76rPbPEwQBWIfA==}
+  '@effect/vitest@4.2.1':
+    resolution: {integrity: sha512-7F/u/v1xbegPssiyTjGUzpFe2U0V/+jJ4I0KgPPjdc4HNHb35fDPJBWd57Ok8GdT2EDF9n8DIa6EHMcFCCFQfg==}
     peerDependencies:
-      effect: ^4.2.0
+      effect: ^4.2.1
       vitest: '>=5.0.0 <6.0.0'
 
   '@electric-sql/pglite@0.5.17':
@@ -1251,8 +1251,8 @@ packages:
     resolution: {integrity: sha512-8qlrMROW8DhpzWWzgNq9kpeLDxKanWa4EDVoj/ASVv2nr+dSr4JPmu2tFSydf3hAGI/OIJTnZyD0JulMYIxx4w==}
     engines: {node: '>=16'}
 
-  effect@4.2.0:
-    resolution: {integrity: sha512-F5lnrhVrAME4UWzeguo4Wi7PEKzWB9hLWa23FU1ZN5j3mY0EgJkLw0Oi+7Xu06IS+ek6Lyhop1lT3mN0+f6yvQ==}
+  effect@4.2.1:
+    resolution: {integrity: sha512-8iAVVp7ERkoZ/UnvdLryTMv84qJZTdcBHDJgKuPWsfZNrIvcE+otuWtFeEXvobvCmJqoJ++V18Va7ZjNbF2+xw==}
 
   entities@7.0.1:
     resolution: {integrity: sha512-TWrgLOFUQTH994YUyl1yT4uyavY5nNB5muff+RtWaqNVCAK408b5ZnnbNAUEWLTCpum9w6arT70i1XdQ4UeOPA==}
@@ -1746,69 +1746,69 @@ snapshots:
 
   '@docsearch/sidepanel-js@4.7.0': {}
 
-  '@effect/ai-amazon-bedrock@4.2.0(effect@4.2.0)':
+  '@effect/ai-amazon-bedrock@4.2.1(effect@4.2.1)':
     dependencies:
-      effect: 4.2.0
+      effect: 4.2.1
 
-  '@effect/ai-anthropic@4.2.0(effect@4.2.0)':
+  '@effect/ai-anthropic@4.2.1(effect@4.2.1)':
     dependencies:
-      effect: 4.2.0
+      effect: 4.2.1
 
-  '@effect/ai-openai@4.2.0(effect@4.2.0)':
+  '@effect/ai-openai@4.2.1(effect@4.2.1)':
     dependencies:
-      effect: 4.2.0
+      effect: 4.2.1
 
-  '@effect/ai-openrouter@4.2.0(effect@4.2.0)':
+  '@effect/ai-openrouter@4.2.1(effect@4.2.1)':
     dependencies:
-      effect: 4.2.0
+      effect: 4.2.1
 
-  '@effect/ai-typesafe@4.2.0(effect@4.2.0)':
+  '@effect/ai-typesafe@4.2.1(effect@4.2.1)':
     dependencies:
-      effect: 4.2.0
+      effect: 4.2.1
 
-  '@effect/atom-react@4.2.0(effect@4.2.0)(react@19.2.8)(scheduler@0.27.0)':
+  '@effect/atom-react@4.2.1(effect@4.2.1)(react@19.2.8)(scheduler@0.27.0)':
     dependencies:
-      effect: 4.2.0
+      effect: 4.2.1
       react: 19.2.8
       scheduler: 0.27.0
 
-  '@effect/chat-discord@4.2.0(dfx@1.1.2(effect@4.2.0))(effect@4.2.0)':
+  '@effect/chat-discord@4.2.1(dfx@1.1.2(effect@4.2.1))(effect@4.2.1)':
     dependencies:
-      dfx: 1.1.2(effect@4.2.0)
-      effect: 4.2.0
+      dfx: 1.1.2(effect@4.2.1)
+      effect: 4.2.1
 
-  '@effect/chat-slack@4.2.0(effect@4.2.0)':
+  '@effect/chat-slack@4.2.1(effect@4.2.1)':
     dependencies:
-      effect: 4.2.0
+      effect: 4.2.1
 
-  '@effect/chat-teams@4.2.0(effect@4.2.0)':
+  '@effect/chat-teams@4.2.1(effect@4.2.1)':
     dependencies:
-      effect: 4.2.0
+      effect: 4.2.1
 
-  '@effect/chat-telegram@4.2.0(effect@4.2.0)':
+  '@effect/chat-telegram@4.2.1(effect@4.2.1)':
     dependencies:
-      effect: 4.2.0
+      effect: 4.2.1
 
-  '@effect/chat-whatsapp@4.2.0(effect@4.2.0)':
+  '@effect/chat-whatsapp@4.2.1(effect@4.2.1)':
     dependencies:
-      effect: 4.2.0
+      effect: 4.2.1
 
-  '@effect/doctest@4.2.0(effect@4.2.0)(vite@8.1.5(@types/node@26.2.0))(vitest@5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.2.0)(vite@8.1.5(@types/node@26.2.0)))':
+  '@effect/doctest@4.2.1(effect@4.2.1)(vite@8.1.5(@types/node@26.2.0))(vitest@5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.2.0)(vite@8.1.5(@types/node@26.2.0)))':
     dependencies:
-      effect: 4.2.0
+      effect: 4.2.1
       rolldown: 1.3.4
       vite: 8.1.5(@types/node@26.2.0)
       vitest: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.2.0)(vite@8.1.5(@types/node@26.2.0))
 
-  '@effect/graphql-generator@4.2.0(@effect/platform-node@4.2.0(effect@4.2.0)(redis@6.2.1(@opentelemetry/api@1.10.0)))(effect@4.2.0)':
+  '@effect/graphql-generator@4.2.1(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.2.1(@opentelemetry/api@1.10.0)))(effect@4.2.1)':
     dependencies:
-      '@effect/platform-node': 4.2.0(effect@4.2.0)(redis@6.2.1(@opentelemetry/api@1.10.0))
-      effect: 4.2.0
+      '@effect/platform-node': 4.2.1(effect@4.2.1)(redis@6.2.1(@opentelemetry/api@1.10.0))
+      effect: 4.2.1
 
-  '@effect/opentelemetry@4.2.0(@opentelemetry/api@1.10.0)(@opentelemetry/resources@3.1.1(@opentelemetry/api@1.10.0))(@opentelemetry/sdk-logs@3.1.1(@opentelemetry/api@1.10.0))(@opentelemetry/sdk-metrics@3.1.1(@opentelemetry/api@1.10.0))(@opentelemetry/sdk-trace@3.1.1(@opentelemetry/api@1.10.0))(@opentelemetry/semantic-conventions@1.43.0)(effect@4.2.0)':
+  '@effect/opentelemetry@4.2.1(@opentelemetry/api@1.10.0)(@opentelemetry/resources@3.1.1(@opentelemetry/api@1.10.0))(@opentelemetry/sdk-logs@3.1.1(@opentelemetry/api@1.10.0))(@opentelemetry/sdk-metrics@3.1.1(@opentelemetry/api@1.10.0))(@opentelemetry/sdk-trace@3.1.1(@opentelemetry/api@1.10.0))(@opentelemetry/semantic-conventions@1.43.0)(effect@4.2.1)':
     dependencies:
       '@opentelemetry/semantic-conventions': 1.43.0
-      effect: 4.2.0
+      effect: 4.2.1
     optionalDependencies:
       '@opentelemetry/api': 1.10.0
       '@opentelemetry/resources': 3.1.1(@opentelemetry/api@1.10.0)
@@ -1816,109 +1816,109 @@ snapshots:
       '@opentelemetry/sdk-metrics': 3.1.1(@opentelemetry/api@1.10.0)
       '@opentelemetry/sdk-trace': 3.1.1(@opentelemetry/api@1.10.0)
 
-  '@effect/platform-browser@4.2.0(effect@4.2.0)':
+  '@effect/platform-browser@4.2.1(effect@4.2.1)':
     dependencies:
-      effect: 4.2.0
+      effect: 4.2.1
 
-  '@effect/platform-bun@4.2.0(effect@4.2.0)':
+  '@effect/platform-bun@4.2.1(effect@4.2.1)':
     dependencies:
-      '@effect/platform-node-shared': 4.2.0(effect@4.2.0)
-      effect: 4.2.0
+      '@effect/platform-node-shared': 4.2.1(effect@4.2.1)
+      effect: 4.2.1
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
 
-  '@effect/platform-cloudflare@4.2.0(effect@4.2.0)':
+  '@effect/platform-cloudflare@4.2.1(effect@4.2.1)':
     dependencies:
       '@cloudflare/workers-types': 5.20261129.1
-      '@effect/sql-sqlite-do': 4.2.0(effect@4.2.0)
-      effect: 4.2.0
+      '@effect/sql-sqlite-do': 4.2.1(effect@4.2.1)
+      effect: 4.2.1
 
-  '@effect/platform-deno@4.2.0(effect@4.2.0)':
+  '@effect/platform-deno@4.2.1(effect@4.2.1)':
     dependencies:
       '@db/redis': '@jsr/db__redis@0.43.0'
-      '@effect/platform-node-shared': 4.2.0(effect@4.2.0)
+      '@effect/platform-node-shared': 4.2.1(effect@4.2.1)
       '@std/fs': '@jsr/std__fs@1.0.24'
       '@std/media-types': '@jsr/std__media-types@1.1.0'
       '@std/path': '@jsr/std__path@1.1.6'
       '@std/streams': '@jsr/std__streams@1.2.0'
-      effect: 4.2.0
+      effect: 4.2.1
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
 
-  '@effect/platform-node-shared@4.2.0(effect@4.2.0)':
+  '@effect/platform-node-shared@4.2.1(effect@4.2.1)':
     dependencies:
       '@types/ws': 8.18.2
-      effect: 4.2.0
+      effect: 4.2.1
       ws: 8.23.1
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
 
-  '@effect/platform-node@4.2.0(effect@4.2.0)(redis@6.2.1(@opentelemetry/api@1.10.0))':
+  '@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.2.1(@opentelemetry/api@1.10.0))':
     dependencies:
-      '@effect/platform-node-shared': 4.2.0(effect@4.2.0)
-      effect: 4.2.0
+      '@effect/platform-node-shared': 4.2.1(effect@4.2.1)
+      effect: 4.2.1
       redis: 6.2.1(@opentelemetry/api@1.10.0)
       undici: 8.14.0
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
 
-  '@effect/sql-pg@4.2.0(effect@4.2.0)':
+  '@effect/sql-pg@4.2.1(effect@4.2.1)':
     dependencies:
-      effect: 4.2.0
+      effect: 4.2.1
 
-  '@effect/sql-pglite@4.2.0(effect@4.2.0)':
+  '@effect/sql-pglite@4.2.1(effect@4.2.1)':
     dependencies:
       '@electric-sql/pglite': 0.5.17
-      effect: 4.2.0
+      effect: 4.2.1
 
-  '@effect/sql-sqlite-do@4.2.0(effect@4.2.0)':
+  '@effect/sql-sqlite-do@4.2.1(effect@4.2.1)':
     dependencies:
-      effect: 4.2.0
+      effect: 4.2.1
 
-  '@effect/tsgo-darwin-arm64@0.74.1':
+  '@effect/tsgo-darwin-arm64@0.74.2':
     optional: true
 
-  '@effect/tsgo-darwin-x64@0.74.1':
+  '@effect/tsgo-darwin-x64@0.74.2':
     optional: true
 
-  '@effect/tsgo-linux-arm64@0.74.1':
+  '@effect/tsgo-linux-arm64@0.74.2':
     optional: true
 
-  '@effect/tsgo-linux-arm@0.74.1':
+  '@effect/tsgo-linux-arm@0.74.2':
     optional: true
 
-  '@effect/tsgo-linux-x64@0.74.1':
+  '@effect/tsgo-linux-x64@0.74.2':
     optional: true
 
-  '@effect/tsgo-win32-arm64@0.74.1':
+  '@effect/tsgo-win32-arm64@0.74.2':
     optional: true
 
-  '@effect/tsgo-win32-x64@0.74.1':
+  '@effect/tsgo-win32-x64@0.74.2':
     optional: true
 
-  '@effect/tsgo@0.74.1':
+  '@effect/tsgo@0.74.2':
     optionalDependencies:
-      '@effect/tsgo-darwin-arm64': 0.74.1
-      '@effect/tsgo-darwin-x64': 0.74.1
-      '@effect/tsgo-linux-arm': 0.74.1
-      '@effect/tsgo-linux-arm64': 0.74.1
-      '@effect/tsgo-linux-x64': 0.74.1
-      '@effect/tsgo-win32-arm64': 0.74.1
-      '@effect/tsgo-win32-x64': 0.74.1
+      '@effect/tsgo-darwin-arm64': 0.74.2
+      '@effect/tsgo-darwin-x64': 0.74.2
+      '@effect/tsgo-linux-arm': 0.74.2
+      '@effect/tsgo-linux-arm64': 0.74.2
+      '@effect/tsgo-linux-x64': 0.74.2
+      '@effect/tsgo-win32-arm64': 0.74.2
+      '@effect/tsgo-win32-x64': 0.74.2
 
-  '@effect/ui-devtools@4.2.0(@effect/platform-node@4.2.0(effect@4.2.0)(redis@6.2.1(@opentelemetry/api@1.10.0)))(effect@4.2.0)':
+  '@effect/ui-devtools@4.2.1(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.2.1(@opentelemetry/api@1.10.0)))(effect@4.2.1)':
     dependencies:
-      effect: 4.2.0
+      effect: 4.2.1
     optionalDependencies:
-      '@effect/platform-node': 4.2.0(effect@4.2.0)(redis@6.2.1(@opentelemetry/api@1.10.0))
+      '@effect/platform-node': 4.2.1(effect@4.2.1)(redis@6.2.1(@opentelemetry/api@1.10.0))
 
-  '@effect/vitest@4.2.0(effect@4.2.0)(vitest@5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.2.0)(vite@8.1.5(@types/node@26.2.0)))':
+  '@effect/vitest@4.2.1(effect@4.2.1)(vitest@5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.2.0)(vite@8.1.5(@types/node@26.2.0)))':
     dependencies:
-      effect: 4.2.0
+      effect: 4.2.1
       vitest: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.2.0)(vite@8.1.5(@types/node@26.2.0))
 
   '@electric-sql/pglite@0.5.17': {}
@@ -2594,10 +2594,10 @@ snapshots:
     dependencies:
       dequal: 2.0.3
 
-  dfx@1.1.2(effect@4.2.0):
+  dfx@1.1.2(effect@4.2.1):
     dependencies:
       discord-api-types: 0.38.62
-      effect: 4.2.0
+      effect: 4.2.1
     optionalDependencies:
       discord-verify: 1.2.0
 
@@ -2608,7 +2608,7 @@ snapshots:
       '@types/express': 4.17.25
     optional: true
 
-  effect@4.2.0: {}
+  effect@4.2.1: {}
 
   entities@7.0.1: {}
 

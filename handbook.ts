@@ -100,11 +100,11 @@ const pageRelated = Object.freeze({
 
 export const handbookRelease = Object.freeze({
   package: "effect",
-  version: "4.2.0",
-  tag: "effect@4.2.0",
-  commit: "b16fde22dd9ade441a56c0b05006b171cf3a31a8",
-  publishedAt: "2026-12-02T04:38:43.171Z",
-  auditedAt: "2026-12-02"
+  version: "4.2.1",
+  tag: "effect@4.2.1",
+  commit: "97bb35b0d030a3423dd7ddb3517adfe7a1e4592b",
+  publishedAt: "2026-12-06T19:50:15.679Z",
+  auditedAt: "2026-12-07"
 })
 
 function upstreamUrl(kind: "blob" | "tree", pathname: string): string {

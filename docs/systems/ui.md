@@ -276,7 +276,7 @@ Restored entries start stale. Failures and optimistic patches are not saved, que
 
 `effect/ui/UiHttpApi` — experimental
 
-Derives a Query or a Command from an [`HttpApi`](../interfaces/http-api) endpoint, so its args, success and error Schemas are the endpoint's. `UiHttpApi.QueryService<Self>()(key, { api, client, group, endpoint, staleTime })` and `UiHttpApi.CommandService<Self>()(key, { api, client, group, endpoint, invalidates })` take the same options as `Query.Service` and `Command.Service` minus the Schemas; `client` is a service holding `HttpApiClient.ForApi<typeof Api>`, and the generated `layer` calls it. The args are the endpoint's request object (`{ params, query, payload }`).
+Derives a Query or a Command from an [`HttpApi`](../interfaces/http-api) endpoint, so its args, success and error Schemas are the endpoint's. `UiHttpApi.QueryService<Self>()(key, { api, client, group, endpoint, staleTime })` and `UiHttpApi.CommandService<Self>()(key, { api, client, group, endpoint, invalidates })` take the options of `Query.Service` and `Command.Service` minus the Schemas (and, for queries, `server`), plus optional `args` / `request` to reshape the arguments; `client` is a service holding `HttpApiClient.ForApi<typeof Api>`, and the generated `layer` calls it. By default the args are the endpoint's request object (`{ params, query, payload, headers }`).
 
 Transport and decode failures reach the query or Command as [`HttpApiClientError`](../interfaces/http-api#httpapiclienterror), which serializes without URLs, headers or bodies, so a server render can ship the failure to the page. Declared endpoint and middleware errors pass through unchanged, so their Schemas must be safe to show in the page as well.
 
@@ -613,7 +613,7 @@ export const render = Effect.gen(function*() {
 // Client: HtmlHydrate.hydrate(Page, {}, container, JSON.parse(stateScript.textContent!))
 ```
 
-For a Content Security Policy, pass `nonce` to `renderToHtml` (or provide `HtmlServer.Nonce`); `HtmlServer.document` puts it on the hydration state script and `HtmlHead.style` inline styles, and fills the template's `noncePlaceholder` (`virtual:effect/ui/document` defaults it to Vite's `html.cspNonce`). Set `NODE_ENV=production` on both server and client: it turns off the development checks and hot-reload runtime, and the two sides must render the same views.
+For a Content Security Policy, pass `nonce` to `renderToHtml` (or provide `HtmlServer.Nonce`); `renderToHtml` puts it on `HtmlHead.style` tags, and `HtmlServer.document` adds it to the hydration state script and fills the template's `noncePlaceholder` (`virtual:effect/ui/document` defaults it to Vite's `html.cspNonce`). Set `NODE_ENV=production` on both server and client: it turns off the development checks and hot-reload runtime, and the two sides must render the same views.
 
 Separate entry points keep server code out of browser bundles; `effect/ui/html` re-exports none of them:
 

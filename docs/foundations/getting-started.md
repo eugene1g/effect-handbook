@@ -9,7 +9,7 @@ Everything else in this handbook assumes a project where Effect is installed, Ty
 Effect 4 is the `latest` release on npm: a plain `pnpm add effect` installs it. Pin the exact version anyway, so that an upgrade is a deliberate, audited change rather than a side effect of a fresh install.
 
 ```sh
-pnpm add effect@4.2.0 @effect/platform-node@4.2.0
+pnpm add effect@4.2.1 @effect/platform-node@4.2.1
 pnpm add -D typescript@7 @types/node
 ```
 
@@ -157,8 +157,8 @@ Stability is a per-API contract declared with a JSDoc tag, not an import path; s
 | Badge | Promise | What carries it |
 | --- | --- | --- |
 | stable (`@stability stable`) | semantic versioning: breaking changes only in a major release | most of the root barrel — `Effect`, `Layer`, `Schema`, `Stream`, `Config`, the data structures, most `Tx*` transactional modules — plus `TestClock` from `effect/testing` and the text codecs under `effect/encoding` (`Base64`, `Base64Url`, `Hex`, `EncodingError`) |
-| unstable (`@stability unstable`) | **may break in a minor release** | the subsystem families `effect/ai`, `chat`, `cli`, `cluster`, `crypto`, `devtools`, `eventlog`, `http`, `http-api`, `jose`, `net`, `observability`, `persistence`, `process`, `reactivity`, `rpc`, `schema`, `socket`, `sql`, `ui`, `workers`, `workflow`; root-barrel modules such as `Arbitrary`, `FileSystem`, `Path`, `ExecutionPlan`, `LayerMap`, `Graph`, and `ByteSize` (each module section shows its badge); `TestConsole` and `TestSchema`; the remaining `effect/encoding` codecs; some advanced `Schema` APIs; and every API that exposes a third-party dependency (driver options in `@effect/sql-*`, provider clients in `@effect/ai-*`, `@effect/opentelemetry`) |
-| experimental (`@stability experimental`) | may break in a **patch** release | `effect/graphql` and `effect/protobuf`; the root `Supervisor` module; the `Xml` and `Zip` codecs in `effect/encoding`; `Host`, `Dns`, and `AddressResolver` in `effect/net`; the related host and DNS schemas in `Schema` |
+| unstable (`@stability unstable`) | **may break in a minor release** | the subsystem families `effect/ai`, `chat`, `cli`, `cluster`, `crypto`, `devtools`, `eventlog`, `http`, `http-api`, `jose`, `net`, `observability`, `persistence`, `process`, `reactivity`, `rpc`, `schema`, `socket`, `sql`, `workers`, `workflow`; root-barrel modules such as `Arbitrary`, `FileSystem`, `Path`, `ExecutionPlan`, `LayerMap`, `Graph`, and `ByteSize` (each module section shows its badge); `TestConsole` and `TestSchema`; the remaining `effect/encoding` codecs; some advanced `Schema` APIs; and every API that exposes a third-party dependency (driver options in `@effect/sql-*`, provider clients in `@effect/ai-*`, `@effect/opentelemetry`) |
+| experimental (`@stability experimental`) | may break in a **patch** release | `effect/graphql`, `effect/protobuf`, and `effect/ui`; the root `Supervisor` and `FiberDiagnostics` modules; the `Xml` and `Zip` codecs in `effect/encoding`; `Host`, `Dns`, and `AddressResolver` in `effect/net`; the related host and DNS schemas in `Schema` |
 
 "Unstable" describes the API contract, not the quality: HTTP, SQL, and RPC are what production Effect applications are built on. It does change how you depend on them. **Pin exact versions, read the release notes before every upgrade, and keep leaf area imports behind a small service you own** so a rename touches one file. The maintainers' stated plan is to promote these families to stable as production feedback settles them.
 

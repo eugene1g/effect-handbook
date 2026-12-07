@@ -119,7 +119,7 @@ assert.equal(
 )
 
 console.log(JSON.stringify({
-  target: "effect@4.2.0",
+  target: "effect@4.2.1",
   probes: 13,
   status: "pass"
 }))

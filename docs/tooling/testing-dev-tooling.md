@@ -751,6 +751,7 @@ layer(RaiseLog.layerTest)("RaiseLog", (it) => {
   it.effect("appends a raise without replacing earlier entries", () =>
     Effect.gen(function*() {
       const log = yield* RaiseLog
+      yield* log.record("E19", 1_500)
       const before = yield* log.entries
       yield* log.record("E42", 4_200)
       assert.deepStrictEqual(yield* log.entries, [...before, { employeeId: "E42", amount: 4_200 }])

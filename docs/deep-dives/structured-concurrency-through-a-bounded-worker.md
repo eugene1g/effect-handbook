@@ -185,7 +185,7 @@ If jobs must survive a crash, replace the ingress with [PersistedQueue](../tooli
 > **Example status — Contextual:** `sourceJobs` may come from pagination, a file, or another service. The queue bridges its lifetime to processing.
 
 ```ts
-import { Cause, Effect, Fiber, Queue, Stream } from "effect"
+import { Cause, Effect, Queue, Stream } from "effect"
 
 declare const sourceJobs: ReadonlyArray<RecalculateEmployee>
 declare const processJob: (
@@ -195,23 +195,23 @@ declare const processJob: (
 const runWorkers = Effect.gen(function*() {
   const queue = yield* Queue.bounded<RecalculateEmployee, Cause.Done>(128)
 
-  const producer = yield* Effect.gen(function*() {
+  const produce = Effect.gen(function*() {
     yield* Queue.offerAll(queue, sourceJobs)
     yield* Queue.end(queue)
-  }).pipe(Effect.forkChild)
+  })
 
-  yield* Stream.fromQueue(queue).pipe(
+  const consume = Stream.fromQueue(queue).pipe(
     Stream.mapEffect(processJob, { concurrency: 8 }),
     Stream.runDrain
   )
 
-  yield* Fiber.join(producer)
+  yield* Effect.all([produce, consume], { concurrency: 2, discard: true })
 })
 ```
 
-`Queue.end` stops further offers but preserves buffered values. `Stream.fromQueue` drains them and ends normally when it observes `Cause.Done`. Joining the producer surfaces its completion before `runWorkers` returns.
+`Queue.end` stops further offers but preserves buffered values. `Stream.fromQueue` drains them and ends normally when it observes `Cause.Done`. The outer concurrency of two lets the producer and consumer make progress together. The inner limit of eight applies to handlers.
 
-If `processJob` fails, `Stream.runDrain` fails and interrupts remaining in-flight work. Run **this entire batch in its own fiber** (e.g. `Effect.forkChild(runWorkers)` and join it) so the producer is interrupted when that fiber exits. If you instead catch the failure in the same fiber, the producer can remain blocked. Stopping a stream early does not close its input queue either; stop the producer explicitly before joining it in that case.
+If `processJob` fails, the stream interrupts the other handlers and `Effect.all` interrupts a producer blocked on a full queue. If the producer fails before `Queue.end`, the consumer is interrupted instead. **Early success is different:** adding `Stream.take` can leave the producer blocked because `Effect.all` still waits for both successes. In that case, explicitly shut down intake when the consumer stops.
 
 ### Give each side only its half of the queue
 
@@ -415,12 +415,12 @@ For one **registered** task per key use `FiberMap`. By default `FiberMap.run(map
 
 ## Runnable capstone: bounded admission and bounded execution
 
-The capstone has a child producer, a two-item queue, two concurrent handlers, per-job typed outcomes, and counters measuring peak concurrency. The input and collected results are deliberately small.
+The capstone has a producer, a two-item queue, two concurrent handlers, per-job typed outcomes, and counters measuring peak concurrency. The input and collected results are deliberately small.
 
 > **Example status — Runnable:** copy it into a TypeScript file and run with Node 26+.
 
 ```ts
-import { Cause, Effect, Fiber, Queue, Ref, Result, Schema, Stream } from "effect"
+import { Cause, Effect, Queue, Ref, Result, Schema, Stream } from "effect"
 
 class Job extends Schema.Class<Job>("handbook/BoundedJob")({
   id: Schema.Int,
@@ -453,12 +453,12 @@ const runPool = (jobs: ReadonlyArray<Job>, concurrency: number) =>
       )
     )
 
-    const producer = yield* Effect.gen(function*() {
+    const produce = Effect.gen(function*() {
       yield* Queue.offerAll(queue, jobs)
       yield* Queue.end(queue)
-    }).pipe(Effect.forkChild)
+    })
 
-    const outcomes = yield* Stream.fromQueue(queue).pipe(
+    const consume = Stream.fromQueue(queue).pipe(
       Stream.mapEffect(
         (job) => process(job).pipe(Effect.result),
         { concurrency }
@@ -466,7 +466,7 @@ const runPool = (jobs: ReadonlyArray<Job>, concurrency: number) =>
       Stream.runCollect
     )
 
-    yield* Fiber.join(producer)
+    const [, outcomes] = yield* Effect.all([produce, consume], { concurrency: 2 })
     return {
       outcomes,
       maximumInFlight: yield* Ref.get(maximumInFlight)

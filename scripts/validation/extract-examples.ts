@@ -77,6 +77,8 @@ export async function extractExamples() {
   const harnessFiles = [
     ...await collectHarnessFiles(path.join(repositoryRoot, "scripts", "validation")),
     ...await collectHarnessFiles(validationRoot),
+    path.join(repositoryRoot, "handbook.ts"),
+    path.join(repositoryRoot, "handbook-capabilities.ts"),
     path.join(repositoryRoot, "package.json"),
     path.join(repositoryRoot, "pnpm-lock.yaml"),
     path.join(repositoryRoot, "pnpm-workspace.yaml")

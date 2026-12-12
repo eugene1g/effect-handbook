@@ -709,7 +709,7 @@ The random nonce does not stop replay within the expiry window. Make round 2 ide
 
 A toolkit tool can pause too: declare `failure: McpSchema.InputRequired` and fail the handler with it, and `McpServer.toolkit` sends an `input_required` result (see [human input](../systems/mcp#request-context-client-gating-and-human-input)). The gate below instead uses the lower level, the `McpServer.McpServer` service's `addTool`, because it branches by era, composes a hand-built result per outcome, and keeps the principal check out of the tool's typed requirements: a hand-written `McpSchema.Tool` descriptor and a handler that returns `CallToolResult | InputRequired`, may fail only with `InternalError | InvalidParams`, and may require only `McpRequestContext`. In exchange you own everything the toolkit path does for you: decode the arguments, build the result, and map failures.
 
-**Contextual.** Merge `SubmitProposals` into `CompCapabilities`. The transport supplies `McpServer.McpServer`; supply `RequestState` and `Proposals` at startup. Assume the store returns one revision for the whole draft set, changing on every edit, addition or removal, with amounts in whole minor units of a single currency.
+**Contextual.** Merge `SubmitProposals` into `CompCapabilities`. The transport supplies `McpServer.McpServer`; supply `RequestState` and `Proposals` at startup. Assume the store reports amounts in whole USD cents and returns one revision for the whole draft set, changing on every edit, addition or removal.
 
 ```ts
 import { Context, Effect, Layer, Option, Schema } from "effect"

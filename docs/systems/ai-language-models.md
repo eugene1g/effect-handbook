@@ -269,7 +269,7 @@ const runHrbpAgent = <Tools extends Record<string, Tool.Any>>(
     for (let turn = 1; turn <= maxTurns; turn++) {
       const response = yield* session.generateText({ prompt: [], toolkit: tools, concurrency: 4 })
       const { toolCalls, toolResults, finishReason } = response
-      if (finishReason === "stop" && toolCalls.length === 0) return response.text
+      if (finishReason === "stop" && toolCalls.length === 0 && response.text.trim().length > 0) return response.text
       // Don't ask again while a human or a client still owes an answer.
       if (finishReason !== "tool-calls" || toolCalls.length === 0 ||
         !toolCalls.every((call) => toolResults.some((r) => r.id === call.id && !r.preliminary))) {

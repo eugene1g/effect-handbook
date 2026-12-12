@@ -170,7 +170,7 @@ Start where the symptom appears. For example, a request that never finishes migh
 | Logs stopped appearing as span events after a logger change | `Logger.layer([...])` replaces the whole default set, including `Logger.tracerLogger`. | List `Logger.tracerLogger` again, or pass `{ mergeWithExisting: true }`. | [Installing and swapping loggers](../operations/observability#installing-and-swapping-loggers) |
 | Logs from startup fibers and finalizers bypass the installed logger | `Layer.merge(App, ObservabilityLayer)` builds the two side by side. | `App.pipe(Layer.provide(ObservabilityLayer))`. | [Layer order and shutdown](../operations/telemetry-export#layer-order-and-shutdown) |
 | Logs and metrics are reported twice, or one trace path is silent | Two export paths installed for the same signal. | Exactly one export path per signal. | [One export path per signal](../operations/telemetry-export#one-export-path-per-signal) |
-| The process hangs on exit with a dead collector | A manual flush waits without a deadline. | Set OTLP `shutdownTimeout` per exporter. Make a cancellable manual flush interruptible **inside** `Effect.timeoutOption`. | [Layer order and shutdown](../operations/telemetry-export#layer-order-and-shutdown) |
+| The process hangs on exit with a dead collector | A manual flush waits without a deadline. | Set OTLP `shutdownTimeout` per exporter. Bound cancellable manual flushes separately with `Effect.timeoutOption` and handle `None`. | [Layer order and shutdown](../operations/telemetry-export#layer-order-and-shutdown) |
 | A secret appears in logs | The value was unwrapped before logging. | Keep it `Redacted`; log only approved fields. | [Keeping secrets masked in log payloads](../operations/observability#keeping-secrets-masked-in-log-payloads) |
 | A trace breaks at a queue, worker, or message bus | Fiber context does not cross serialized boundaries. | Carry a trace header and rebuild the parent with `Tracer.externalSpan`. | [Span and correlation rules](../operations/observability#span-and-correlation-rules) |
 
@@ -372,7 +372,7 @@ Check the acquisition site:
 - **One `acquireRelease` per handle.** The release is registered only after the acquire effect succeeds, so an acquire that opens two handles and fails on the second leaks the first ([One bracket per resource](../deep-dives/anatomy-of-a-real-effect-application#one-bracket-per-resource)).
 - **Tie per-run resources to the stream.** `Stream.unwrap` over a scoped acquisition lets early `take(n)` or a decode failure release the handle too ([Owning resources inside a stream](../concurrency/streaming-channels#6-owning-resources-inside-a-stream)).
 
-`acquireRelease` requires release with `E = never`; `acquireUseRelease` can report a typed close failure. Both mask interruption during release. Prefer a driver deadline; for a cancellable wait, restore interruptibility **inside** the timeout ([When cleanup can fail](../foundations/core-runtime-execution#10-when-cleanup-can-fail)).
+`acquireRelease` requires release with `E = never`; `acquireUseRelease` can report a typed close failure. Both mask interruption during release. A finalizer can still use `Effect.timeoutOption` around a cancellable wait. If the close itself is uninterruptible, use a driver deadline ([When cleanup can fail](../foundations/core-runtime-execution#10-when-cleanup-can-fail)).
 
 Official guide: [Scope](https://effect.website/docs/v4/resource-management/scope).
 

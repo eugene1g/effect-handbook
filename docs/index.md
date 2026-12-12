@@ -17,7 +17,7 @@ Effect makes three parts of a program visible in its type: **what it returns, ho
 
 Audited **2026-12-12** against published `effect@4.2.1`, tag [`effect@4.2.1`](https://github.com/Effect-TS/effect/tree/effect%404.2.1), commit [`97bb35b0`](https://github.com/Effect-TS/effect/commit/97bb35b0d030a3423dd7ddb3517adfe7a1e4592b) (released 2026-12-06). The audit covers the concise chapters and deep dives, 149 root namespaces, 309 namespaces in 26 public `effect/<area>` families, and the public surfaces of 44 packages.
 
-**Read the label above a TypeScript example.** A fragment may need a service or type from the surrounding application. Valid programs pass strict TypeScript 7.0.2 and Effect `@effect/tsgo` 0.74.2 diagnostics. Look for `run` when you need an example with an asserted outcome. [Example labels](reference/agent-guide#reading-the-example-inventory) distinguish these from sketches and intentional errors.
+**Read the label above a TypeScript example.** A fragment may need a service or type from the surrounding application. Valid programs pass strict TypeScript 7.0.2 and Effect `@effect/tsgo` 0.74.2 diagnostics. Look for **Runtime assertion** (`run` in the inventory) when you need an example with an asserted outcome. [Example labels](reference/agent-guide#reading-the-example-inventory) distinguish these from sketches and intentional errors.
 
 Edition URLs identify `major.minor`. The site footer and Markdown headers give the exact audited patch. When your installed version differs, check its types and implementation before copying a version-sensitive example.
 

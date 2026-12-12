@@ -205,9 +205,9 @@ Runs compete only within one **issuing instance, Command name and group key**. `
 
 - `optimistic` applies query `patch` or `patchAll` projections at issue. Watchers see the overlay; `get` reads server values. A patch also targets the entry for invalidation.
 - `invalidates` targets whole queries, individual entries or tags. A **started** run invalidates on exit, including typed failure, interruption and defects. A queued run stopped before starting does not. `writes` stores authoritative values on success with the query's `set`.
-- `Command.afterRefetch(budget)` delays an Effect-based service Command's **success message**. It waits for entries watched at invalidation, excluding fresh `writes` and open streams the run only patched. A failed refetch counts as settled. The budget limits the wait, not the refetch. A typed Command failure arrives immediately. [Run the conflict and readback test](../deep-dives/effect-ui-shared-state-and-remote-data#save-the-revision-you-edited).
+- `Command.afterRefetch(budget)` delays an Effect-based service Command's **success message**. It waits for entries watched at invalidation, excluding fresh `writes` and open streams the run only patched. A failed refetch counts as settled. The budget limits the wait, not the refetch. A typed Command failure skips its own refetch wait. [Run the conflict and readback test](../deep-dives/effect-ui-shared-state-and-remote-data#save-the-revision-you-edited).
 
-`h.isRunning` stays true during that wait. In `queue` mode the next body can already be running while the first message waits. Messages still arrive in issue order. If the issuer unmounts during the wait, its message is dropped.
+`h.isRunning` stays true during that wait. In `queue` mode the next body can already be running while the first message waits. Messages arrive in issue order, so even a failure can wait behind an earlier success. If the issuer unmounts during the wait, its message is dropped.
 
 An immediately runnable Command starts when `update` is applied, still inside the DOM event's listener. Put work that needs user activation, such as a clipboard write, before the body's first wait. Don't rely on that activation for queued work or while a Layer is still building.
 
@@ -624,7 +624,7 @@ export const Search = Html.component({
 
 **Treat hydration state as public.** It can include settled queries no view displays, their arguments and typed failures. Entries whose Schemas contain `Schema.Redacted` are omitted. Keep secrets in services, and check what the Model and HTML reveal too. `HtmlServer.serializeState` escapes script-sensitive characters, not sensitive data. Root props are opt-in (`includeProps: true`, `HtmlHydrate.decodeProps`).
 
-`HtmlHydrate.hydrate(App, props, container, state)` is a Layer. Use the same component and props to adopt the nodes, Models and query entries. Use `hydrateEffect` for a root handle or `ssr` from `effect/ui/html/testing` to test adoption. Per-request entries hydrate fresh by default. For a CDN or build-time snapshot, set `static: true` (automatic for Vite prerenders): watched entries revalidate on hydration unless `staleTime` is `"Infinity"`.
+`HtmlHydrate.hydrate(App, props, container, state)` is a Layer. Use the same component and props to adopt the nodes, Models and query entries. Use `hydrateEffect` for a root handle or `ssr` from `effect/ui/html/testing` to test adoption. Per-request entries hydrate fresh by default. For a CDN or build-time snapshot, set `static: true` (automatic for Vite prerenders). Watched successes revalidate on hydration unless `staleTime` is `"Infinity"`. Failed reads remain stale and retry on watch even with an infinite `staleTime`.
 
 ```ts
 // @effect-diagnostics experimentalApiUsage:off

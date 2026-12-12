@@ -61,7 +61,7 @@
     {
       "id": "ai.provider-neutral-service",
       "source": "docs/deep-dives/building-a-production-ai-capability.md",
-      "sha256": "f3a59dbb44270cf64e479bf79fe15c38f10bb79f0660a58c0b5cd0e96b73002d",
+      "sha256": "33ad008c123f75a741c8cd331cd7c97d847c5797567dc6c77962208c522d0f1c",
       "disposition": "contextual",
       "fixture": "ai"
     },
@@ -229,7 +229,7 @@
     {
       "id": "worker.bounded-queue-pipeline",
       "source": "docs/deep-dives/structured-concurrency-through-a-bounded-worker.md",
-      "sha256": "8a55f91b5786d864b21d05982409f7d40ae4dcb1f6e99563cb926069cdfa69dc",
+      "sha256": "1f23832b76fca3554bb622faf777d1a835319de4cbbb2549fd34be3557cfb12c",
       "disposition": "contextual",
       "fixture": "worker"
     },

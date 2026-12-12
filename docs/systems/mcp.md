@@ -450,7 +450,7 @@ export const askReports = Effect.gen(function*() {
       descriptor.name === "headcount" ? tool : tool.setNeedsApproval(true)
   })
   // Use the handlers before Effect.provide releases the connection.
-  return yield* LanguageModel.generateText({ prompt: "Get the Engineering headcount.", toolkit })
+  return yield* LanguageModel.generateText({ prompt: "Get the Engineering headcount.", toolkit, concurrency: 2 })
 }).pipe(Effect.provide(ReportsMcp))
 
 export const headcount = (orgUnit: string) =>

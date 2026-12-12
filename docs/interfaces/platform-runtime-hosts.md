@@ -839,10 +839,9 @@ class PayrollExportFailed extends Data.TaggedError("PayrollExportFailed")<{
 const runPayrollExport = Effect.gen(function*() {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
   const handle = yield* spawner.spawn(
-    ChildProcess.make("payroll-cli", ["list-pending", "--format=ids"])
+    ChildProcess.make("payroll-cli", ["list-pending", "--format=ids"], { stderr: "ignore" })
   )
   const count = yield* handle.stdout.pipe(
-    Stream.drainFork(handle.stderr),
     Stream.decodeText(),
     Stream.splitLines,
     Stream.runCount
@@ -1021,9 +1020,11 @@ class PayrollCli extends Context.Service<PayrollCli, {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
       return {
         pendingEmployeeIds: Effect.gen(function*() {
-          const child = yield* spawner.spawn(ChildProcess.make`payroll-cli list-pending --format=ids`)
+          const child = yield* spawner.spawn(
+            ChildProcess.make({ stderr: "ignore" })`payroll-cli list-pending --format=ids`
+          )
           const ids = yield* child.stdout.pipe(
-            Stream.drainFork(child.stderr), Stream.decodeText(), Stream.splitLines, Stream.runCollect
+            Stream.decodeText(), Stream.splitLines, Stream.runCollect
           )
           const code = yield* child.exitCode
           if (code !== 0) return yield* Effect.fail(code)

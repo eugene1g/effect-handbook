@@ -216,7 +216,7 @@ A keyed provide is different from changing a child's view key. Use a new child k
 | Calls a typed HTTP endpoint | `UiHttpApi.QueryService` or `UiHttpApi.CommandService` | Supply the client, select `group` and `endpoint`, and map custom `args` through `request`. |
 | Joins calls, applies a domain rule, or substitutes the whole backend in a test | `Query.Service` or `Command.Service` with `toLayer` | Capture the ordinary Effect service once per Layer build and keep the UI contract small. |
 
-The generated Commands use `runGroup` for concurrency grouping because `group` selects the contract. The plain constructor uses `group`. When moving behind a service, recheck the args at every call, including `get`, `entry`, `set` and test fixtures. The transport's request shape needn't be the UI's cache key. See [UiRpc](../systems/ui#uirpc) and [UiHttpApi](../systems/ui#uihttpapi) for how to keep transport failures out of serialized state.
+The generated Commands use `runGroup` for concurrency grouping because `group` selects the contract. The plain constructor uses `group`. When moving behind a service, recheck the args at every call, including `get`, `entry`, `set` and test fixtures. The transport's request shape needn't be the UI's cache key. See how [UiRpc](../systems/ui#uirpc) and [UiHttpApi](../systems/ui#uihttpapi) keep sensitive transport details out of serialized failures.
 
 ## Save the revision you edited
 

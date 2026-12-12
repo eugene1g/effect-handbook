@@ -296,7 +296,8 @@ const approveRaise = (employeeId: number, newSalary: number, eventId: string) =>
 // One relay, outside any transaction. A failed publish stops this pass.
 const decodeRows = Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({ id: Schema.String, payload: Schema.String })))
 const deliverPending = Effect.gen(function*() {
-  const rows = yield* sql`select id, payload from outbox where delivered = false order by seq limit 100`.pipe(decodeRows)
+  const pending = yield* sql`select id, payload from outbox where delivered = false order by seq limit 100`
+  const rows = yield* decodeRows(pending)
   for (const row of rows) {
     yield* publish(row.id, row.payload)
     // Acknowledge only after the send succeeded.

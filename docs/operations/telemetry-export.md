@@ -30,7 +30,7 @@ Build the root so that telemetry exists before anything that logs, traces, or fo
 
 > **Warning:** `Layer.merge(App, ObservabilityLayer)` builds the two side by side. `App` is then constructed *without* the telemetry references in its context: logs from its eager fibers and finalizers bypass the merged logger, and the exporter may be released before `App` is. Merge is for independent Layers; telemetry is a dependency, so provide it.
 
-- **Every flush needs a deadline.** Direct OTLP bounds the scope-close wait with `shutdownTimeout` (default 3 seconds per exporter), not the lifetime of the process. Bound manual `Flusher.flush` calls separately. Finalizers run uninterruptibly by default: when writing your own, make the wait interruptible before applying `Effect.timeoutOption` and check that the underlying client actually stops.
+- **Every flush needs a deadline.** Direct OTLP bounds the scope-close wait with `shutdownTimeout` (default 3 seconds per exporter), not the lifetime of the process. Bound a cancellable manual `Flusher.flush` with `Effect.timeoutOption` and handle `None`. A timeout waits for the losing fiber to stop. Use a driver deadline if the client cannot be interrupted.
 - **Only a host that awaits shutdown can promise a completed flush.** On `pagehide` in a browser or a serverless freeze, assert only that a best-effort flush *started*.
 - Before production, review: package stability (`@stability unstable` modules such as `effect/observability`), flush and shutdown behavior, sampling, redaction, and label limits.
 

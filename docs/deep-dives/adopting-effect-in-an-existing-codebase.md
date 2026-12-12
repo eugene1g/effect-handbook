@@ -208,7 +208,8 @@ export const getEmployee = Effect.fn("Hris.getEmployee")(function*(baseUrl: stri
     try: async (signal) => {
       const res = await fetch(`${baseUrl}/employees/${encodeURIComponent(employeeId)}`, { signal })
       if (!res.ok) {
-        await res.body?.cancel()
+        // Cleanup is best effort. A rejected cancel must not hide a known status.
+        await res.body?.cancel().catch(() => undefined)
         return { ok: false as const, status: res.status }
       }
       return { ok: true as const, text: await res.text() }

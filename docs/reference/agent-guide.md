@@ -78,11 +78,11 @@ For example, **two readers show the previous account's ticket**. Look up `ui.sha
 - `fragment` — supply the declared application values, local modules, or named fixture before using it.
 - `illustrative` — pseudocode or an intentional type error.
 
-The rendered site and offline handbook show this source form above each TypeScript fence alongside its independent validation contract:
+The site and offline handbook show the source form and a validation label above each TypeScript fence. Here is how the inventory's `disposition` maps to that label:
 
-- `compile` — must pass isolated strict TypeScript and strict Effect diagnostics. The harness also tries to execute these fences, but declared placeholders, host dependencies or blocked network calls can prevent execution. A successful run may only define a function. Look for `run` when the outcome matters.
-- `contextual` — the exact fence passes the same checks inside one named tracked fixture (`fixture`), which supplies surrounding declarations the fence refers to. Expect to add those declarations yourself.
-- `run` — compiled and executed by the harness with an asserted result (`runtimeCheckId`). Recipes are `run` examples.
+- `compile` (**Type-checked**) passes isolated strict TypeScript and strict Effect diagnostics. The harness also tries to execute these fences, but declared placeholders, host dependencies or blocked network calls can prevent execution. A successful run may only define a function.
+- `contextual` (**Type-checked with fixture**) passes the same checks inside one named tracked fixture (`fixture`), which supplies surrounding declarations the fence refers to. Expect to add those declarations yourself.
+- `run` (**Runtime assertion**) compiles and runs with an asserted result (`runtimeCheckId`). Choose these examples, including the recipes, when the outcome matters.
 - `pseudocode` — visibly labelled architectural sketches; never paste them as code.
 - `invalid` — intentionally wrong code that must produce one precise TypeScript diagnostic, shown to teach what the compiler rejects.
 

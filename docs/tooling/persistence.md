@@ -12,7 +12,7 @@ Pick the primitive from the guarantee you need, and read the right-hand column b
 | --- | --- | --- |
 | `KeyValueStore` | Strings / bytes behind a swappable backend | Atomic read-modify-write, transactions across keys, typed values (add `toSchemaStore`) |
 | `Persistence` | Schema-typed `Exit` values with optional TTL in a named store | Freshness: reads can replay an old success or failure |
-| `PersistedCache` | Concurrent misses for equal keys share a lookup in **one cache instance** | Coordination between caches, even within one process, or a source of truth |
+| `PersistedCache` | Equal keys share a lookup while its pending entry remains in the same in-memory cache | Coordination across instances or after eviction or invalidation |
 | `PersistedQueue` | Claim counts, retry delays and dead-lettering; design for repeated delivery | Guaranteed success, exactly-once effects, ordering across retries, or atomicity with your domain tables — except through [the SQL store on a shared client](#using-the-sql-store-as-a-transactional-outbox) |
 | `RateLimiter` | Atomic counters; shared across processes with the Redis store | Coordination with the memory store (it is node-local); availability or fairness guarantees from Redis itself |
 | `CircuitBreaker` | Keyed Closed / Open / HalfOpen circuits that reject calls to a failing dependency; shared across processes with the Redis store | Retries, timeouts, or waiting — a rejected call fails at once; metrics or spans |
@@ -692,7 +692,7 @@ const _ = [program, GuardedClient, BreakerLive]
 | `openDuration` | a duration, or a `Schedule` whose n-th delay is the n-th consecutive opening (last delay repeats on exhaustion); backoff resets once the circuit has stayed closed as long as it was last open |
 | `maxOpenDuration` | caps a `failure({ retryAfter })` hint (default one hour); it never caps `openDuration` |
 | `onStoreError` | On **admission** store failure, `"allow"` (default) runs the call unrecorded; `"fail"` rejects it with `CircuitBreakerStoreError`. A later failure to record an outcome does not replace the call's result. |
-| `classify` | `(exit, { probe }) => Outcome` (or an `Effect` of one) maps the call's `Exit` to `success`, `ignored`, or `failure({ retryAfter? })` without changing what the caller receives. An interrupt-only cause is ignored before classification. Otherwise the default counts any failed exit, including a defect. `probe` is `true` in HalfOpen. |
+| `classify` | `(exit, { probe }) => Outcome` (or an `Effect` of one) selects `success`, `ignored`, or `failure({ retryAfter? })`. Pure interruption bypasses classification and counts as ignored. Otherwise the default counts any failed exit, including a defect. `probe` is `true` in HalfOpen. If the classifier dies, the breaker records `ignored` and propagates the defect, combining it with any original failure. The write may already have succeeded. |
 | `onRejection` (per `execute`) | `"fail"` (default) fails a call the circuit refuses with `CircuitOpen` / `CircuitHalfOpen`; `"allow"` runs the refused call **unrecorded** instead. Admitted calls, the probe included, are recorded either way — so a write that must always run can still feed the circuit that guards the reads sharing its key |
 | `state(key)` / `transitions` | read one circuit from the shared store / a stream of this breaker instance's own transitions |
 

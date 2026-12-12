@@ -313,7 +313,8 @@ The node-to-node communication service. Where `Sharding` *decides* where a messa
 
 | Outcome | What a retry can observe |
 | --- | --- |
-| Handler succeeds | The business writes and success reply commit together. A discarded persisted send inside the transaction wakes the recipient after commit. |
+| Handler succeeds with an encodable result | The business writes and success reply commit together. A discarded persisted send inside the transaction wakes the recipient after commit. |
+| Handler succeeds but its result fails encoding | Storage can save a defect reply instead. The business writes can still commit. If invalid output must roll back the writes, check it against the reply codec inside the handler. |
 | Typed failure or non-fatal defect | Writes roll back; the runner stores the failure **after** rollback. A duplicate can retrieve that failure. |
 | Reply save or commit reports an error | Recover a stored success if commit actually happened; otherwise replay the request. Retrying just the save inside an aborted transaction could publish a false success. |
 

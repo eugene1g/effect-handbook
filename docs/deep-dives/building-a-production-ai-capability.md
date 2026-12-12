@@ -175,7 +175,7 @@ export class PolicyAssistant extends Context.Service<PolicyAssistant, {
                   "Cite every material claim using the exact policyId, title and section. " +
                   "If evidence is missing or conflicting, say so and require human review."
               },
-              { role: "user", content: JSON.stringify({ question, excerpts }) }
+              { role: "user", content: JSON.stringify({ question, excerpts: last.value.encodedResult }) }
             ]
           }).pipe(Effect.retry({
             while: (error) => error.reason._tag === "RateLimitError" && error.retryAfter === undefined,
@@ -220,7 +220,7 @@ export const PolicyAssistantLive = PolicyAssistant.layer.pipe(
 )
 ```
 
-The relative import points to the preceding tool module. The handler closes over `PolicyCatalog` at layer construction: share the model client, **not** a layer holding one caller's catalog, across tenants. The four-row limit does not bound bytes or screen personal data. Enforce both before sending the question and excerpts to the provider.
+The relative import points to the preceding tool module. The handler closes over `PolicyCatalog` at layer construction: share the model client, **not** a layer holding one caller's catalog, across tenants. Send the tool's `encodedResult` to the provider. The original `result` used for citation checks can contain extra fields from the store. The four-row limit does not bound bytes or screen personal data. Enforce both before sending the question and excerpts to the provider.
 
 The example retries rate limits without a suggested delay up to three times. A `retryAfter` is left to the caller instead of retrying too soon. Bound elapsed time and cost across attempts. Authentication, exhausted quota, invalid requests, content-policy rejection and invalid output need different responses. Return an application error code to the caller, not the raw reason: URLs, descriptions, metadata and optional causes can include sensitive values.
 
@@ -371,7 +371,7 @@ Separate tool errors from protocol errors. Declared failures can become client-v
 
 `Chat` owns conversation history and appends resolved tool calls and results between turns. It is useful when a task genuinely needs multiple model/tool rounds. It is not a reason to use an unbounded `while (true)` loop in production.
 
-**Contextual.** The caller supplies the toolkit; the model and required handlers come from Context. Return text only after a clean stop. Pause on incomplete or unanswered calls, and fail with `AgentTurnLimit` if the last allowed round still needs another model call.
+**Contextual.** The caller supplies the toolkit; the model and required handlers come from Context. Require a clean stop and nonblank text: a provider can return a refusal in metadata with no answer. Pause on incomplete or unanswered calls, and fail with `AgentTurnLimit` if the last allowed round still needs another model call.
 
 ```ts
 import { Effect, Schema } from "effect"
@@ -409,7 +409,7 @@ export const runBoundedAgent = <Tools extends Record<string, Tool.Any>>(
         concurrency: 2
       })
       const { finishReason, toolCalls, toolResults } = response
-      if (finishReason === "stop" && toolCalls.length === 0) return response.text
+      if (finishReason === "stop" && toolCalls.length === 0 && response.text.trim().length > 0) return response.text
       if (finishReason !== "tool-calls" || toolCalls.length === 0 ||
         !toolCalls.every((call) => toolResults.some((r) => r.id === call.id && !r.preliminary))) {
         return yield* new AgentNeedsAttention({ finishReason })
@@ -502,7 +502,7 @@ export const runBudgetedAgent = <Tools extends Record<string, Tool.Any>>(
       }
 
       const { finishReason, toolCalls, toolResults } = response
-      if (finishReason === "stop" && toolCalls.length === 0) return response.text
+      if (finishReason === "stop" && toolCalls.length === 0 && response.text.trim().length > 0) return response.text
       if (finishReason !== "tool-calls" || toolCalls.length === 0 ||
         !toolCalls.every((call) => toolResults.some((r) => r.id === call.id && !r.preliminary))) {
         return yield* new BudgetRejected({ limit: "incomplete", detail: finishReason })

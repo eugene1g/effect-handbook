@@ -1,12 +1,12 @@
 # Failure, Retry, Fallback, and Interruption
 
-Reliable Effect code does not ask only “did it throw?” It distinguishes an expected domain failure from a defect, an interruption, a timeout, an exhausted retry policy, and a failed alternative implementation. This guide follows one operation through those choices.
+A raise request fails. Should you ask the manager to correct it, retry a lookup, report a bug or stop because the client left? Start with what failed. Then decide which work is safe to repeat, how long to wait, and who owns cleanup. The examples below use independent snippets from the same workflow.
 
 Use [Core Runtime & Execution](../foundations/core-runtime-execution) for `Effect`, `Exit`, `Cause`, and `ExecutionPlan`; [Errors, Option & Result](../foundations/errors-option-result) for the full recovery surface; [Scheduling & Time](../concurrency/scheduling-time) for Schedule semantics; [Observability](../operations/observability) for telemetry; and [Testing & Dev Tooling](../tooling/testing-dev-tooling) for virtual time.
 
 ## Begin with the four outcomes
 
-An `Effect<A, E, R>` exposes two channels in its type and two additional runtime outcomes:
+An `Effect<A, E, R>` has a success type `A`, an expected error type `E` and requirements `R`. At runtime an `Exit` is either a success or a failure. The four cases below describe success and the three kinds of failure **reason**; more than one reason can appear in a single failure.
 
 - **Success `A`** — the operation produced its value.
 - **Expected failure `E`** — a domain or integration condition callers are expected to handle.
@@ -49,26 +49,28 @@ class HrisUnavailable extends Schema.TaggedError<HrisUnavailable>()(
 
 const approveRaise = Effect.fn("approveRaise")(
   function*(employeeId: string, percent: number) {
-    if (percent > 0.2) {
+    if (percent <= 0 || percent > 0.2) {
       return yield* new InvalidRaise({ requestedPercent: percent, maximumPercent: 0.2 })
     }
     if (employeeId === "missing") {
       return yield* new EmployeeNotFound({ employeeId })
     }
-    return { employeeId, percent }
+    return { _tag: "Approved" as const, employeeId, percent }
   }
 )
 
 const recovered = approveRaise("missing", 0.1).pipe(
   Effect.catchTag("EmployeeNotFound", (error) =>
-    Effect.succeed({ employeeId: error.employeeId, percent: 0 })
+    Effect.succeed({ _tag: "Skipped" as const, employeeId: error.employeeId })
   )
 )
 
-console.log(await Effect.runPromise(recovered))
+console.log(await Effect.runPromise(recovered)) // { _tag: "Skipped", employeeId: "missing" }
 ```
 
-The error union is a protocol. Composing effects infers the union of their `E` types, and `Effect.gen` stops at the first failure, so the signature of a use case lists exactly the failures that can still escape it. Keep variants stable at service and transport boundaries, and map low-level errors into domain/integration errors at the layer that owns the dependency — [`Effect.mapError`](../foundations/errors-option-result#transforming-the-error-channel) is the operator for that translation. Do not leak every driver or SDK error through every use case. The `cause` field makes `HrisUnavailable` an *internal* error: a `Schema.TaggedError` encodes every field, so declaring this class on an HTTP or RPC endpoint would publish the wrapped error's name and message. Translate to a public variant with safe identifiers at that edge.
+The inputs here are already decoded, including a finite percentage. A missing employee becomes an explicit skip, **not** an approved zero-percent raise. `InvalidRaise` can still escape. `HrisUnavailable` is declared for the next step but not in this function's inferred `E`: the example has not called the HRIS yet.
+
+Translate SDK errors with [`Effect.mapError`](../foundations/errors-option-result#transforming-the-error-channel) where you know their meaning. `HrisUnavailable` is internal: `Schema.Defect()` can encode a wrapped error's name, message and nested cause. Send only a safe public variant to HTTP or RPC clients.
 
 ### Route each variant to the layer that decides its policy
 
@@ -225,7 +227,7 @@ Lower layers should not fold: a repository that turns `HrisUnavailable` into a "
 2. Is the operation safe to repeat, or protected by an idempotency key/transaction?
 3. What bounds attempts and elapsed time?
 
-A Schedule receives the error as input. Use `Schedule.while` to reject permanent failures, a backoff for spacing, and `upTo` or another schedule for a hard bound. `upTo({ times: n })` counts recurrences after the initial attempt, so the wrapped Effect may run `n + 1` times.
+A Schedule receives the error as input. Use `Schedule.while` to reject permanent failures and a backoff for spacing. `upTo({ times: n })` permits `n` recurrences after the initial attempt, so the operation may run `n + 1` times. `upTo({ duration })` checks elapsed time at a scheduling decision. It does **not** cancel an in-flight attempt or keep the next sleep from running past the budget. For that, put a timeout around the retry loop.
 
 > **Example status — Contextual:** this is a production-shaped retry policy for the `HrisUnavailable` error above.
 
@@ -252,13 +254,13 @@ declare const idempotentLookup: Effect.Effect<string, HrisUnavailable>
 const guardedLookup = idempotentLookup.pipe(Effect.retry(hrisRetry))
 ```
 
-`Schedule.min([backoff, spaced(cap)])` selects the faster delay while either schedule continues, which caps an otherwise growing backoff. `Schedule.max` has the opposite continuation rule: it continues only while every schedule continues and selects the slowest delay. Review the [Schedule decision table](../concurrency/scheduling-time#quick-reference) rather than guessing from the names.
+The five possible base delays here are 200, 400, 800, 1,600 and 3,200 ms. `Schedule.min` chooses the shorter delay while either schedule continues; `Schedule.max` chooses the longer while **both** continue. The five-second cap would matter with more retries. `Schedule.jittered` runs **after** the cap here and scales by 0.8–1.2, so a capped delay could approach six seconds. Jitter the exponential branch *before* `min` if five seconds is the maximum acceptable sleep. See the [Schedule decision table](../concurrency/scheduling-time#quick-reference).
 
 Do not put a logging side effect inside the retried operation merely to count retries: it also runs on the first attempt and may duplicate higher-level logging. `Schedule.tap` observes retry decisions directly.
 
 **Build the attempt inside the retried Effect.** `Effect.retry` re-runs an *Effect*, not a Promise. If a Promise is started once and the retried Effect merely awaits it, every "retry" replays the same settled rejection and the foreign call runs exactly once; call the Promise-returning function inside `Effect.tryPromise({ try: (signal) => ... })` so each attempt starts new work. Retry the transient operation, not the whole use case around it.
 
-**`Effect.retry` does not retry a defect.** If the `Cause` that ended the attempt has no typed failure, or holds a `Die` beside one that the `while` predicate would accept, `Effect.retry` stops: a pure defect or interruption passes through unchanged, and in a mixed `[Fail, Die]` cause the typed failure is converted to a defect before the cause propagates (see [Typed recovery and mixed causes](#typed-recovery-and-mixed-causes)). This is almost always correct: a defect is a bug and should not be silently restarted. A typed failure recorded beside an *interruption* only is still retried like any typed failure. When a crashed attempt should genuinely be retried, decide that explicitly with `Effect.catchCause` before applying the retry policy. Similarly, `Effect.repeat` and `Effect.schedule` now preserve defects raised inside their finalizer steps rather than discarding them.
+**`Effect.retry` does not retry a defect.** A pure defect or interruption passes through unchanged. Even if `while` would accept the error, `[Fail, Die]` propagates as `[Die, Die]`. A recorded `[Fail, Interrupt]` with no pending cancellation can still trigger a retry. See [Typed recovery and mixed causes](#typed-recovery-and-mixed-causes).
 
 For simple policies `Effect.retry` also accepts an options object, `{ times, while, until, schedule }`, as used in [the classifier example](#route-each-variant-to-the-layer-that-decides-its-policy); [Scheduling & Time](../concurrency/scheduling-time#schedule) owns the Schedule API inventory.
 
@@ -289,11 +291,11 @@ const recordRaise = (cycleId: string, employeeId: string, amount: number) =>
   }).pipe(Effect.retry(hrisRetry))
 ```
 
-The downstream system must enforce idempotency for `operationId`; merely sending the field is not enough. A local SQL transaction can make local writes atomic, but it cannot atomically commit an unrelated remote API. Use an outbox, durable Workflow Activity, or an idempotent remote operation when the crash boundary crosses systems; [Transactional write with an outbox](../recipes/transactional-write-with-outbox) works through the local half.
+This key assumes **one raise per employee per cycle** and unambiguous identifiers. The receiver must deduplicate atomically and reject a conflicting amount for an existing key. If adjustments are separate operations, give each its own durable id before the first attempt. A local SQL transaction cannot atomically commit an unrelated API call. An [outbox](../recipes/transactional-write-with-outbox) can preserve intent across a crash, but redelivery still needs a deduplicating receiver.
 
 ### Degrade when the policy is exhausted
 
-`Effect.retry` followed by a separate `catchTag` cannot tell "the policy ran out" from "the first failure was never retryable", and it discards the schedule's output. `Effect.retryOrElse(effect, schedule, orElse)` states "retry by policy, then degrade" in one combinator: the fallback receives the last typed error *and* the schedule's final output. It takes a `Schedule`, not the options object.
+`Effect.retryOrElse(effect, schedule, orElse)` gives the fallback the last typed error **and** the schedule's final output. Unlike `retry`, it takes a `Schedule`, not the options object. The fallback runs when the policy stops, **including when `while` rejects the first error**. Check the error again so a permanent failure cannot silently become stale data.
 
 > **Example status — Contextual:** after two recurrences the live lookup gives way to the last published snapshot.
 
@@ -310,22 +312,29 @@ declare const snapshotBandMidpoint: Effect.Effect<number>
 
 const bandMidpoint = Effect.retryOrElse(
   liveBandMidpoint,
-  Schedule.recurs(2),
-  (error, recurrences) =>
-    Effect.logWarning("HRIS still unavailable; serving snapshot", {
+  Schedule.recurs(2).pipe(
+    Schedule.setInputType<HrisUnavailable>(),
+    Schedule.while(({ input }) => input.retryable)
+  ),
+  (error, recurrences) => {
+    if (!error.retryable) return Effect.fail(error)
+    return Effect.logWarning("HRIS still unavailable; serving snapshot", {
       operation: error.operation,
       recurrences
     }).pipe(Effect.andThen(snapshotBandMidpoint))
-) // Effect<number, never>
+  }
+) // Effect<number, HrisUnavailable>
 ```
+
+For this schedule, three transient failures give `recurrences = 2` and use the snapshot. A permanent first failure gives `recurrences = 0`, no retry and no snapshot. A different schedule may output something other than a count.
 
 Official guides: [Retrying](https://effect.website/docs/v4/error-management/retrying), [Schedule cookbook](https://effect.website/docs/v4/scheduling/cookbook).
 
 ## Bound waiting and preserve cancellation
 
-Timeout is a cancellation policy. `Effect.timeout(effect, duration)` interrupts the operation if the deadline wins and fails with `TimeoutError`; a source failure that arrives before the deadline is preserved unchanged. `timeoutOption` represents expiry as `Option.none` — only the expiry, so source failures stay in `E`; use it when a timeout genuinely means "absent". `timeoutOrElse({ duration, orElse })` supplies another Effect, and it finishes interrupting the source, finalizers included, *before* it evaluates the fallback, so the two never overlap.
+Timeout has two observers. If the deadline wins, the **operation** is interrupted while the **caller** of `Effect.timeout` gets a typed `TimeoutError`. A source failure that wins is preserved. `timeoutOption` turns only deadline expiry into `None`; `timeoutOrElse({ duration, orElse })` runs a fallback after the source fiber finishes interrupting.
 
-Choose the fallback carefully: a timeout does not prove the remote side did nothing. The same idempotency rule applies if the fallback or caller retries a write.
+The timeout waits for the losing fiber's finalizers. That is not a hard wall-clock bound, and a defect in the loser's cleanup is not added to the winning timeout. Report critical cleanup failures where they occur. An aborted `tryPromise` also need not have settled: remote work can overlap a fallback or already have committed. The same idempotency rule applies if anyone retries a write.
 
 > **Example status — Runnable:** timeout interrupts the loser and the scoped finalizer still runs.
 
@@ -354,14 +363,44 @@ const program = Effect.gen(function*() {
 console.log(await Effect.runPromise(program)) // true
 ```
 
-Interruption is cooperative at Effect boundaries. Finalizers are uninterruptible by default so cleanup can finish. Use `uninterruptible` sparingly around the smallest commit region; a large uninterruptible operation makes shutdown and timeouts unresponsive. `uninterruptibleMask` lets setup/commit stay protected while `restore(effect)` re-opens cancellation around slow work. [Core Runtime & Execution](../foundations/core-runtime-execution#6-interruption-resource-safety) covers the mechanics, including forwarding the `AbortSignal` so that an interrupted attempt really stops its network call.
+Finalizers run uninterruptibly by default. Keep protected commit regions short. In `uninterruptibleMask`, `restore(effect)` restores the **previous** interruptibility, which might itself be uninterruptible. [Core Runtime & Execution](../foundations/core-runtime-execution#6-interruption-resource-safety) covers the mechanics.
+
+**Test cancellation from another fiber.** `Effect.interrupt` creates an interrupt reason an ordinary handler can see. `Fiber.interrupt` instead requests cancellation. A running, interruptible fiber skips ordinary handlers while that request is pending. This distinction matters for both cleanup and bug reporting:
+
+```ts
+import { Cause, Effect, Exit, Fiber } from "effect"
+
+const cancel = (brokenCleanup: boolean) => Effect.gen(function*() {
+  const events: Array<string> = []
+  const work = Effect.never.pipe(
+    Effect.tapCause(() => Effect.sync(() => events.push("tap"))),
+    Effect.onInterrupt(() => Effect.sync(() => events.push("cleanup"))),
+    Effect.ensuring(brokenCleanup ? Effect.die("close failed") : Effect.void)
+  )
+  // Start synchronously through registration to the first suspension, Effect.never.
+  const child = yield* Effect.forkChild(work, { startImmediately: true })
+  yield* Fiber.interrupt(child)
+  const exit = yield* Fiber.await(child)
+  return {
+    events,
+    interrupted: Exit.hasInterrupts(exit),
+    clean: Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause),
+    died: Exit.hasDies(exit)
+  }
+})
+
+console.log(await Effect.runPromise(cancel(false))) // cleanup, interrupted: true, clean: true, died: false
+console.log(await Effect.runPromise(cancel(true)))  // cleanup, interrupted: true, clean: false, died: true
+```
+
+Neither run records `tap`. The second cause has both `Interrupt` and `Die`. Silencing everything matching `Exit.hasInterrupts` would hide the failed close. Use `onInterrupt` for cancellation cleanup, `onExit` for every outcome and `Fiber.await` for the child's final `Exit`.
 
 ### Where the timeout sits relative to retry
 
 "What bounds attempts and elapsed time?" has two different answers depending on operator order, and production code usually wants both:
 
 - **`timeout` before `retry` is a per-attempt budget.** Each attempt is interrupted at its own deadline, and `TimeoutError` becomes an *input to the retry policy* — it is retried only if the policy classifies it as retryable.
-- **`timeout` after `retry` is a whole-operation budget.** It caps the entire sequence, delays included, and interrupts whichever attempt or sleep is in flight when it expires.
+- **`timeout` after `retry` is a whole-operation budget.** It requests cancellation of the entire sequence, delays included, when the deadline wins.
 
 > **Example status — Contextual:** a two-second budget per attempt inside a ten-second budget for the operation.
 
@@ -393,7 +432,7 @@ Official guide: [Timing Out](https://effect.website/docs/v4/error-management/tim
 
 ## Inspect the full Cause without flattening it
 
-Concurrent Effects can fail together, and finalizers can fail while another operation is already failing. `Cause` keeps every one of those reasons — typed failures, defects, and interruptions — instead of forcing them into one exception. A `Cause<E>` is a **flat** `reasons` array of `Fail`, `Die`, and `Interrupt` values; there are no sequential or parallel nodes to walk. `Cause.combine(left, right)` concatenates two causes and drops reasons that are equal by value.
+Concurrent Effects can fail together, and finalizers can fail while another operation is already failing. A `Cause<E>` can record several reasons in a **flat** array of `Fail`, `Die`, and `Interrupt` values. There are no sequential or parallel nodes to walk. `Cause.combine(left, right)` joins two causes, deduplicating equal reasons. The list is not an attempt log.
 
 Use `Effect.exit` when code needs to inspect how an Effect ended without failing. Use `Cause.pretty` for diagnostics; `hasFails` / `hasDies` / `hasInterrupts` for whole-cause questions; `findError` (a `Result`) or `findErrorOption` (an `Option`) for the first typed failure, and `findDefect` for the first defect; and the `is*Reason` guards when looping over `cause.reasons`. `Cause.squash` is a last-mile bridge to an exception-shaped API; it collapses the list to a single value, so do not use it as the application's internal error model.
 
@@ -417,14 +456,14 @@ if (Exit.isFailure(exit)) {
 }
 ```
 
-Do not `catchCause(() => Effect.void)` around a long-running service. That swallows defects and can turn interruption into an accidental restart loop. Recover specific typed failures inside the loop and let unexpected causes terminate the owner. When a boundary does recover at the `Cause` level, it propagates what it does not own with `Effect.failCause(cause)` — the same cause, unchanged.
+Do not `catchCause(() => Effect.void)` around a long-running service. It can swallow defects and explicit interrupt reasons, and it cannot guarantee cleanup on external cancellation. Recover specific typed failures inside the loop. At a boundary, propagate causes you do not own with `Effect.failCause(cause)`.
 
 ### Typed recovery and mixed causes
 
-Every typed-channel operator starts from the same lookup: find the **first `Fail` reason** in the flat `Cause`, then look at what sits beside it.
+For ordinary application errors, typed **recovery** looks at the **first `Fail` reason** and what sits beside it. This describes a cause reaching the handler, not a pending external interrupt.
 
 - **No `Fail` reason** (a pure defect, a pure interruption): the `Cause` passes through untouched. This is the case people have in mind when they say "`catch` does not catch defects".
-- **A `Fail` reason that the selector does not match** (`catchTag("Other", ...)`): the original `Cause` is re-raised, every reason intact.
+- **An unmatched `Fail` with no defect** (`catchTag("Other", ...)`): without a fallback the original `Cause` is re-raised, every reason intact.
 - **A `Fail` reason beside a `Die`:** the operator does **not** recover. It converts every typed error to a defect, keeps reason order and any interruptions, and propagates — so reasons `[Fail(e), Die(d)]` come out as `[Die(e), Die(d)]` and the handler never runs.
 - **A `Fail` reason beside interruptions only:** the handler runs and its result becomes the *entire* outcome; the interruption is dropped.
 
@@ -549,9 +588,10 @@ await Effect.runPromise(issueGrant(true))
 console.log(log) // ["create equity-grant", "create ledger-entry"]
 ```
 
-Two limits keep this honest:
+Three limits keep this honest:
 
-- **A finalizer cannot fail in `E`.** The release of `acquireRelease`, `Effect.ensuring`, and `Effect.addFinalizer` has error type `never`, so a fallible undo forces a decision up front: log and ignore (`Effect.ignore({ log: true })`), bound it with a timeout and ignore, or `orDie` when a failed undo is a bug. `Effect.acquireUseRelease` and `Effect.onExit` are the forms whose cleanup *may* fail in `E`. Whatever you choose, the original failure is not overwritten: a failing use and a failing release both appear in the resulting `Cause`, so tests should assert through `Effect.exit`.
+- **Recovery placement determines rollback.** Put `catchTag` **outside** `Effect.scoped` to recover after undo. Catching `PayrollDown` inside and returning success tells the scope to keep both records. An acquisition that fails before registering its release must undo its own partial work.
+- **Scope releases cannot fail in `E`.** The release of `acquireRelease`, `Effect.ensuring`, and `Effect.addFinalizer` has error type `never`. Log and ignore only a genuinely optional undo; escalate an invariant violation with `orDie`. For typed cleanup failure use `Effect.acquireUseRelease` or `Effect.onExit`. A failing use and a failing release can both appear in the resulting `Cause`.
 - **It does not survive process death.** This is rung zero of the [durability ladder](durability-and-distribution-ladder); when the crash boundary crosses systems, use an outbox, an idempotent remote operation, or a durable Workflow with compensation.
 
 ## Use fallback when the implementation changes
@@ -591,7 +631,7 @@ const plan = ExecutionPlan.make(
     attempts: 2,
     while: (error: EndpointFailure) => error.retryable
   },
-  { provide: Backup }
+  { provide: Backup, while: (error: EndpointFailure) => error.retryable }
 )
 
 const events: Array<string> = []
@@ -605,7 +645,9 @@ console.log(primaryCalls) // 2
 console.log(events)
 ```
 
-`attempts` is per step. `onEvent` receives ordered start/success/failure events and cannot change the operation's result if the observer itself fails. A Stream execution plan may restart the stream after it already emitted elements; set `preventFallbackOnPartialStream: true` when mixing elements from two providers would violate the protocol.
+`attempts: 2` means **two total calls** on the primary, not two retries. The backup's own `while` checks the preceding failure **before its first call**. Delete that second guard and a permanent failure can skip the primary retry but still reach the backup. Change `retryable: true` to `false` to see one primary failure and no backup. Inspect with `Effect.runPromiseExit` rather than letting the rejection terminate the example.
+
+`onEvent` receives ordered start/success/failure events; the returned observer Effect is awaited and its failure ignored. A Stream plan may restart after emitting elements; set `preventFallbackOnPartialStream: true` when mixing elements from two providers would violate the protocol.
 
 Use ordinary `catchTag` when the fallback is a different value or business path. Use `ExecutionPlan` when the computation stays the same and the provided implementation changes. Between the two sit the value-level fallbacks: `Effect.firstSuccessOf([a, b, c])` tries *different effects* in order and fails with the last error, `Effect.retryOrElse` degrades after a policy is exhausted, and `Effect.orElseSucceed` replaces every typed failure with a value computed from the error — narrow with `catchTag` first if only one variant should default. All of them act on typed failures only; see [Fallback values and ignoring failures](../foundations/errors-option-result#fallback-values-and-ignoring-failures).
 
@@ -621,9 +663,9 @@ Retries and fallbacks multiply attempts, so telemetry needs two levels:
 
 Avoid logging the same failure in repository, service, handler, and process code. Lower levels should enrich typed errors or spans; the owner decides whether an outcome is noteworthy. Never put secrets or rejected personal data into annotations merely because structured logging makes it convenient.
 
-Pick the narrowest tap for the job: `Effect.tapErrorTag("HrisUnavailable", f)` observes one member of a tagged union (it also accepts an array of tags), `Effect.tapDefect(f)` fires only for defects — the natural "report a bug" hook that leaves typed failures alone — and `Effect.tapCause(f)` sees everything, interruption included. When the observer succeeds, the original `Cause` is re-raised unchanged. **When the observer itself fails, its failure replaces the original one** (the signature shows this as `E | E2`), so keep observers infallible: log, or wrap a fallible metric or audit call in `Effect.ignore({ log: true })`.
+`Effect.tapErrorTag("HrisUnavailable", f)` selects a typed failure (it also accepts an array of tags). `tapDefect` selects the first defect. `tapCause` sees the entire cause that reaches it, not every external cancellation. When a tap succeeds it re-raises that cause. **When a tap fails, its failure replaces the original.** Keep optional telemetry from failing in `E`; `ignore` does not protect against a bug in the observer.
 
-> **Example status — Contextual:** targeted observation that cannot change the outcome.
+> **Example status — Contextual:** a typed telemetry outage leaves the original failure in place.
 
 ```ts
 import { Effect, Schema } from "effect"
@@ -658,7 +700,7 @@ const observed = (id: string) =>
 
 The capstone makes the policy order explicit: validate first, run an idempotent remote operation, retry only transient failures, and recover only the expected domain case. A permanent remote failure stays typed for the caller.
 
-> **Example status — Runnable:** the simulated gateway fails twice and succeeds on the third attempt without wall-clock delay.
+> **Example status — Runnable:** three independent submissions with no wall-clock delay. Inputs are already decoded as finite amounts.
 
 ```ts
 import { Effect, Ref, Schedule, Schema } from "effect"
@@ -678,28 +720,31 @@ const policy = Schedule.recurs(2).pipe(
   Schedule.while(({ input }) => input.retryable)
 )
 
-const program = Effect.gen(function*() {
+const submit = (amount: number, transient: boolean) => Effect.gen(function*() {
   const attempts = yield* Ref.make(0)
 
   const write = Effect.gen(function*() {
     const attempt = yield* Ref.updateAndGet(attempts, (n) => n + 1)
     if (attempt < 3) {
-      return yield* new RemoteFailure({ retryable: true, attempt })
+      return yield* new RemoteFailure({ retryable: transient, attempt })
     }
-    return { operationId: "raise:2026:e-42", attempt }
+    return { _tag: "Submitted" as const, operationId: "raise:2026:e-42", amount }
   })
 
-  const submit = (amount: number) =>
-    amount <= 0
-      ? Effect.fail(new InvalidAmount({ amount }))
-      : write.pipe(Effect.retry(policy))
-
-  const result = yield* submit(5_000)
-  return { result, attempts: yield* Ref.get(attempts) }
+  const validated = Effect.succeed(amount).pipe(
+    Effect.filterOrFail((n) => n > 0, () => new InvalidAmount({ amount }))
+  )
+  const decision = yield* validated.pipe(
+    Effect.andThen(write.pipe(Effect.retry(policy))),
+    Effect.catchTag("InvalidAmount", () => Effect.succeed({ _tag: "Rejected" as const }))
+  )
+  return { decision: decision._tag, attempts: yield* Ref.get(attempts) }
 })
 
-console.log(await Effect.runPromise(program))
-// { result: { operationId: "raise:2026:e-42", attempt: 3 }, attempts: 3 }
+console.log(await Effect.runPromise(submit(0, true)))     // { decision: "Rejected", attempts: 0 }
+console.log(await Effect.runPromise(submit(5_000, true))) // { decision: "Submitted", attempts: 3 }
+const failure = await Effect.runPromise(Effect.flip(submit(5_000, false)))
+console.log(failure._tag, failure.attempt) // RemoteFailure 1
 ```
 
 Validation sits outside `write`, so invalid input does not consume retry attempts. The stable operation id is part of the simulated remote contract; a real receiver must enforce its uniqueness.
@@ -747,7 +792,7 @@ it.effect("retries twice on the declared cadence", () =>
   }))
 ```
 
-Also test a permanent error stops immediately, an exhausted policy returns the last typed failure, interrupting a blocked attempt releases its resources, and an idempotency key stays identical across attempts. Assert each outcome with the matching tool — tag *and* fields through `Exit.findErrorOption` for a typed failure, `Exit.hasDies` for a defect, `Exit.hasInterrupts` plus the observed cleanup for interruption — as laid out in [The three failure buckets](../foundations/errors-option-result#the-three-failure-buckets).
+Also test a permanent error stops immediately, exhaustion returns the last typed failure, and the idempotency key stays identical across attempts. For cancellation, assert the observed cleanup **and** `Cause.hasInterruptsOnly` on the failed exit. Add a broken-cleanup case that must report a defect, as in [Bound waiting and preserve cancellation](#bound-waiting-and-preserve-cancellation). See [The three failure buckets](../foundations/errors-option-result#the-three-failure-buckets).
 
 ## Operational checklist
 
@@ -763,7 +808,7 @@ Also test a permanent error stops immediately, an exhausted policy returns the l
 - Remember that timeout/interruption does not prove a remote write was rolled back.
 - Keep uninterruptible regions small; place slow waits inside restored interruptibility.
 - Let scoped acquisition own cleanup and test that interruption runs finalizers.
-- Decide what a failing cleanup means — finalizers cannot fail in `E`, so choose log-and-ignore, time-bound-and-ignore, or `orDie` — and assert through `Effect.exit`, because a failing use and a failing release both stay in the `Cause`.
+- Decide what a failing cleanup means: choose a scope release with `E = never` or a fallible `acquireUseRelease` / `onExit` and inspect the resulting `Cause`.
 - Use exit-aware finalizers for in-process rollback, and a durable mechanism once the crash boundary crosses systems.
 - Use `ExecutionPlan` when fallback changes provided implementations.
 - Preserve every `Cause` reason internally; squash only at exception-shaped edges.

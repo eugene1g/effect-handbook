@@ -181,6 +181,10 @@ try {
   })
   await navigate(cdp, `${origin}${base}interfaces/http-api`)
   assert((await evaluate(cdp, `document.querySelector("main h1")?.textContent.trim()`))?.startsWith("HttpApi"), "Mobile HttpApi page did not render")
+  assert(await evaluate(cdp, `(() => {
+    const menu = document.querySelector(".VPNavBarHamburger").getBoundingClientRect()
+    return menu.width > 0 && menu.right <= innerWidth
+  })()`), "The mobile menu button is outside the viewport")
   await evaluate(cdp, `document.querySelector(".VPNavBarHamburger").click()`)
   await waitForExpression(cdp, `document.querySelector(".VPNavBarHamburger").getAttribute("aria-expanded") === "true"`, "mobile drawer open")
   await evaluate(cdp, `document.querySelector(".VPNavBarHamburger").click()`)

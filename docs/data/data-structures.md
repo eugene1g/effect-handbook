@@ -1,6 +1,14 @@
 # Data Structures
 
-Most collections here use immutable transformations, `pipe`-friendly dual APIs, and structural `Equal`/`Hash`. Exceptions are explicit: `HashRing` and low-level helpers such as `Record.assignProperty` mutate their targets. Check each operation's result and ownership contract.
+Choose by the operation you repeat. An immutable update preserves the old collection; it does **not** freeze its elements or guarantee a fresh copy.
+
+| If you need to… | Start with | Switch when… |
+| --- | --- | --- |
+| Transform a list in memory | [Array](#array) | [Chunk](#chunk) joins many small batches without copying the whole prefix; [Iterable](#iterable) computes on demand; [Stream](../concurrency/streaming-channels#stream) supports effectful pulls and cleanup |
+| Find a value by key | [Record](#record) for a string dictionary | [HashMap](#hashmap) compares object keys by value; [Trie](#trie) searches string prefixes |
+| Keep unique values | [HashSet](#hashset) for repeated membership tests | `Array.dedupe` keeps first occurrences in input order for a one-off pass |
+| Transform a fixed shape | [Struct](#struct) for named fields, [Tuple](#tuple) for positions | [Optic](./functional-toolkit#optic) reuses a path through nested data |
+| Follow relationships or assign work | [Graph](#graph) for dependencies and paths | [HashRing](#hashring) routes a key to a weighted worker and **mutates** its membership in place |
 
 > **Official guides:** [Chunk](https://effect.website/docs/v4/data-types/chunk) (its `unsafeFromArray` heading is a stale name; use `Chunk.fromArrayUnsafe`), [HashSet](https://effect.website/docs/v4/data-types/hash-set), [Equal](https://effect.website/docs/v4/trait/equal). These track Effect's `main` branch rather than this edition's audited release, so where they differ, this page and the tagged source win.
 
@@ -8,9 +16,9 @@ Most collections here use immutable transformations, `pipe`-friendly dual APIs, 
 
 `effect/Array` — stable
 
-Operates on plain JavaScript arrays — no wrapper type. Collection transformations do not mutate the input; results are native arrays, compatible with third-party code without conversion. Observers and branching helpers return their declared result rather than necessarily allocating an array.
+`Array` operates on native JavaScript arrays. `Array.sort(xs, order)` sorts a copy, unlike `xs.sort(order)`. But `Array.fromIterable(xs)` returns `xs` itself if it is already an array, even one typed as readonly. Use `[...xs]` if the recipient will mutate the result.
 
-**Mental model.** Fully typed `lodash/fp`, integrated with Effect's `Order`/`Equal`/`Option`/`Result` types. Every function taking a self-argument first also has a curried overload for `pipe`.
+**Choose by what the callback returns.** `Array.filter` takes a boolean predicate or a type guard. `Array.filterMap` takes a `Result`-producing function and keeps its successes. `Array.partition` uses the same callback shape but returns **`[successes, failures]`** so you can report rejected rows. Both sides keep input order.
 
 Many functions produce `NonEmptyArray<A>` (alias: `[A, ...A[]]`) when the output is guaranteed non-empty — `Array.make(1, 2, 3)`, `Array.sortBy(...)` on a non-empty input, and `Array.groupBy` values all yield the tighter type. The readonly counterpart is `NonEmptyReadonlyArray<A>`. `Array.match` passes a mutable non-empty array to `onNonEmpty` for a mutable input and a readonly one otherwise; an inferred data-last callback defaults to readonly so it can accept either input.
 
@@ -30,7 +38,7 @@ const employees: Employee[] = [
   { id: "e1", name: "Alice",   department: "Engineering", level: 4, baseSalary: 140_000 },
   { id: "e2", name: "Bob",     department: "Design",      level: 3, baseSalary: 110_000 },
   { id: "e3", name: "Carol",   department: "Engineering", level: 5, baseSalary: 165_000 },
-  { id: "e4", name: "Dave",    department: "Design",      level: 2, baseSalary:  90_000 },
+  { id: "e4", name: "Dave",    department: "Design",      level: 2, baseSalary: 105_000 },
   { id: "e5", name: "Eve",     department: "Engineering", level: 3, baseSalary: 125_000 },
 ]
 
@@ -68,6 +76,7 @@ const [inBand, outOfBand] = Array.partition(employees, (e) => {
     ? Result.succeed(e)
     : Result.fail({ employee: e, band })
 })
+// inBand: [Alice, Bob, Carol, Eve]; outOfBand: [{ employee: Dave, band: { min: 80000, max: 100000 } }]
 
 // --- deduplication ---
 const deptList = Array.dedupe(employees.map((e) => e.department))
@@ -82,7 +91,7 @@ Key APIs: make / makeBy / range / replicate, map / flatMap / flatten / filter / 
 
 > **Tip:** Most collection operators are dual: call `Array.map(arr, fn)` data-first, or `pipe(arr, Array.map(fn))` data-last.
 
-**`groupBy` keeps finite keys.** When the key selector returns a literal union, the result type is `Record.ReadonlyRecord.GroupByResult<K, NonEmptyArray<A>>` — every possible key is known and *optional*, because a group with no members is simply absent at runtime. A selector typed `string` still yields an open `Record<string, NonEmptyArray<A>>`. `Iterable.groupBy` is typed the same way.
+**Adjacent or global?** `Array.group` requires a non-empty input and groups adjacent equal values: `[1, 2, 1]` gives `[[1], [2], [1]]`. `Array.groupBy` collects all occurrences of each string or symbol key, even across gaps. With a literal-union selector, each known key is *optional*: a group with no members is absent, not an empty array. An open `string` selector gives a string index signature. `Iterable.groupBy` has the same typing.
 
 ```ts
 import { Array } from "effect"
@@ -92,7 +101,7 @@ interface Review {
   readonly employeeId: string
   readonly rating: Rating
 }
-declare const reviews: ReadonlyArray<Review>
+const reviews: ReadonlyArray<Review> = [{ employeeId: "e1", rating: "meets" }]
 
 const byRating = Array.groupBy(reviews, (review) => review.rating)
 // { readonly exceeds?: NonEmptyArray<Review>; readonly meets?: ...; readonly below?: ... }
@@ -101,19 +110,17 @@ const onPlan = byRating.below ?? [] // a rating nobody received has no key
 // byRating.outstanding              // type error: the selector can never produce it
 ```
 
-**Counts are normalised.** Every count argument in `Array`, `Chunk`, `Iterable`, and `String` (`take`, `drop`, `takeRight`, `chunksOf`, `makeBy`, `replicate`, ...) is floored when fractional and treated as `0` when `NaN` or non-positive, so `Array.take(xs, 1.7)` takes one element and `Array.take(xs, NaN)` takes none. Constructors that promise a non-empty result (`makeBy`, `replicate`, `chunksOf`) clamp the count to at least `1`.
+**Zero is not always empty.** `take` and `drop` in `Array`, `Chunk`, and `Iterable` floor positive fractions and treat `NaN` and non-positive counts as zero. `Array.makeBy(0, f)` still calls `f(0)`, `Array.replicate("x", 0)` returns `["x"]`, and `Array.range(5, 2)` returns `[5]`. `chunksOf` clamps the **batch size** to at least one, but `Array.chunksOf([], 0)` is still `[]`. If zero must mean no work, branch before constructing a non-empty array.
 
-Use for any immutable collection operation on plain arrays — sorting, grouping, deduplicating, partitioning, zipping. Covers ~90% of everyday collection work.
+**Reach for it when** you want eager transformations that return plain arrays, with `Option` for a missing `head`, `last`, or indexed `get`.
 
 ## Chunk
 
 `effect/Chunk` — stable
 
-An immutable ordered sequence with five internal backing shapes: empty, singleton, array, slice (`ISlice`), or concatenation tree (`IConcat`). Two chunks concatenated stay as a tree node — no data is copied at the join. Traversal materializes a non-array backing on demand and caches that readonly array; `Chunk.toArray` then returns a separate mutable copy.
+An immutable sequence for repeated concatenation. `Array.appendAll` copies the accumulated array each time. `Chunk.appendAll` joins and rebalances a tree without copying its elements; joining with an empty chunk returns the other side. A join can walk part of the tree, so it is not strictly constant-time.
 
-**Mental model.** A balanced rope for arrays. Repeated `Array.appendAll` copies the accumulated array; `Chunk.appendAll` instead joins and rebalances immutable tree nodes without copying every element. That makes repeated concatenation much cheaper, although a join can walk and rebalance part of the tree rather than being strictly O(1). `NonEmptyChunk` mirrors `NonEmptyArray` and satisfies `NonEmptyIterable`.
-
-Use `Array` for most things. Reach for `Chunk` when doing many concatenations (e.g., collecting emitted items from a `Stream`) and deferring materialisation.
+Iteration can materialize and cache a flat backing array. Append all your batches before iterating: flattening the growing prefix after each append defeats the benefit. `Chunk.get` can read one position without flattening the tree.
 
 ```ts
 import { Chunk, pipe } from "effect"
@@ -151,15 +158,15 @@ const program = pipe(
 
 | Direction | Function | Cost and sharing |
 | --- | --- | --- |
-| In | `Chunk.fromIterable(xs)` | Copies its input (arrays included) into a fresh backing array; a `Chunk` input is returned unchanged |
-| In | `Chunk.fromArrayUnsafe(xs)` / `fromNonEmptyArrayUnsafe(xs)` | Wraps the array without copying, so the chunk shares it |
+| In | `Chunk.fromIterable(xs)` | Copies elements from a non-chunk source, including an array; returns a `Chunk` input unchanged |
+| In | `Chunk.fromArrayUnsafe(xs)` / `fromNonEmptyArrayUnsafe(xs)` | Reuses arrays of two or more elements; empty and singleton inputs have special representations |
 | In | `Chunk.make(...)` / `Chunk.of(a)` | Fresh `NonEmptyChunk` |
 | Out | `Chunk.toReadonlyArray(chunk)` | Returns the (cached) backing array; no copy once materialised |
 | Out | `Chunk.toArray(chunk)` | A mutable copy you own |
 
-**Only the `Unsafe` constructors alias.** A chunk from `fromIterable` is unaffected by later writes to the source array; one from `fromArrayUnsafe` sees them, so use it only when you own the array and will not mutate it again. Both `toArray` and `toReadonlyArray` keep non-emptiness in the type: a `NonEmptyChunk<A>` converts to a non-empty array type. Chunks compare by value — `Equal.equals(Chunk.make(1, 2), Chunk.make(1, 2))` is `true` — and count arguments (`take`, `drop`, ...) follow the normalisation rule described under [Array](#array). `Chunk.get` floors a fractional index and treats `NaN` or an infinite index as out of bounds (`Option.none()`); `getUnsafe` throws for those.
+Treat an array handed to an `Unsafe` constructor or received from `toReadonlyArray` as read-only from then on. Copies are shallow. Both `toArray` and `toReadonlyArray` preserve non-emptiness in the type. Chunks compare by value — `Equal.equals(Chunk.make(1, 2), Chunk.make(1, 2))` is `true`. `Chunk.get` floors a fractional index and treats `NaN` or an infinite index as out of bounds (`Option.none()`); `getUnsafe` throws for those.
 
-Use when accumulating many small pieces and avoiding repeated array copies — especially in stream processing, recursive algorithms, or custom collectors.
+**Reach for it when** you need to retain immutable intermediate sequences while joining many small batches.
 
 Official guide: [Chunk](https://effect.website/docs/v4/data-types/chunk).
 
@@ -167,9 +174,9 @@ Official guide: [Chunk](https://effect.website/docs/v4/data-types/chunk).
 
 `effect/HashMap` — stable
 
-Immutable key-value map backed by a Hash Array Mapped Trie (HAMT). Lookup, insert, and delete are O(log 32 n) — effectively constant for practical sizes. Keys are hashed and compared via Effect's `Equal`/`Hash` protocol — structural equality, not reference equality.
+An immutable key-value map backed by a Hash Array Mapped Trie (HAMT). With well-distributed hashes, lookups and updates take a few trie steps. Hashing a large structural key or scanning many keys with the same hash can cost more. Do not rely on insertion order when iterating.
 
-**Mental model.** `HashMap` is to JavaScript's `Map` what `Array` is to a mutable array — same shape, fully immutable, pipe-friendly. Keys are compared with `Equal.equals`, which in Effect 4 is structural by default: two plain object literals, two arrays, two instances of the same `Data.Class`, or two Schema-decoded structs with the same contents are the same key (a `Data.Class` instance is not equal to a bare literal with the same fields, because prototype keys such as `pipe` take part in the comparison). Reach for a custom `[Equal.symbol]` / `[Hash.symbol]` only when identity should be a *subset* of the fields.
+**What identifies a key?** Native `Map` uses object identity. `HashMap` uses `Hash.hash` and `Equal.equals`: two separately decoded plain records with the same fields are interchangeable keys. A `Data.Class` instance is not interchangeable with a plain literal because prototype keys such as `pipe` also count. If an employee's name can change without changing their identity, key by employee ID, not by the whole record.
 
 ```ts
 import { HashMap, Data, Option, pipe } from "effect"
@@ -228,11 +235,11 @@ const updated = HashMap.mutate(meritBudgets, (draft) => {
 
 > **Tip:** Plain objects already work as keys. Implement both `[Equal.symbol]` and `[Hash.symbol]` (see [Equal](./functional-toolkit#equal)) when only some fields define identity, and keep the law: equal values must always produce the same hash.
 
-A custom `[Hash.symbol]` may return any number; the HAMT normalises it to 32 bits, so large, fractional, or negative hashes are safe keys.
+**Keep the return value.** `HashMap.set` and `remove` normally return the updated map and leave the input unchanged. Inside `HashMap.mutate` they edit the draft in place; use it only in the synchronous callback. The HAMT coerces hashes to signed 32-bit integers for routing. That does not relax the equality law: custom hashes for equal keys must agree *before* coercion. Do not return `NaN` from `[Hash.symbol]`: the hash comparison uses `===`.
 
-> **Warning:** Hashes are cached per object, so **a key must not change after it has been hashed**. Mutating a field of an object that is already a `HashMap` key or `HashSet` member strands the entry: a structurally equal lookup no longer finds it. Treat anything you put in a hash collection as frozen.
+> **Warning:** A key's hash can be cached. Mutating a field that contributes to the hash can make a lookup with a fresh, structurally equal key miss. Treat `HashMap` keys and `HashSet` members as frozen.
 
-Use when you need an immutable key-value store, especially with value-object keys.
+**Reach for it when** lookups must work with independently constructed value keys or you need to keep old map versions.
 
 ## HashSet
 
@@ -300,9 +307,9 @@ const ids = pipe(
 
 Key APIs: empty / make / fromIterable, add / remove / has, union / intersection / difference / isSubset, map / filter / some / every / reduce, size / isEmpty
 
-**Immutable or mutable?** `HashSet` returns a new set per change, which makes it safe to share across fibers, keep in a `Ref`, or return from a function. [MutableHashSet](../concurrency/state-mutable-references#mutablehashset) updates in place and is the cheaper choice for building a set inside one synchronous loop. Converting to an array (`Array.from(set)`) copies every element, so do it once at the boundary, not inside a hot loop.
+**Immutable or mutable?** Keep the result of `HashSet.add` or `remove`; the old set remains valid. [MutableHashSet](../concurrency/state-mutable-references#mutablehashset) updates in place for local accumulation. In either case keep members immutable. `HashSet.map` deduplicates its outputs, and iteration is not insertion-ordered: sort explicitly before displaying a list.
 
-Use when you need set semantics (deduplication, union/intersection) on value objects or an immutable `Set`.
+**Reach for it when** you need repeated membership tests or set operations on values rather than object references.
 
 Official guides: [HashSet](https://effect.website/docs/v4/data-types/hash-set), [Equal](https://effect.website/docs/v4/trait/equal).
 
@@ -310,9 +317,9 @@ Official guides: [HashSet](https://effect.website/docs/v4/data-types/hash-set), 
 
 `effect/Trie` — stable
 
-Immutable prefix tree mapping `string` keys to values. Structurally like `HashMap<string, V>` but with first-class prefix operations: enumerate all keys starting with a given prefix, or find the longest stored key that is a prefix of a query string. Iteration yields `[key, value]` pairs in alphabetical order.
+An immutable prefix tree mapping strings to values. `keysWithPrefix(trie, query)` finds stored keys that **start with** the query; `longestPrefixOf(trie, query)` looks in the opposite direction for the longest stored key the **query starts with**. Iteration uses UTF-16 code unit order, not locale-aware collation.
 
-**Mental model.** Autocomplete index, URL router, or command-completion table — any use case where lookups cluster around common prefixes.
+Prefixes are literal, not path segments: `"eng"` matches `"engineering"` as well as `"eng/backend"`. Include a separator in the keys and query when segment boundaries matter.
 
 ```ts
 import { Trie, Array as Arr } from "effect"
@@ -360,15 +367,15 @@ Key APIs: `map`, `filter`, `filterMap`, `reduce`, `forEach`, `modify`, `insert`,
 
 The empty string is an ordinary key: `Trie.insert(trie, "", value)` stores it, `get`, `modify`, `remove`, and iteration see it, and `longestPrefixOf` returns it when no longer stored key is a prefix of the query. An iterator obtained from a trie continues from its current position when iterated again rather than restarting.
 
-Use when keys are strings and prefix-based lookup is a core operation.
+**Reach for it when** autocomplete, command completion, or longest-prefix routing is more important than exact lookup alone.
 
 ## Graph
 
 `effect/Graph` — unstable
 
-Typed graph with directed and undirected support, user-defined node and edge data, and a broad algorithm set: DFS/BFS/topological traversal, shortest paths (Dijkstra, A*, Bellman-Ford, Floyd-Warshall), path enumeration, cycle witnesses, connectivity analysis, minimum spanning forests, transitive reduction, bipartite matching, and maximum flow / minimum cut. Nodes identified by `NodeIndex` (allocated number); edges by `EdgeIndex`.
+Choose a directed graph when `A → B` says something different from `B → A` (dependencies, reporting lines); use an undirected one for symmetric relationships. `Graph.addNode` and `Graph.addEdge` return numeric indexes. Keep those indexes: equal payloads can belong to different nodes, and parallel edges have distinct identities.
 
-**Mental model.** Create with `Graph.directed(mutate => ...)` or `Graph.undirected(mutate => ...)`. The callback receives a mutable snapshot; the result snaps back to immutable when it returns. For incremental updates, use `Graph.mutate(graph, draft => ...)`.
+`Graph.directed`, `Graph.undirected`, and the more general `Graph.make(kind)` give the builder a mutable draft and return an immutable graph. For later changes use `Graph.mutate(graph, draft => ...)` and keep the result. Finish edits synchronously in the callback; the draft is not a long-lived mutable handle.
 
 ```ts
 import { Graph, Array as Arr } from "effect"
@@ -431,29 +438,31 @@ const diagram = Graph.toMermaid(orgGraph, {
 })
 ```
 
-- **Traversal** — `dfs`, `bfs`, `dfsPostOrder`, `topo` — all return lazy `NodeWalker` iterators. Traversal accepts a `radius` limit and directed graphs can be explored with `direction: "outgoing" | "incoming" | "undirected"`. `externals(graph, { direction })` walks the sources or sinks.
+- **Traversal** — `dfs`, `bfs`, and `dfsPostOrder` return lazy `NodeWalker` iterables. Limit `radius` by shortest hop distance (default `Infinity`); set `direction` to `"outgoing"`, `"incoming"`, or `"undirected"`. For dependency order, `topo` requires a directed acyclic graph. Its `initials` prioritizes selected zero-in-degree nodes, not a subset to visit: the walker still covers the whole graph. `externals(graph, { direction })` walks the sources or sinks.
 
 - **Local queries** — `neighbors` / `successors` / `predecessors` for adjacent nodes; `incidentEdges`, `outgoingEdges`, `incomingEdges`, and `edgesBetween(graph, source, target)` for edge indexes (parallel edges are all returned); `degree` for undirected graphs and `inDegree` / `outDegree` for directed ones.
 
-- **Reachability and connectivity** — `hasPath(graph, source, target, { direction })` answers yes/no without building a path; `unweightedDistances(graph, source)` returns a `Map` of hop counts. Whole-graph predicates are kind-specific: `isConnected` and `isTree` (undirected), `isWeaklyConnected` and `isStronglyConnected` (directed). The partitions behind them are `connectedComponents`, `weaklyConnectedComponents`, and `stronglyConnectedComponents`; `bridges`, `articulationPoints`, and `biconnectedComponents` find the single points of failure of an undirected graph.
+- **Reachability and connectivity** — `hasPath(graph, source, target, { direction })` answers yes/no without building a path; `unweightedDistances(graph, source)` returns a `Map` of hop counts. An empty undirected graph is connected (`isConnected`) but not a tree (`isTree`); an empty directed graph passes both `isWeaklyConnected` and `isStronglyConnected`. For the partitions, use `connectedComponents`, `weaklyConnectedComponents`, or `stronglyConnectedComponents`. `bridges`, `articulationPoints`, and `biconnectedComponents` locate single points of failure in undirected graphs.
 
 - **Cycles** — `isAcyclic` is the boolean check; `findCycle` returns `Option<{ path, edges }>`, a concrete witness whose `path` repeats its first node at the end. Use the witness in an error message instead of reporting "there is a cycle somewhere". `isBipartite` checks two-colorability of an undirected graph.
 
-- **Paths** — `dijkstra` for weighted shortest paths with non-negative costs, `astar` when a heuristic can guide the search, `bellmanFord` when costs may be negative, `floydWarshall` for all pairs. A `PathResult` is `{ path, edges, distance, costs }`: node indexes, the traversed **edge indexes**, the numeric total, and the original edge data along the route. All of them return `Option.none()` (or `Infinity` / `null` entries for `floydWarshall`) when the target is unreachable. `simplePaths(graph, { source, target, limit })` lazily enumerates loop-free routes and `allShortestPaths(graph, { source, target, cost, limit })` enumerates every route tied for the minimum; both return an iterable `PathWalker`, and because the number of simple paths can be exponential, **pass a `limit` unless the graph is known to be small**.
+- **One shortest path** — use `dijkstra` for non-negative costs, `astar` for the same costs with a finite, consistent heuristic, or `bellmanFord` if costs can be negative. An unreachable target yields `Option.none()`. On success `PathResult` contains node indexes (`path`), edge indexes (`edges`), the numeric total (`distance`), and the **original edge data** (`costs`), not the computed weights. Use `floydWarshall` for all pairs; unreachable pairs have `Infinity` distances and `null` paths.
+
+- **Many paths** — `simplePaths(graph, { source, target, limit })` enumerates loop-free routes. `allShortestPaths(graph, { source, target, cost, limit })` enumerates only those tied for minimum cost and requires non-negative weights. Both return a lazy `PathWalker` that yields nothing if unreachable. **Set a limit**: even shortest paths can be exponentially numerous. The limit bounds emitted routes, not the work needed to find them.
 
 - **Optimisation** — `minimumSpanningForest(graph, cost)` (undirected, Kruskal; disconnected inputs give a forest), `transitiveReduction(dag)` (drops every edge implied by a longer route), `maximumBipartiteMatching(graph)` (largest set of disjoint pairs, as `{ left, right, edge }`), and `maximumFlow` / `minimumCut` (`{ source, target, capacity }` on a directed graph; `maximumFlow` reports per-edge flows, `minimumCut` the crossing edges plus the node partition on each side).
 
-- **Composition and sets** — `make(kind)`, `compose`, `intersection`, `difference`, `symmetricDifference`, `complement`, and `sum` build graphs from graphs. `neighborhood(graph, node, { radius, direction })` returns the local subgraph around a node. These operations preserve directed/undirected kind and remap node indexes, so do not assume input indexes survive in the result. **`inducedSubgraph(graph, nodeIndexes)`, `minimumSpanningForest`, and `transitiveReduction` are the index-preserving exceptions**: surviving nodes and edges keep their original indexes, so results can be joined back to the source graph.
+- **Composition and sets** — `sum` keeps both graphs disjoint. `compose` merges by identity; use `nodeIdentity` and `edgeIdentity` when only some fields identify a payload. `intersection`, `difference`, `symmetricDifference`, `complement`, and `neighborhood` also build new graphs. Do not assume indexes survive these operations. When you need to join results back to the input, `inducedSubgraph(graph, nodeIndexes)`, `minimumSpanningForest`, and `transitiveReduction` retain surviving node and edge indexes.
 
 - **Bulk mutation** — inside `Graph.mutate`, `removeNodes(draft, indexes)` and `removeEdges(draft, indexes)` delete in one pass; missing and duplicate indexes are ignored, and removing a node removes its incident edges. A callback that is *transforming* a graph (`mapNodes`, `filterEdges`, ...) may not mutate that same graph — doing so throws `GraphError`.
 
-- **Snapshots** — `Graph.toSnapshot(graph)` produces plain data `{ type, nodes: [{ index, data }], edges: [{ index, source, target, data }] }` and `Graph.fromSnapshot(snapshot)` rebuilds an equal graph with the *same* indexes (`Equal.equals` holds across the round trip). This is the persistence and wire shape; `Schema.Graph(kind, nodeSchema, edgeSchema)` is the matching codec. `fromSnapshot` throws `GraphError` for out-of-order indexes or an edge whose endpoint is missing. `toJSON()` is an inspection summary, not this format.
+- **Snapshots** — `Graph.toSnapshot(graph)` produces `{ type, nodes: [{ index, data }], edges: [{ index, source, target, data }] }`. It shares the payloads, so this is not a deep copy or necessarily JSON-safe. `Graph.fromSnapshot(snapshot)` restores active indexes and throws `GraphError` for out-of-order indexes or missing endpoints. Use `Schema.Graph(kind, nodeSchema, edgeSchema)` with suitable payload codecs for persistence, not the inspection summary from `toJSON()`.
 
 - **Export** — `toGraphViz` for DOT format, `toMermaid` for Mermaid diagram syntax — great for org-chart docs and debugging.
 
 - **Typing a parameter** — accept any immutable graph as `Graph.Graph<N, E, Graph.Kind>`. There is no separate `Graph.Proto` interface to name.
 
-> **Warning:** Graph functions are synchronous and **throw** `Graph.GraphError` (a `Data.TaggedError`) instead of returning it: a missing node index, a kind mismatch (`degree` on a directed graph, `maximumFlow` on an undirected one), a negative or `NaN` Dijkstra cost, arithmetic that leaves the finite number range, or a negative cycle that affects the `bellmanFord` target (`floydWarshall` rejects any negative cycle). `Option.none()` is reserved for "unreachable". At an Effect boundary, wrap the call in `Effect.try` and keep the `GraphError` as a typed failure.
+> **Warning:** A missing endpoint in a path search is different from an unreachable target: it **throws** `Graph.GraphError`. Kind mismatches, negative or `NaN` Dijkstra weights, distance overflow and a negative cycle affecting the `bellmanFord` target also throw (`floydWarshall` rejects any negative cycle). At an Effect boundary use `Effect.try`. For lazy walkers, include iteration in the `try`: `allShortestPaths` evaluates costs on traversal, not construction.
 
 ### Witnesses, reductions, and matchings
 
@@ -523,7 +532,7 @@ const reduceSafely = (graph: Graph.Graph<string, void, "directed">) =>
 const rejected = reduceSafely(broken) // fails with GraphError: "Cannot transitively reduce cyclic graph"
 ```
 
-Use when modeling relationships — hierarchies, approval chains, dependency graphs, or any domain where connectivity is the core question.
+**Reach for it when** you need an order for dependent tasks, a cycle you can explain, or a route between nodes.
 
 ## HashRing
 
@@ -531,7 +540,9 @@ Use when modeling relationships — hierarchies, approval chains, dependency gra
 
 Weighted consistent-hashing ring. Register nodes (any value implementing `PrimaryKey`), each with an optional weight. Route string keys to nodes via `HashRing.get(ring, key)` (returns `A | undefined`), or precompute a balanced shard distribution with `HashRing.getShards(ring, shardCount)`.
 
-**Mental model.** A sorted number line of 32-bit hash points. Each node gets `weight × baseWeight` virtual points. A lookup binary-searches the insertion position and chooses the nearer of the surrounding points (at an outer boundary it uses the nearest endpoint); it does not always choose the next clockwise point. When a node joins or leaves, nearby keys are the ones most likely to remap. The ring is mutable; `add`/`addMany`/`remove` mutate and return the same instance.
+`get` chooses the nearest virtual point on a sorted number line, not necessarily the next clockwise point. `add`, `addMany`, and `remove` mutate and return the same ring. Adding a node with the same `PrimaryKey` replaces its value and sets its weight; it does not register another worker.
+
+**Weight is not a quota.** `baseWeight` defaults to 128 (minimum 1) and `weight` to 1 (minimum 0.1). Each node gets `Math.round(weight * baseWeight)` points after those minimums apply. Use finite values and check that this rounds to at least one: with `baseWeight: 1` and `weight: 0.1`, `has` is true but the worker has no points. Use `remove`, not weight zero, to stop routing to a worker.
 
 ```ts
 import { HashRing, PrimaryKey } from "effect"
@@ -560,7 +571,7 @@ HashRing.addMany(ring, [w1, w2, w3])
 const owner1 = HashRing.get(ring, "employee:e1")  // PayrollWorker | undefined
 const owner2 = HashRing.get(ring, "employee:e42") // PayrollWorker | undefined
 
-// Give w1 twice the load — it handles more employees
+// Double w1's relative weight, not a guarantee of twice the traffic
 HashRing.addMany(ring, [w1], { weight: 2 })
 
 // Precompute shard ownership for 256 shards (e.g. for a Cluster entity map)
@@ -571,19 +582,21 @@ const shards = HashRing.getShards(ring, 256)
 HashRing.remove(ring, w3)
 ```
 
-> **Tip:** Nodes implement `PrimaryKey` via `[PrimaryKey.symbol](): string`.
-> Membership and mutation operations (`add`, `addMany`, `has`, and `remove`)
-> compare that key, so an equivalent node value targets the same ring member.
+`getShards` balances a **table** of owners. It initially caps each node at its floored weight share of `count` (minimum cap one), then distributes leftovers without those caps. `shards[i]` can differ from `get(ring, "shard-" + i)`. Given the same base weight, node keys and weights, insertion order does not affect the assignments. Recompute the table after a membership change.
 
-`get` and `getShards` answer different questions. `get(ring, key)` is a pure nearest-point lookup. `getShards(ring, count)` builds a *balanced* table: it first limits each node to its floored weight share of `count` (at least one shard), spilling to eligible nodes. Once all nodes reach those soft caps, remaining shards are assigned without exclusions; the share is not a hard maximum. A shard's owner is therefore not always the node `get` would pick for the same hash. Both return `undefined` for an empty ring. `count` is normalised like other Effect counts: fractions are floored, and `NaN` or a non-positive value yields an empty array. `getShards` is deterministic: the same nodes and weights always produce the same shard table regardless of the order in which nodes were added or removed (weights are summed in node-key order; hash ties are broken by node key).
+Both lookups return `undefined` if there are no virtual points. Otherwise `getShards` floors positive fractional counts and returns `[]` for a non-positive count or `NaN`.
 
-Use when distributing work across a dynamic set of nodes where stable key-to-node assignments with minimal remapping are needed.
+**Reach for it when** worker membership changes and you want to limit key remapping, not enforce an exact load split.
 
 ## Record
 
 `effect/Record` — stable
 
-Helpers operating on plain JavaScript objects (`Record<K, V>` / `ReadonlyRecord<K, V>`). Collection transformations return new records; observers, `collect`, and `partition` have their declared result shapes. The low-level `assignProperty` intentionally mutates its target and returns `void`. Provides `map`, `filter`, `filterMap`, `reduce`, `partition`, `collect` (map + collect values into an array), and set operations (`union`, `intersection`, `difference`) over record values.
+Use `Record` for dictionaries of similar values. `map`, `filter`, `filterMap`, `partition`, `reduce`, and `collect` visit own enumerable **string** keys. Watch the callback order: `map` takes `(value, key)` and returns a record; `collect` takes `(key, value)` and returns an array.
+
+`get`, `has`, and `set` support symbol keys, but the bulk operations above aren't symbol-aware. For example, `map` copies enumerable symbol properties without transforming them, whereas `filter` omits them. Use [Struct](#struct) to transform known symbol fields.
+
+For string dictionaries, set operations compare **keys**. `union` keeps all keys and `intersection` keeps shared keys; both use your combiner for collisions. `Record.difference` is **symmetric**: `difference({ a: 1, b: 2 }, { b: 2, c: 3 })` gives `{ a: 1, c: 3 }`, unlike the left-only `HashSet.difference`.
 
 ```ts
 import { Record, Result, pipe } from "effect"
@@ -614,7 +627,7 @@ const largeDepts = Record.filter(budgets, (b) => b > 100_000)
 
 // Collect to a summary array for a report
 const summary = Record.collect(budgets, (dept, budget) =>
-  `${dept}: $${budget.toLocaleString()}`
+  `${dept}: $${budget.toLocaleString("en-US")}`
 )
 // ["Engineering: $250,000", "Design: $120,000", ...]
 
@@ -624,7 +637,7 @@ const [withinCeiling, overBudget] = Record.partition(budgets, (b) =>
   b <= 150_000 ? Result.succeed(b) : Result.fail(b)
 )
 
-// Merge approved supplemental budgets (right/combiner wins on conflict)
+// Add approved supplements to existing budgets on matching keys
 const supplemental: Record<string, number> = { Engineering: 30_000, Sales: 60_000 }
 const merged = Record.union(budgets, supplemental, (base, extra) => base + extra)
 // { Engineering: 280000, Design: 120000, Product: 80000, Legal: 40000, Sales: 60000 }
@@ -633,15 +646,15 @@ const merged = Record.union(budgets, supplemental, (base, extra) => base + extra
 const depts: Array<string> = Record.keys(budgets)
 ```
 
-`Record.fromIterableBy(items, keyOf)` is the concise dual constructor for indexing values by a derived string/symbol key. When assigning a dynamic key into a mutable object, use `Record.assignProperty(target, key, value)`: unlike `target[key] = value`, it safely treats `"__proto__"` as an ordinary own property instead of invoking the legacy prototype setter.
+`Record.fromIterableBy(items, keyOf)` indexes values by a derived string or symbol key. The **last** item for each key wins; use [Array.groupBy](#array) to keep every item. `Record.assignProperty(target, key, value)` mutates its target and returns `void`; it defines `"__proto__"` as an ordinary own property instead of invoking the legacy prototype setter.
 
-Use when you have a plain object and need to map, filter, or fold its values without writing manual `Object.fromEntries(Object.entries(o).map(...))` chains.
+**Reach for it when** the keys are dynamic but one operation applies to all values. For different operations per field use [Struct](#struct).
 
 ## Tuple
 
 `effect/Tuple` — stable
 
-Typed tuple helpers — construct, pick, omit, evolve, map, rename indices, and build structural `Equivalence` and `Order` for fixed-length tuples. All operations preserve the exact tuple type.
+Use `Tuple` for fixed positions with distinct types. `Tuple.pick` follows the requested index order, including repeats: `Tuple.pick(["A", 2], [1, 0, 1])` gives `[2, "A", 2]`. `omit` preserves the order of the remaining slots. `evolve`, `map`, and `renameIndices` derive new slot types; `makeEquivalence` and `makeOrder` return comparators, not tuples.
 
 ```ts
 import { Tuple, Order } from "effect"
@@ -673,15 +686,15 @@ const adjusted = Tuple.evolve(band, [
 
 `Tuple.evolve` types each slot from its transform: a slot whose transform is `undefined` keeps its element type, and a slot whose transform *may* be `undefined` at the type level (an optional function) is typed as the union of the transformed and the original element, matching what happens at runtime.
 
-Use with fixed-arity tuples for type-safe manipulation — common in codegen outputs, multi-field keys, or zipped pairs.
+**Reach for it when** a position carries meaning, as in a compound key, a zipped pair, or a fixed-width row.
 
 ## Struct
 
 `effect/Struct` — stable
 
-Helpers for typed plain objects: `pick` / `omit` fields, `evolve` individual values, `assign` additional fields, `renameKeys`, and derive structural `Equivalence` and `Order` from per-field comparators. All return new plain objects — no mutation, no class wrapping. They traverse own enumerable string and symbol keys, the same keys object spread copies; non-enumerable and inherited properties are skipped, while `Struct.keys` lists only own enumerable string keys. Comparator field maps passed to `makeEquivalence` / `makeOrder` must be plain object types, not `interface`-typed values (see the migration note under [Order](./functional-toolkit#order)).
+`Struct` transforms known fields of plain objects. `pick`, `omit`, `assign`, `renameKeys`, and `evolve` produce shallow copies using own enumerable string and symbol keys. `Struct.keys` lists only own enumerable string keys. Prefer `pick` for a public response: adding a private field later won't silently expose it, as `omit` would.
 
-**Mental model.** Object surgery kit. Where `Record` iterates all values homogenously, `Struct` operates on known, typed fields. `evolve` takes a partial transformer map; only listed fields are changed; the rest pass through with correct types preserved.
+`evolve` changes selected values, `evolveKeys` computes new keys, and `evolveEntries` changes a key and its value together. `makeEquivalence` and `makeOrder` return comparators: they discover fields on the **comparator map**, then read those fields on each input, even if non-enumerable. See the [field map typing note](./functional-toolkit#order).
 
 ```ts
 import { Struct, Order, Equivalence, pipe } from "effect"
@@ -751,9 +764,7 @@ const EmployeeOrder = Struct.makeOrder({
 })
 ```
 
-> **Tip:** Use `Struct.evolve` for heterogeneous, known-shape objects where each field has its own transformation; use `Record.map` for homogeneous string-keyed records.
-
-Use to pick, omit, rename, or selectively transform fields on a typed plain object — especially at API boundaries, in mappers, or when building structural comparators.
+**Reach for it when** each field has its own transformation or comparison rule.
 
 ## Iterable
 
@@ -765,23 +776,18 @@ Combinators for any value implementing `[Symbol.iterator]` — arrays, strings, 
 import { Iterable, Option, pipe, Array as Arr } from "effect"
 
 // Generate all salary levels from 1 to infinity, lazily
-// Iterable.makeBy(f, options?) — f receives the index; options.length caps it
+// Iterable.makeBy(f, options?) — f receives the index; a supplied length is at least 1
 const allLevels = Iterable.makeBy((n) => n + 1)           // 1, 2, 3, ...
 const seniorLevels = Iterable.filter(allLevels, (l) => l >= 4)
 const firstThree   = Iterable.take(seniorLevels, 3)
 console.log(Arr.fromIterable(firstThree))  // [4, 5, 6]
 
 // Build a vesting schedule: (month, vestedShares) pairs
-// Unfold: seed is [month, totalGranted]; emit (month, shares) each step
-const vestingSchedule = Iterable.unfold(
-  [0, 10_000] as [number, number],
-  ([month, remaining]) =>
-    month < 48
-      ? Option.some([
-          [month + 1, Math.round(10_000 * (month + 1) / 48)] as const,
-          [month + 1, remaining] as [number, number]
-        ] as const)
-      : Option.none()
+// Unfold: return Some([output, nextSeed]) or None to stop
+const vestingSchedule = Iterable.unfold(1, (month: number) =>
+  month <= 48
+    ? Option.some([[month, Math.round(10_000 * month / 48)] as const, month + 1] as const)
+    : Option.none()
 )
 const first4Months = Arr.fromIterable(Iterable.take(vestingSchedule, 4))
 // [[1, 208], [2, 417], [3, 625], [4, 833]]
@@ -806,9 +812,11 @@ Key APIs: makeBy / range / replicate / repeat / forever, map / flatMap / filter 
 
 `Iterable.groupBy` shares `Array.groupBy`'s typing: a literal-union key selector yields a record whose known keys are optional (see [Array](#array)), and count arguments such as `take(n)` and `drop(n)` are normalised the same way.
 
-> **Note:** Iterable-to-iterable transformations preserve lazy traversal. Operations that return a scalar, array, record, map, or set consume the source; consult the return type rather than assuming every `Iterable` function is lazy. Corresponding `Array` transformations work eagerly on materialized arrays.
+**Lazy does not mean replayable or constant-space.** `Iterable.head` and `isEmpty` each advance an iterator once. On an array they get a fresh iterator; on a generator object they consume the next element. Call the generator function again for a new pass. `Iterable.cartesian` caches values from the right side as it reads them so it can replay them for subsequent left values. Keep the right side finite.
 
-Use when you want lazy, composable iteration over any sequence without forcing it into an array.
+`Iterable.makeBy(f, { length: 0 })` and `Iterable.replicate(x, 0)` still yield one element. `Iterable.repeat(xs, 0)` still traverses `xs` once. To take no elements, use `Iterable.take(xs, 0)`.
+
+**Reach for it when** you can stop a synchronous traversal early. Bound an infinite source before calling `size`, `groupBy`, or `Array.fromIterable`.
 
 ## NonEmptyIterable
 
@@ -816,7 +824,7 @@ Use when you want lazy, composable iteration over any sequence without forcing i
 
 Type-level brand: `NonEmptyIterable<A>` extends `Iterable<A>` and carries `readonly [nonEmpty]: A` as a phantom field. Non-emptiness is visible at the type level with zero runtime cost — purely a TypeScript narrowing mechanism.
 
-One runtime helper: `NonEmptyIterable.unprepend`, which safely destructures the head element and the remaining iterator. `NonEmptyChunk` and `NonEmptyArray` both satisfy `NonEmptyIterable`.
+`Chunk.NonEmptyChunk<A>` carries that brand. `Array.NonEmptyArray<A>` is a tuple and **does not**: destructure it directly with `[first, ...rest]`. For a possibly empty chunk, narrow with `Chunk.isNonEmpty` first. `NonEmptyIterable.unprepend` consumes one item and returns the **remaining iterator**, not a reusable collection. It throws if an assertion or an exhausted iterator breaks the non-empty promise.
 
 ```ts
 import { NonEmptyIterable, Chunk } from "effect"
@@ -841,4 +849,4 @@ function processLeadEmployee(
 }
 ```
 
-Use as a parameter type for functions requiring at least one element; call `unprepend` to safely access the first element without an `Option` dance.
+**Reach for it when** a caller can prove a branded iterable has a first element. For an arbitrary iterable, `Iterable.head` returns `Option` instead.

@@ -53,7 +53,7 @@ const containsPii = (schema: Schema.Top): boolean =>
 | Derivation | Rule | Customize with |
 | --- | --- | --- |
 | `Schema.toEquivalence` | works on the decoded `Type` side (transformations are dropped first, so a record with transformed keys compares its decoded entries); compares only what the schema describes (extra properties are ignored) and recurses through structs and arrays; schemas that say nothing about structure (`Unknown`, `Any`, an un-annotated declaration) fall back to `Equal.equals` | `Schema.overrideToEquivalence(() => (a, b) => ...)` for "same id means same entity"; a `toEquivalence` annotation on a declaration |
-| `Schema.toFormatter` | builds `(value: Type) => string` following the decoded side of the schema; it does not validate. Its `onBefore` hook therefore receives type-side AST nodes with the encoding links removed, not the original nodes, so a hook that matches on encoding metadata or node identity no longer fires — attach per-schema formatting with `overrideToFormatter` instead. Distinct from the issue formatters in [`SchemaIssue`](schema-tooling#schemaissue) and from the general [`Formatter`](../operations/observability#formatter) module | `Schema.overrideToFormatter`; a `toFormatter` annotation; an `onBefore(ast, recur)` hook that intercepts node kinds (return `undefined` to keep the default) |
+| `Schema.toFormatter` | builds `(value: Type) => string`; it does not validate. `onBefore` receives type-side AST nodes with encoding links removed, so don't rely on encoding metadata or original node identity. Distinct from the issue formatters in [`SchemaIssue`](schema-tooling#schemaissue) and the general [`Formatter`](../operations/observability#formatter) module | `Schema.overrideToFormatter`; a `toFormatter` annotation; an `onBefore(ast, recur)` hook that intercepts node kinds (return `undefined` to keep the default) |
 | `Arbitrary.schema` | built-in checks generate constructively; a custom filter is satisfied by rejection unless it carries an `arbitraryConstraint` annotation ([section 5 of Schema](schema#5-refinements-check-and-refine)); a declaration supplies a generatable stand-in with a `toCodecArbitrary` annotation | see [Arbitrary](../tooling/testing-dev-tooling#arbitrary) (unstable) |
 | `Schema.toStandardSchemaV1` | see [StandardSchema](schema-tooling#standardschema) | `leafHook`, `checkHook`, `parseOptions` |
 
@@ -79,11 +79,16 @@ Official guides: [Schema Annotations](https://effect.website/docs/v4/schema/anno
 
 ## 2. Serialization codecs
 
-Boundary formats are codecs, not ad-hoc `JSON.stringify` calls. `fromJsonString(schema)` parses JSON text and then validates the parsed value; `fromFormData(schema)` and `fromURLSearchParams(schema)` do the same for browser form and query-string containers. In the other direction, derive a canonical representation with `toCodecJson`, `toCodecStringTree`, or `toCodecIso`.
+**Start with the value your adapter actually hands you.** A parsed response body, a string containing JSON, and an object containing `Date` instances need different decoders.
 
-Form/query bracket paths are built by `SchemaGetter.makeTreeRecord`. Numeric indexed containers become arrays only when there are at most **20 holes** below the highest index; sparser input becomes an object keyed by index strings instead of a huge sparse array. A payload such as `items[4294967294]=x` is therefore not a request to allocate a giant array. Model and validate the expected shape rather than relying on numeric brackets always producing arrays.
+| Input | Codec | Why |
+| --- | --- | --- |
+| Already parsed, matches your explicit wire fields | `S` | A `DateFromString` field already knows how to decode a string. |
+| Already parsed, follows Effect's JSON conventions | `Schema.toCodecJson(S)` | Derives representations for `Date`, `BigInt`, maps, `Option`, etc. Preserves `S["Type"]`; the static `Encoded` is the broad `Schema.Json`, not a precise object type. |
+| JSON text | `Schema.fromJsonString(S)` | Parses text **then runs `S`**. It doesn't derive the JSON representation for you. Wrap `Schema.toCodecJson(S)` instead of `S` when you need both steps. |
+| `FormData` or `URLSearchParams` | `Schema.fromFormData(S)` or `Schema.fromURLSearchParams(S)` | Builds a tree from field names and values. Supply string-reading fields or derive `Schema.toCodecStringTree(S)` first. |
 
-`toCodecJson` recursively makes non-JSON-native values—such as `Date`, `BigInt`, `Uint8Array`, maps, sets, classes, and `Option`—reversible through JSON-safe data. A declaration or class can provide a custom `toCodecJson` annotation; JSON Schema generation reuses that representation, so runtime serialization and the published contract stay aligned. `toCodecStringTree` converts leaves to strings for form/query/XML-shaped data, while `toCodecIso` exposes a schema's isomorphic representation for transformations and optics.
+JSON Schema generation uses the canonical JSON representation, including custom `toCodecJson` annotations. It cannot express every runtime check. `Schema.toCodecIso` exposes an intermediate representation for optics; it need not be JSON. `Schema.toEncoderXml(S)` goes one way: it uses the string tree and returns a function producing an `Effect` of XML text with raw `SchemaIssue.Issue` failures.
 
 ```ts
 import { Schema } from "effect"
@@ -106,10 +111,25 @@ const decoded = Schema.decodeUnknownSync(GrantJson)(encoded)
 // Complete JSON-text boundary: string <-> decoded Grant. Derive the JSON-safe
 // representation first, then parse/stringify that representation.
 const GrantFromJsonText = Schema.fromJsonString(GrantJson)
-const roundTrip = Schema.decodeUnknownSync(GrantFromJsonText)(
-  JSON.stringify(encoded)
-)
+const text = Schema.encodeSync(GrantFromJsonText)(decoded)
+const roundTrip = Schema.decodeUnknownSync(GrantFromJsonText)(text)
 ```
+
+**Repeated fields.** A lone `tag=x` is a string; `tag=x&tag=y` yields an array. `toCodecArrayFromSingle` adds singleton decoding to array schemas without treating commas as separators. Omission is still different from a singleton.
+
+```ts
+import { Schema } from "effect"
+
+const Search = Schema.Struct({ page: Schema.Natural, tag: Schema.Array(Schema.String) })
+const Query = Schema.fromURLSearchParams(
+  Schema.toCodecArrayFromSingle(Schema.toCodecStringTree(Search))
+)
+const read = Schema.decodeSync(Query)
+read(new URLSearchParams("page=4&tag=x"))       // { page: 4, tag: ["x"] }
+read(new URLSearchParams("page=4&tag=x&tag=y")) // { page: 4, tag: ["x", "y"] }
+```
+
+Form/query bracket paths are built by `SchemaGetter.makeTreeRecord`. Indexed containers become arrays only when there are at most **20 holes** below the highest index; sparser input such as `items[4294967294]=x` becomes an object keyed by index strings instead of a huge sparse array.
 
 **Go services.** `Schema.toCodecGoJson(schema)` (unstable) wraps the canonical JSON codec for responses written by Go's `encoding/json`, which writes nil slices and maps as `null`: a `null` optional key decodes as a missing key, and a `null` required array or record decodes as an empty collection; schemas that already accept `null` are left alone. It covers only those `null` rules — durations, base64 bytes, and numbers-as-strings still belong in the field schemas.
 
@@ -198,7 +218,7 @@ Official guides: [Advanced Usage](https://effect.website/docs/v4/schema/advanced
 
 ## 4. Construction and deliberate fallbacks
 
-**Construction is not decoding.** `make`, `makeOption`, `makeEffect`, and class `new` take the decoded `Type` (after constructor defaults) and run checks; they never turn an encoded string into a transformed value, so `Schema.FiniteFromString.make` wants a number. Decode wire input; construct in already-trusted code.
+**Construction is not decoding.** `.make`, `.makeOption`, `.makeEffect`, and class `new` accept constructor input: decoded values, with fields covered by constructor defaults allowed to be absent. `Schema.FiniteFromString.make` wants a number, not text. A field with only a [decoding default](schema#8-default-values) is still required at construction.
 
 | Constructor | On invalid input | Use when |
 | --- | --- | --- |
@@ -224,10 +244,9 @@ Level.makeOption(42)                    // Option.none()
 Level.make(42, { disableChecks: true }) // 42 — a deliberate hole
 ```
 
-> **Warning:** `{ disableChecks: true }` (a second argument to every constructor and class `new`, and a parse option for decoding) skips checks while still applying defaults and transformations. It is a measured optimization for data that was validated moments ago, never an ingress default.
+> **Warning:** `{ disableChecks: true }` skips checks, not shape validation. It leaves constructor defaults in place during construction and still runs conversions during decoding. `Level.make(42, { disableChecks: true })` bypasses the range check; it does not turn a string into a number. Never use this as an ingress default.
 
-
-**Deliberate fallbacks.** `SchemaParser.makeOption(schema)` is the standalone form of `.makeOption(...)`. `Schema.catchDecoding` can replace a decoding failure with an effectful `Option` fallback; `catchDecodingWithContext` may additionally require services. These middlewares intentionally weaken a boundary, so reserve them for an explicit compatibility/defaulting policy rather than hiding malformed input.
+**Missing is not malformed.** Use a decoding default for an omitted page size: a supplied `"oops"` should still fail. `Schema.catchDecoding` instead handles a parse **failure**. Its handler receives the raw issue and can re-fail or return an Effect of `Option.some(replacement)` in `Type` terms. The replacement still has to satisfy the decoded schema. `Option.none()` means no value was produced, not a valid replacement for a required field. `catchEncoding` works in `Encoded` terms; the `WithContext` variants can require services. Keep recovery local to the field and failure you actually intend to tolerate.
 
 Official guide: [Default Constructors](https://effect.website/docs/v4/schema/default-constructors) (it types `makeEffect` as failing with `SchemaError` and prints formatted text for a throwing `make`; use the behavior in the table above).
 
@@ -240,7 +259,7 @@ A schema describes a shape; parse options describe how *this boundary* wants tha
 | `errors` | `"first"` | `"all"` collects every issue the traversal can reach |
 | `onExcessProperty` | `"ignore"` | `"ignore"` **strips** undeclared keys from the result; `"error"` fails with an unexpected-key issue at that path. Applies to decoding and encoding, at every nesting level |
 | `concurrency` | sequential | `number \| "unbounded"` with `Effect.forEach` semantics, for effectful children. There is no batching option: sibling `Effect.request` calls share a resolver batch only when this lets them be pending together. Under sequential parsing, children that each await one request send separate batches; requests started concurrently inside one transformation, or by other fibers, still batch. Bound batch sizes on the `RequestResolver`, not here |
-| `reportInput` | `false` | attaches rejected input values to issues (read them via `SchemaIssue.hasInput`); can retain secrets and PII |
+| `reportInput` | `false` | attaches inputs to issues by reference (`SchemaIssue.hasInput`); even formatted messages can then contain secrets or PII |
 | `disableChecks` | `false` | skips checks, still applies defaults and transformations ([section 4](#4-construction-and-deliberate-fallbacks)) |
 
 ```ts
@@ -271,6 +290,7 @@ const firstOnly = decodeStrict(input, { errors: "first" })
 - **The excess-property policy is part of the contract.** A struct *looks* strict in its type while the runtime quietly accepts `{ id, admin: true }` and drops the extra key. That is right for a tolerant reader or a projection, and wrong for a config file, a signed payload, a PATCH body, or any input where a typo'd or smuggled key must be noticed. Decide per boundary and test the chosen policy — it is the case most often forgotten.
 - **The same option name controls [JSON Schema generation](schema-tooling#jsonschema).** Pass `"error"` in both places when the published document and the runtime parser must agree.
 - **To keep unknown keys, model them** with `Schema.Record` or `Schema.StructWithRest` ([section 4 of Schema](schema#4-unions-literals-records-tuples)). There is no `onExcessProperty: "preserve"` option, because it would let unvalidated values cross the boundary.
+- **`Schema.Struct({})` is not an empty-object validator.** Like TypeScript's `{}`, it accepts any non-nullish value unchanged, even under `"error"`. For a parsed JSON object with no keys use `Schema.Record(Schema.String, Schema.Never)`.
 - **Options apply to the whole operation.** A `parseOptions` *annotation* does not affect parsing, so there is no per-node override; there is no `propertyOrder` option either, and decoded key order is unspecified — sort at presentation time if order matters.
 - **Excess-property checks only see enumerable own properties.** A non-enumerable own property — `Error#stack` on a `TaggedError` instance, for example — is never flagged as an excess property, even under `onExcessProperty: "error"`, unless the schema explicitly declares it; the same rule applies to the properties an index signature can match.
 - **`errors: "all"` does not mean "every rule ran".** An invalid field prevents a struct-level check from running (a cross-field rule is reported only once its fields parse), and an aborting filter stops later checks. Do not assert on the absence of an issue under `"all"`.
@@ -278,7 +298,9 @@ const firstOnly = decodeStrict(input, { errors: "first" })
 
 ## 6. Optional fields, null, and Option
 
-A field specification must answer five input states: key absent, present `undefined`, present `null`, present valid, present invalid (always a failure). The helpers differ in exactly those cells.
+For a PATCH body, absence can mean “leave it alone”, `null` “clear it”, and a string “replace it”. Use `Schema.optionalKey(Schema.NullOr(Schema.String))` to keep those instructions distinct. `OptionFromOptionalNullOr` would turn the first two into the same `None`.
+
+This table is for **direct struct decoding**, with an inner schema `S` such as `Schema.String` that accepts neither `undefined` nor `null`. Valid present values become `A` or `Some<A>`; malformed values fail.
 
 | Field schema | Key absent | `undefined` | `null` | Decoded `Type` | `None` encodes to |
 | --- | --- | --- | --- | --- | --- |
@@ -306,7 +328,7 @@ Schema.decodeUnknownSync(Employee)({ name: "Ada", managerId: null })
 // { name: "Ada", nickname: Option.none(), managerId: Option.none(), phone: Option.none() }
 ```
 
-- **`optionalKey` rejects an explicit `undefined`**; only `optional` accepts it. With `exactOptionalPropertyTypes` off, TypeScript will not flag `{ key: undefined }` even though decoding fails.
+- **`optionalKey` permits omission; a present value still goes to `S`.** `optionalKey(Schema.String)` rejects `{ key: undefined }` even though TypeScript allows it with `exactOptionalPropertyTypes` off. `optional` also accepts `undefined`. JSON has no `undefined`: `toCodecJson` on a struct with `optional(Schema.String)` uses `null` for a present `undefined`, unlike the direct decoder above.
 - **`Schema.Option(S)` is not a wire codec.** It expects an actual `Option` on both sides and only transforms the payload, so raw JSON fails with `Expected Option`. The `OptionFrom*` family is what bridges wire absence to `Option`; [section 7](#7-effect-data-types-at-the-boundary) covers the JSON form of a real `Option`.
 - **`null` is never absence unless the schema says so.** To collapse a wire `null` into an absent key (or a missing key into `null`), compose `optionalKey(NullOr(S))` with a `decodeTo` whose getters use `SchemaGetter.transformOptional` — see the example under [SchemaGetter](schema-tooling#schemagetter).
 
@@ -334,19 +356,19 @@ Schema.decodeUnknownSync(MeritBudgetsJson)([["eng", "100"]]) // HashMap with "en
 | --- | --- |
 | `Schema.Option(A)` | `{ _tag: "None" }` or `{ _tag: "Some", value }` |
 | `Schema.Result(A, E)` | `{ _tag: "Success", success }` or `{ _tag: "Failure", failure }` |
-| `Schema.Exit(A, E, D)` | `{ _tag: "Success", value }` or `{ _tag: "Failure", cause: [...] }`, where `cause` is a flat array of reasons such as `{ _tag: "Fail", error }` and `{ _tag: "Die", defect }`; `Schema.Defect()` revives error-like defects as `{ name, message }`, and the `Schema.CauseReasonIso` type (the iso form of a reason) declares the same `defect` field on its `Die` variant. `Schema.Cause` encodes each reason to exactly these wire fields, so strict encoding (`onExcessProperty: "error"`) yields the same output |
+| `Schema.Exit(A, E, D)` | `{ _tag: "Success", value }` or `{ _tag: "Failure", cause: [...] }`. `cause` is a flat array of reasons such as `{ _tag: "Fail", error }` and `{ _tag: "Die", defect }`. With `Schema.Defect()` an error can travel as `{ name, message }` and decode to a JavaScript `Error`, not the original subclass. |
 | `ReadonlySet` / `HashSet` | array of items |
 | `ReadonlyMap` / `HashMap` | array of `[key, value]` entries |
-| `Schema.Duration` | `{ _tag: "Millis", value }`, `{ _tag: "Nanos", value: "<digits>" }`, or an infinity tag, so infinite and sub-millisecond durations survive |
+| `Schema.Duration` | `{ _tag: "Millis", value }`, `{ _tag: "Nanos", value: "-3" }` (nanoseconds as decimal text), or an infinity tag, so infinite and sub-millisecond durations survive |
 
 **Pick a `Duration` codec by the precision you promise.**
 
 | Codec | `Encoded` | Notes |
 | --- | --- | --- |
 | `Schema.Duration` | a `Duration` | no wire claim; derive `toCodecJson` for the tagged form above |
-| `Schema.DurationFromMillis` | `number` | a nanosecond-precision duration beyond 2^53 ns does not round-trip |
-| `Schema.DurationFromNanos` | `bigint` | lossless for finite durations |
-| `Schema.DurationFromString` | `string` | decodes anything `Duration.fromInput` parses (`"250 millis"`), encodes parseable text (`"2000 millis"`); it is what `Config.Duration` uses |
+| `Schema.DurationFromMillis` | `number` | floating-point milliseconds can lose precision: `9007199254740991n` ns comes back as `9007199254740992n` ns. `NaN` decodes to zero. |
+| `Schema.DurationFromNanos` | `bigint` | preserves nanosecond counts; encoding infinity fails |
+| `Schema.DurationFromString` | `string` | decodes duration strings such as `"250 millis"`; `Config.Duration` uses it. Very large millisecond values can encode in exponent notation (`"1e+25 millis"`), which the decoder rejects. |
 | `Schema.DurationFromIsoString` | `string` | ISO 8601 (`"PT1H30M"`, `"P1W2D"`) via [`Duration.fromIso` / `formatIso`](../concurrency/scheduling-time#duration); rejects years and months; encoding fails for infinite durations |
 
 The general lesson: when the encoded carrier is narrower than the `Type`, either constrain the `Type` with a check (which also constrains the derived arbitrary) or exclude that field from generic round-trip properties and test it with explicit values.
@@ -355,7 +377,7 @@ The general lesson: when the encoded carrier is narrower than the `Type`, either
 
 | Area | Schemas | Notes |
 | --- | --- | --- |
-| Secrets | `Schema.Redacted(S, { label?, disallowJsonEncode? })`, `Schema.RedactedFromValue(S, { label?, disallowEncode? })` | the first expects a `Redacted` on both sides and rewraps the inner schema's transformed result (`Schema.Redacted(Schema.NumberFromString)` decodes a `Redacted<string>` to a `Redacted<number>`, keeping the label); the second decodes a raw value and wraps it. The "refuse to encode" option is spelled differently on each |
+| Secrets | `Schema.Redacted(S, { label?, disallowJsonEncode? })`, `Schema.RedactedFromValue(S, { label?, disallowEncode? })` | the first expects a `Redacted` on both sides and transforms its contents; the second decodes a raw value and wraps it. **Redaction is not wire protection**: both expose the value on JSON encoding by default. Set the respective flag to `true` to fail instead. |
 | Sizes | `Schema.ByteSize`, `ByteSizeFromString`, `ByteSizeFromBigInt`, `ByteSizeFromNumber` | the string form requires a unit (`"5 MiB"`) and encodes the exact count as `"5242880 bytes"`; see [ByteSize](functional-toolkit#bytesize) |
 | Exact fractions (unstable) | `Schema.Rational`, `Schema.RationalFromString` | the first validates `Rational` values and encodes to `"numerator/denominator"` under `toCodecJson`; the second decodes that text from a string field; see [Rational](functional-toolkit#rational) |
 | Graphs | `Schema.Graph("directed" \| "undirected", node, edge)` | immutable [Graph](data-structures#graph) values; derive `toCodecJson` for a `{ type, nodes, edges }` snapshot |
@@ -412,7 +434,7 @@ Official guide: [Error Messages](https://effect.website/docs/v4/schema/error-mes
 
 ## 9. Effectful schemas and services
 
-A getter may do asynchronous work or `yield*` a service. The service then appears in the schema's `DecodingServices` (or `EncodingServices`) and flows into the `R` of `decodeUnknownEffect`, where a layer satisfies it. **An effectful schema needs an Effect runner** ([section 1 of Schema](schema#1-decoding-and-encoding-pick-your-result-style)).
+A getter may do asynchronous work or `yield*` a service. The schema's `DecodingServices` flow into the `R` of `decodeUnknownEffect`; `EncodingServices` flow into the corresponding encoder. Use an Effect runner to provide those services. An asynchronous, service-free codec can also use a Promise runner, but not a synchronous one ([section 1 of Schema](schema#1-decoding-and-encoding-pick-your-result-style)).
 
 ```ts
 import { Context, Effect, Schema, SchemaGetter, SchemaIssue } from "effect"

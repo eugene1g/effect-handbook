@@ -4,13 +4,13 @@ What happens after you build an `Effect`: how it finishes (`Exit` and its full `
 
 ![Diagram: an Effect is run on a root fiber; forkChild, forkScoped, and forkDetach give forked fibers different owners; acquireRelease and Layers register finalizers in a Scope; the run ends in an Exit](/diagrams/effect-fiber-scope-ownership.svg)
 
-_An Effect is only a description until an owned edge runs it on a root fiber. Every fiber it forks has an owner that ends it, every resource is released by the Scope that acquired it, and the run ends in an `Exit` carrying the full `Cause`._
+_Running an Effect starts a root fiber. A parent or scope can stop the fibers it owns; detaching removes that guarantee. A scope releases the resources registered with it. The run ends in an `Exit`, carrying the full `Cause` on failure._
 
 ## Exit
 
 `effect/Exit` — stable
 
-`Exit<A, E>` is the result of a finished computation: either `Success<A>` (holding the value) or `Failure<A, E>` (holding a `Cause<E>`). Returned by `runSyncExit`, `runPromiseExit`, `Fiber.await`, and finalizers. An `Exit` is itself an `Effect`, so you can `yield*` it to re-raise its result. Pattern-match with `Exit.match`, or guard with `isSuccess` / `isFailure`.
+`Exit<A, E>` is the result of a finished computation: either `Success<A, E>` (holding the value) or `Failure<A, E>` (holding a `Cause<E>`). `runSyncExit`, `runPromiseExit`, and `Fiber.await` give you an `Exit`; exit-aware finalizers **receive** one. An `Exit` is itself an `Effect`, so you can `yield*` it to re-raise its result. Pattern-match with `Exit.match`, or guard with `isSuccess` / `isFailure`.
 
 ```ts
 import { Cause, Effect, Exit, Fiber } from "effect"
@@ -75,11 +75,11 @@ const wasCancelledCleanly = Cause.hasInterruptsOnly(cause)
 const allFails = cause.reasons.filter(Cause.isFailReason)
 ```
 
-**When a `Cause` holds more than one reason.** Reasons accumulate where outcomes combine: a failing `use` plus a failing finalizer ([section 10 of Core Runtime & Execution](core-runtime-execution#10-when-cleanup-can-fail)), every contender of a race that nobody won, or an explicit `Cause.combine(a, b)`. A fail-fast `Effect.all` or `Effect.forEach` is *not* such a place — it records the first failure only, so later members' failures never appear in `reasons`; accumulate with `{ mode: "result" }`, `Effect.partition`, or `Effect.validate` instead.
+**When a `Cause` holds more than one reason.** Reasons accumulate where outcomes combine: a failing `use` plus a failing finalizer ([section 10 of Core Runtime & Execution](core-runtime-execution#10-when-cleanup-can-fail)), an `Effect.race` where nobody succeeded, or an explicit `Cause.combine(a, b)`. Concurrent `Effect.all` and `Effect.forEach` fail fast, but **fail-fast does not mean one reason**. The first failure interrupts running siblings; non-interruption reasons from those siblings, such as a cleanup defect, can join the cause. To deliberately collect expected failures instead of cancelling siblings, use `{ mode: "result" }`, `Effect.partition`, or `Effect.validate`.
 
 **Constructing and re-raising.** Build causes with `Cause.fail(error)`, `Cause.die(defect)`, `Cause.interrupt(fiberId?)`, and `Cause.combine`; fail with one through `Effect.failCause(cause)` (a die-only or interrupt-only cause leaves `E = never`). After `Effect.catchCause`, propagate what you cannot handle with `Effect.failCause(cause)` *unchanged* — `Effect.fail(Cause.squash(cause))` collapses the record to a single value. `Interrupt.fiberId` is `number | undefined`.
 
-**Rendering.** `Cause.pretty(cause)` is for humans: an empty cause renders as the empty string, a non-`Error` failure is wrapped as `Error: <value>`, and a combined cause renders one block per reason. `Cause.prettyErrors(cause)` returns the per-reason `Error` objects for a reporter. Both are diagnostics that change between releases — never assert on them. `Cause.annotate(cause, annotations)` merges tracing metadata into every reason, keeping existing keys unless `{ overwrite: true }`; the runtime and `Cause.annotate` merge into reasons directly and never call a reason object's own `annotate` method, so overriding that method on a custom reason has no effect.
+**Rendering.** `Cause.prettyErrors(cause)` returns an `Error` per failure or defect. Interruptions are omitted beside those errors, or summarized as one error when they are the only reasons. `Cause.pretty` renders these for humans (an empty cause renders as the empty string). Inspect `reasons` for assertions or cancellation policy. `Cause.annotate(cause, annotations)` merges tracing metadata into every reason, keeping existing keys unless `{ overwrite: true }`; the runtime and `Cause.annotate` merge into reasons directly rather than invoking a reason's own `annotate` method.
 
 Official guides: [Cause](https://effect.website/docs/v4/data-types/cause), [Parallel and Sequential Errors](https://effect.website/docs/v4/error-management/parallel-and-sequential-errors), [Sandboxing](https://effect.website/docs/v4/error-management/sandboxing).
 
@@ -87,7 +87,7 @@ Official guides: [Cause](https://effect.website/docs/v4/data-types/cause), [Para
 
 ### Recovering from a mixed Cause
 
-The typed recovery operators — `Effect.catch`, `catchTag` / `catchTags`, `catchIf`, `Effect.match`, `Effect.result`, `Effect.retry`, and `Effect.orDie` — look up the **first `Fail` reason** in the flat cause, with one rule first: **a defect takes precedence.** If the cause holds any `Die`, they do not recover; they turn every typed error into a defect and propagate it. If there is no `Fail`, the cause passes through untouched. An interruption beside a `Fail` does not block recovery, and is dropped when the handler's result replaces the outcome. `Effect.mapError` is not recovery: it maps every typed error in place and keeps all other reasons.
+The typed recovery operators — `Effect.catch`, `catchTag` / `catchTags`, `catchIf`, `Effect.match`, `Effect.result`, `Effect.retry`, and `Effect.orDie` — look up the **first `Fail` reason** in the flat cause, with one rule first: **a defect takes precedence.** If the cause holds any `Die`, they do not recover; they turn ordinary typed errors into defects and propagate them (the [Pull](#pull) protocol's `Cause.Done` is exempt from conversion). If there is no `Fail`, the cause passes through untouched. An interruption beside a `Fail` does not block recovery, and is dropped when the handler's result replaces the outcome. `Effect.mapError` is not recovery: it maps every typed error in place and keeps all other reasons.
 
 | Input cause | `Effect.catch(() => fallback)` | `Effect.orDie` | Guarded `catchCause` (below) |
 | --- | --- | --- | --- |
@@ -99,7 +99,7 @@ The typed recovery operators — `Effect.catch`, `catchTag` / `catchTags`, `catc
 
 The runtime applies the same precedence when it combines outcomes itself: a typed failure followed by a dying finalizer, or a failing fiber whose interrupted sibling dies during cleanup, already yields `[Die(error), Die(defect)]`.
 
-So: **where an interruption or a second typed failure recorded alongside matters, recover through `Effect.catchCause` with an explicit guard**; recover from a defect only deliberately, with `Effect.catchDefect` or `catchCause`; and never use `Effect.orDie` as a way to tidy an error union. `Effect.tapError` and the finalizer family observe without replacing, so they are safe.
+If another recorded reason matters, use `Effect.catchCause` with an explicit guard. The guard below accepts any non-empty group of ordinary failures. To accept **only one**, also require `cause.reasons.length === 1`. This describes reasons already in a cause, not a way to defeat an external interruption of the executing fiber. `Effect.tapError` preserves the original outcome only if the observer succeeds; a failing finalizer can add a defect.
 
 ```ts
 import { Cause, Effect } from "effect"
@@ -108,7 +108,7 @@ import { Cause, Effect } from "effect"
 const recoverCleanFailure = <A, E, R>(self: Effect.Effect<A, E, R>, fallback: A) =>
   self.pipe(
     Effect.catchCause((cause) =>
-      Cause.hasDies(cause) || Cause.hasInterrupts(cause)
+      !Cause.hasFails(cause) || Cause.hasDies(cause) || Cause.hasInterrupts(cause)
         ? Effect.failCause(cause) // not ours to handle: propagate every reason
         : Effect.succeed(fallback)
     )
@@ -121,7 +121,7 @@ const recoverCleanFailure = <A, E, R>(self: Effect.Effect<A, E, R>, fallback: A)
 
 `effect/Fiber` — stable
 
-`Fiber<A, E>` is a lightweight green thread — a running or finished execution of an effect. You don't construct one directly; you get a handle from `Effect.forkChild` (and friends). A child fiber is bound to its parent's lifetime: when the parent ends, the child is interrupted — no leaks. `Fiber.await` gives you the `Exit` (never fails); `Fiber.join` propagates the result into the current effect (fails if the fiber failed); `Fiber.interrupt` cancels it and waits for cleanup.
+`Fiber<A, E>` is a running or finished execution of an effect. `Effect.forkChild` returns a handle and binds the child to its parent's lifetime. Ending the parent interrupts and awaits remaining children, but a child failure does not automatically fail the parent. `Fiber.await` gives you the `Exit`; `Fiber.join` propagates the result into the current effect; `Fiber.interrupt` requests cancellation and waits for cleanup.
 
 ```ts
 import { Effect, Fiber } from "effect"
@@ -159,7 +159,9 @@ Official guide: [Fibers](https://effect.website/docs/v4/concurrency/fibers) (its
 | `Effect.forkIn(effect, scope)` | a `Scope` you were handed, or captured with `Effect.scope` | that scope closes | "start it here, own it there" — forked inside an inner scope but owned by an outer one | the current scope is already the right owner |
 | `Effect.forkDetach(effect)` | nobody — the global scope | never, unless someone keeps the handle and interrupts it | process-lifetime work with a documented stop path | library and domain code. If nobody can say who interrupts a detached fiber, it is a leak. |
 
-Two corollaries: a long-lived loop should be *exposed as an effect* and run in the caller's fiber or scope rather than forked internally, and reusable code should not create root fibers. All four functions accept `{ startImmediately, uninterruptible }`. Forking into a scope that has already closed (`forkScoped` or `forkIn`) never runs the effect, even with those options: it returns an already-interrupted fiber. For dynamic populations of fibers use [FiberHandle](#fiberhandle), [FiberMap](#fibermap), or [FiberSet](#fiberset) instead of hand-kept handles; the worked example is [Structured Concurrency Through a Bounded Worker](../deep-dives/structured-concurrency-through-a-bounded-worker).
+**An inner scope can close before the parent fiber ends.** A `forkChild` inside `Effect.scoped` can still be using the connection when that scope releases it. Join the child inside the region or `forkScoped` **after** acquiring the connection, so interruption and cleanup run before release. Likewise `forkIn` changes who stops the fiber, not the lifetime of services it captured. `Fiber.runIn(fiber, scope)` attaches an already started fiber to a scope.
+
+All four forks accept `{ startImmediately, uninterruptible }`. A new fiber is interruptible by default even under a masked parent; `uninterruptible: "inherit"` copies the parent's setting. Forking into a closed scope never runs the effect, even with those options: it returns an already-interrupted fiber. For dynamic populations use [FiberHandle](#fiberhandle), [FiberMap](#fibermap), or [FiberSet](#fiberset); see [Structured Concurrency Through a Bounded Worker](../deep-dives/structured-concurrency-through-a-bounded-worker).
 
 ```ts
 import { Effect } from "effect"
@@ -179,7 +181,7 @@ const meritCycleServer = Effect.scoped(Effect.gen(function*() {
 
 ### When a forked fiber starts
 
-**Forking returns the handle immediately; the child is only *scheduled* and does not run until the current fiber yields or suspends.** Code that forks a listener — a `PubSub` or `SubscriptionRef.changes` consumer, a queue taker, a latch waiter — and then publishes straight away can therefore lose the first events. Letting the parent yield (`yield* Effect.yieldNow`, a value, not a function) usually helps but is not a hard ordering guarantee. When the child must register before the parent continues, pass `{ startImmediately: true }`: the child runs synchronously up to its first suspension before the fork returns. The same option removes "has it started yet?" guesses from tests.
+**The four `Effect.fork*` operations schedule the fiber by default.** Publishing to a `PubSub` immediately after forking a subscriber can lose the first event. A queue can buffer a message before a taker starts; a broadcast needs the subscription in place. `{ startImmediately: true }` runs the child inline until it yields, suspends, or finishes. That proves registration only if it happened in that synchronous prefix. For asynchronous setup, complete a [Deferred](#deferred) on success **or failure** and wait for it; `Effect.yieldNow` is not a handshake. In contrast, `FiberHandle.run`, `FiberMap.run`, and `FiberSet.run` start immediately unless passed `{ startImmediately: false }`.
 
 ```ts
 import { Effect, Fiber, Ref } from "effect"
@@ -206,7 +208,9 @@ const program = Effect.gen(function*() {
 
 ### Requesting cancellation versus awaiting cleanup
 
-`Fiber.interrupt(fiber)` completes only after the target has finished — finalizers included — so it back-pressures the caller, and a slow finalizer makes a slow cancel. A fiber inside an uninterruptible region or a finalizer keeps running until that region ends. If the region then fails, the pending interruption still wins: recovery handlers such as `Effect.catch` are skipped, the typed failure is dropped from the `Cause`, and the fiber exits interrupted (defects are kept). When the caller must not wait (inside a request handler, under its own deadline), signal and move on: `Effect.forkChild(Fiber.interrupt(fiber), { startImmediately: true })` sends the interruption before continuing while cleanup proceeds in the background, and `fiber.interruptUnsafe()` is the synchronous hook that platform `runMain` uses for `SIGINT`. A public "cancel" API should say which of the two it offers: *request cancellation* or *await cleanup*.
+`Fiber.interrupt(fiber)` returns `void` only after the target finishes, including finalizers. Use `Fiber.await(fiber)` as well if cleanup defects matter. Interrupting a fiber that is merely **waiting** with `await` or `join` stops that wait; it does not cancel an independently owned target.
+
+An uninterruptible region can keep running and recovering errors inside the mask. When interruptibility is restored, a pending interruption wins over an ordinary failure: outside recovery handlers are skipped and defects are retained. For signal-only cancellation `fiber.interruptUnsafe()` is the synchronous hook used by platform runners. The target still needs an owner that awaits it before releasing its dependencies.
 
 ## FiberHandle
 
@@ -231,13 +235,13 @@ const makeBudgetRecomputer = Effect.gen(function*() {
 }).pipe(Effect.scoped) // closing the scope interrupts whatever is running
 ```
 
-**Reach for it when** exactly one instance of a task should be alive at a time and re-triggering should cancel the old one.
+**Reach for it when** one task should be current and re-triggering should cancel the old one. Replacement does not wait for old cleanup before starting new work; for strict non-overlap, await the previous fiber's termination first.
 
 ## FiberMap
 
 `effect/FiberMap` — stable
 
-A scoped map of fibers keyed by some value. Running work under a key replaces any existing fiber for that key (or skips with `onlyIfMissing`). Completed fibers remove themselves; closing the scope interrupts all remaining fibers, including replaced ones whose interruption cleanup is still running, and waits for them. `FiberHandle` generalized from one slot to many, with the same leak-proof guarantee.
+A scoped map of fibers keyed by some value. Running work under a key requests interruption of the previous fiber without waiting for it to stop. `onlyIfMissing` skips the new work while that key is occupied; it does not remember completed jobs. Closing the scope interrupts and awaits remaining fibers, including replaced ones still running cleanup.
 
 ```ts
 import { Effect, FiberMap } from "effect"
@@ -268,12 +272,12 @@ const meritCycle = Effect.gen(function*() {
 
 `effect/FiberSet` — stable
 
-A scoped, unkeyed bag of fibers. Added fibers remove themselves on completion; closing the scope interrupts whatever remains. `FiberSet.awaitEmpty` blocks until the set drains. The keyless sibling of `FiberMap` — use when spawning an unbounded stream of fire-and-forget tasks that need group supervision.
+A scoped, unkeyed bag of fibers. Added fibers remove themselves on completion; closing the scope interrupts and awaits the rest. **Tracking does not limit concurrency or propagate failures to the forker.** For a fixed batch use `Effect.forEach` with explicit concurrency if you want bounded work and failure propagation.
 
 ```ts
 import { Effect, FiberSet } from "effect"
 
-// Fan out one fiber per raise-approved notification, then wait for the batch.
+// Small, best-effort batch: one fiber per notification.
 declare const notifyManager: (raise: unknown) => Effect.Effect<void>
 declare const approvedRaises: ReadonlyArray<unknown>
 
@@ -284,9 +288,11 @@ const sendApprovals = Effect.gen(function*() {
     yield* FiberSet.run(fibers, notifyManager(raise)) // fire-and-supervise
   }
 
-  yield* FiberSet.awaitEmpty(fibers) // wait for every notification to finish
+  yield* FiberSet.awaitEmpty(fibers) // completion, not proof of successful delivery
 }).pipe(Effect.scoped)
 ```
+
+Stop intake before `awaitEmpty`: it returns when the open set is empty, not when future submissions are impossible. `FiberSet.join` instead reports the first tracked failure (interruptions ignored by default) or waits for closure. It does not cancel siblings, and an empty but open set does not complete `join` successfully.
 
 Official guide: [Tracking Fibers](https://effect.website/docs/v4/observability/tracking-fibers) (uses `FiberSet.size` as a live "fibers in flight" gauge).
 
@@ -401,7 +407,7 @@ declare const nightlyPayroll: Effect.Effect<void>
 // NodeRuntime.runMain(nightlyPayroll, { teardown })
 ```
 
-**What `runMain` does by default.** It forks the program as the root fiber, interrupts it on `SIGINT` or `SIGTERM` (Node and Bun), waits for finalizers, and then sets the exit code through `Runtime.defaultTeardown`:
+**What `runMain` does by default.** It forks the program as the root fiber and tries to keep the process alive with an interval until that fiber finishes. A bare `runFork` waiting on a `Deferred` need not keep Node alive. On Node and Bun the runner interrupts the root on `SIGINT` or `SIGTERM`, waits for finalizers, and uses `Runtime.defaultTeardown` to choose an exit code:
 
 | Outcome | Exit code | Logged? |
 | --- | --- | --- |
@@ -474,10 +480,13 @@ const manual = Effect.gen(function*() {
 **Finalizer order and what finalizers see.**
 
 - **A scope runs its finalizers in reverse registration order** (the default `"sequential"` strategy), which is what makes "open the pool, then open a cursor on it" tear down safely: the cursor closes while the pool is still alive. Every finalizer runs even if an earlier one fails. `Scope.make("parallel")` runs them concurrently instead.
-- **Finalizers are exit-aware.** `Effect.addFinalizer((exit) => ...)`, `Scope.addFinalizerExit(scope, (exit) => ...)`, and the release function of `Effect.acquireRelease((resource, exit) => ...)` all receive the `Exit` the scope was closed with, so cleanup can commit on success and roll back otherwise.
+- **Finalizers see the scope's exit.** `Effect.addFinalizer((exit) => ...)`, `Scope.addFinalizerExit(scope, (exit) => ...)`, and `Effect.acquireRelease(acquire, (resource, exit) => ...)` see how the **owner** closed. A request failure does not close a shared pool, and `Scope.close(scope, Exit.void)` reports success even if earlier work failed. Use `Scope.use` to forward the work's actual exit. `Effect.addFinalizer` and `acquireRelease` also capture the registering context for cleanup.
+- **Acquisition and registration are masked by default.** Only a successful acquisition registers a release. `{ interruptible: true }` on `Effect.acquireRelease` restores the surrounding interruptibility during acquisition, not registration. Use it only when an interrupted acquisition cleans up its own partial work. Abandoning a Promise that may later resolve to an open connection is not safe cancellation.
 - **`Scope` in `R` is an unpaid debt.** Until `Effect.scoped`, a Layer build, `Scope.use`, or `Scope.provide` discharges it, the resource has no owner — see the chooser in [section 6 of Core Runtime & Execution](core-runtime-execution#6-interruption-resource-safety).
 
-**Interleaved lifetimes.** Everything sequenced under one `Effect.scoped` shares that scope, so all of its finalizers wait until the end. When two resources need different lifetimes, create scopes with `Scope.make()`, attach work with `Scope.provide(scope)` — it extends the work's resources into that scope *without* closing it — and end each with `Scope.close(scope, exit)` at the moment you choose (`Scope.use` is provide-then-close with the work's real `Exit`). Three facts to keep in mind: closing a scope runs finalizers and interrupts fibers forked *into* it, but does nothing to other fibers that still hold its resources; registering a finalizer on an already-closed scope runs it immediately; and closing a closed scope is a no-op.
+**Interleaved lifetimes.** For a shorter lifetime inside an existing scope, use `Scope.fork(parent)`. Early close unregisters the child; otherwise the parent closes it. `Scope.provide(scope)` attaches work's resources to that scope **without** closing it. Closing runs finalizers and interrupts fibers forked into that scope, not arbitrary holders of its resources. Registering a finalizer on an already closed scope runs it immediately.
+
+**Closing once is not the same as waiting together.** `Scope.close` masks interruption and marks the scope closed before running finalizers. A second close returns immediately, even while the first is still cleaning up. If multiple callers must await shutdown, share one completion signal or Promise.
 
 ```ts
 import { Effect, Exit, Scope } from "effect"
@@ -487,13 +496,10 @@ declare const openLedgerConnection: Effect.Effect<void, never, Scope.Scope>
 declare const loadIntoStaging: Effect.Effect<void, "StagingRejected">
 declare const postToLedger: Effect.Effect<void, "LedgerDown">
 
-// A manual scope still needs an owner: its close is registered in the enclosing scope,
-// so a failure or interruption half-way through cannot strand it.
-const ownedScope = Effect.acquireRelease(Scope.make(), (scope, exit) => Scope.close(scope, exit))
-
 const payrollImport = Effect.gen(function*() {
-  const staging = yield* ownedScope
-  const ledger = yield* ownedScope
+  const parent = yield* Effect.scope
+  const staging = yield* Scope.fork(parent)
+  const ledger = yield* Scope.fork(parent)
   yield* openStagingTable.pipe(Scope.provide(staging))    // attaches to `staging` without closing it
   yield* openLedgerConnection.pipe(Scope.provide(ledger))
   yield* loadIntoStaging
@@ -518,13 +524,13 @@ import { Effect, Scheduler } from "effect"
 // A hot, latency-insensitive pass: value every equity grant in the ledger.
 declare const valueAllGrants: Effect.Effect<void>
 
-// Let it run longer between yields so the batch finishes faster.
+// Try fewer automatic yields; measure both throughput and other fibers' latency.
 const tuned = valueAllGrants.pipe(
   Effect.provideService(Scheduler.MaxOpsBeforeYield, 8192)
 )
 ```
 
-> **Note:** A custom `Scheduler` can provide deterministic task ordering in tests, but synchrony and flushing behavior belong to that scheduler implementation; merely replacing the service does not make every scheduler synchronous.
+> **Note:** The scheduler counts Effect operations, not time inside a JavaScript call. A long loop inside one `Effect.sync` still blocks other fibers, timers, and cancellation. Split it into chunks and yield between them, or move CPU work to a worker.
 
 **Reach for it when** tuning throughput-vs-fairness for a heavy workload, or needing deterministic task ordering in a test. Otherwise the default scheduler is correct.
 
@@ -543,7 +549,7 @@ const stampReviewOpened = Effect.gen(function*() {
   return { event: "merit-cycle-opened", at: now }
 })
 
-// `clockWith` hands you the live clock when you need it directly —
+// `clockWith` hands you the current clock (including a test override) —
 // e.g. how long is left before the review-cycle deadline.
 const timeUntilDeadline = (deadline: number) =>
   Clock.clockWith((clock) =>
@@ -551,7 +557,7 @@ const timeUntilDeadline = (deadline: number) =>
   )
 ```
 
-> **Warning:** No `Date.now()` or `new Date()` inside effects. Read wall-clock time via `Clock` (or `DateTime` for calendar math). Anything else makes time-sensitive logic untestable and non-deterministic.
+> **Warning:** `Date.now()` and `new Date()` bypass `TestClock`. Read current time through `Clock` (or `DateTime` for calendar math). Constructing `new Date(timestamp)` from a supplied instant is fine.
 
 Wall-clock readings (`currentTimeMillis` / `currentTimeNanos`) may jump when the operating system corrects its clock; elapsed-time measurement uses the separate monotonic clock. A custom `Clock.Clock` implementation must therefore provide both `monotonicTimeNanosUnsafe()` and `monotonicTimeNanos`, with an arbitrary but consistently increasing origin.
 
@@ -584,7 +590,7 @@ const program = Effect.gen(function*() {
 })
 ```
 
-> **Tip:** `Deferred.into` runs an effect and completes a deferred with its *full exit* (success or cause), uninterruptibly. Useful for "load once, let every waiter get the result" caching and single-flight patterns.
+> **Tip:** `Deferred.into(effect, d)` runs the producer with the surrounding interruptibility restored, then publishes its full `Exit` under a mask. If an interruptible producer is cancelled while running, its waiters receive interruption rather than hanging.
 
 **Every completion function returns `Effect<boolean>`: `true` only for the call that actually completed the cell.** That boolean is how competing producers learn who won; ignoring it hides lost writes. A `Deferred` is a handle, not an effect — read it with `Deferred.await`, or check it without suspending via `Deferred.isDone(d)` and `Deferred.poll(d)` (an effect yielding `Option<Effect<A, E>>`).
 
@@ -594,8 +600,10 @@ const program = Effect.gen(function*() {
 | a typed failure | `Deferred.fail(d, error)`, `Deferred.failSync(d, () => error)` |
 | a defect, a full cause, or interruption | `Deferred.die(d, defect)`, `Deferred.failCause(d, cause)`, `Deferred.interrupt(d)` |
 | an already computed `Exit` | `Deferred.done(d, exit)` |
-| the outcome of running an effect **once** — memoized, every waiter sees the same result | `Deferred.complete(d, effect)`; `Deferred.into(effect, d)` does the same uninterruptibly |
+| one producer's stored outcome — every waiter replays that `Exit` | `Deferred.complete(d, effect)` skips execution if already complete; `Deferred.into(effect, d)` still runs the producer |
 | the effect **itself** — not memoized, each waiter runs it again | `Deferred.completeWith(d, effect)`; a sharp edge for side-effecting effects |
+
+**One winning write is not one execution.** Two producers can both start `Deferred.complete` while the cell is empty. Only one stores its result. Elect one producer before starting expensive work, or use `Effect.cached` for shared evaluation.
 
 **Gates are per lifecycle generation, and must complete on every outcome.** A `Deferred` cannot be reopened, so anything restartable — a scheduler generation, a reconnecting client, a readiness signal — mints a fresh one per generation; reusing a completed gate lets the next generation sail through on stale readiness. When a generation ends, *fail* its gate so anyone still waiting on it is woken rather than left hanging, and use `Deferred.fail` for "startup failed" so waiters fail fast rather than time out. A late completion from a retired producer is then detectably ignored (`false`) rather than overwriting state. When the same gate really must reopen, use a [Latch](#latch).
 
@@ -618,7 +626,7 @@ const rollOver = Effect.fn("rollOver")(function*(current: Ref.Ref<SyncGeneration
   const released = yield* Deferred.fail(previous.ready, new HrisSyncRetired({ generation: previous.generation }))
   // `released` is false when the previous generation had already become ready or failed.
   return { released, ready }
-})
+}, Effect.uninterruptible) // do not strand old waiters between swapping and retiring
 ```
 
 Official guide: [Deferred](https://effect.website/docs/v4/concurrency/deferred) (its intro calls a `Deferred` a subtype of `Effect`; it is not yieldable, and `Deferred.poll` returns an `Effect<Option<Effect<A, E>>>` — `None` while unresolved, `Some` wrapping the completed effect once it is).
@@ -634,21 +642,21 @@ A *reusable* open/closed gate. While a `Latch` is closed, `await` (and `whenOpen
 `Latch.isOpen(latch)` (or the instance's `.isOpen()`) is a synchronous, non-mutating status check; use it for observation, never as a substitute for `await` when correctness depends on the gate remaining open. `Latch.isLatch(u)` narrows an unknown value, for example the object a [Supervisor](#supervisor) reports a fiber blocked on.
 
 ```ts
-import { Effect, Latch } from "effect"
+import { Effect, Fiber, Latch } from "effect"
 
 const program = Effect.gen(function*() {
   // Start closed: every manager's planner waits at the gate until kickoff.
   const cycleGate = yield* Latch.make(false)
 
-  yield* Effect.forkChild(
+  const planner = yield* Effect.forkChild(
     Effect.gen(function*() {
       yield* cycleGate.await // suspends until the cycle opens
       yield* Effect.log("planner unlocked — entering recommendations")
     })
   )
 
-  yield* Effect.sleep("50 millis")
   yield* Latch.open(cycleGate) // open the merit cycle to everyone
+  yield* Fiber.join(planner)   // opening a gate does not wait for the work it releases
 
   // `whenOpen` gates an arbitrary effect behind the latch.
   yield* Latch.whenOpen(cycleGate, Effect.log("accepting recommendations"))
@@ -701,8 +709,9 @@ async function shutdown() {
 
 - **Forward the host's cancellation.** Every run method except `runSync` / `runSyncExit` takes `RunOptions`; pass the request's `AbortSignal` as `{ signal }` and an aborted request interrupts the fiber, which in turn aborts the signal handed to your Promise adapters ([section 8 of Core Runtime & Execution](core-runtime-execution#8-cancellable-adapters-for-promises-and-callbacks)). Check `signal.aborted` yourself first: the runner consults the signal only after the fiber's first synchronous run.
 - **Decide how outcomes cross the boundary.** `runPromise` rejects with the squashed cause; use `runPromiseExit` when the host must tell a typed failure from a defect from a cancellation. Treat only an interruption-only `Cause` as ordinary cancellation: an interrupted run can also contain cleanup defects, which must not be hidden.
-- **Stop admitting work before you dispose.** Flip a draining flag, let in-flight callbacks finish or interrupt them, and only then call `dispose()`. After disposal every run dies with `ManagedRuntime disposed`. Disposal itself is idempotent — a second `dispose()` releases nothing twice, and a call made while a disposal is in progress waits for that disposal to finish — which keeps hot-reload and double shutdown hooks safe. Disposal runs uninterruptibly; interrupting a waiting call only stops the wait. `runtime.disposeEffect` is the same operation as an `Effect`, for shutdown that is itself composed in Effect.
-- **The first run pays for the Layer.** Services are built lazily on first use, so a startup failure surfaces on the first callback. A failed build is cached: later runs return the same failure without rebuilding, so retry transient failures inside the layer, or dispose the runtime and make a new one. Hosts that want to fail at boot warm the runtime with `await runtime.context()` (or one `runPromise(Effect.void)`).
+- **Stop admitting work before you dispose.** Allow a grace period if requests should finish normally. From the host, `dispose()` interrupts and awaits active managed runs and their cleanup **before** closing the Layer scope. It does not track unrelated root fibers or wait for an SDK that ignores cancellation. Disposal runs uninterruptibly. Overlapping host calls wait for it; a later call releases nothing twice. New runs die with `ManagedRuntime disposed`.
+- **Keep disposal in the host.** `runtime.disposeEffect` exposes the operation as an Effect. To avoid deadlock, a disposing fiber and its ancestors do not await themselves, and reentrant calls from managed fibers or disposal finalizers do not wait on the disposal already in progress. Do not keep using a service after initiating shutdown.
+- **The first run triggers a shared build fiber.** Cancelling the first request stops its wait, not construction. A failed build is cached: later runs return the same failure without rebuilding, so retry transient failures inside the Layer, or dispose the runtime and make a new one. Hosts that want to fail at boot warm the runtime with `await runtime.context()` (or one `runPromise(Effect.void)`).
 
 ```ts
 import { Cause, Effect, Exit, Layer, ManagedRuntime } from "effect"
@@ -714,16 +723,17 @@ const runtime = ManagedRuntime.make(AppLayer)
 let draining = false
 
 export const onRequest = async (body: unknown, signal: AbortSignal) => {
-  if (draining || signal.aborted) return { status: 503 as const }
+  if (draining) return { status: 503 as const }
+  if (signal.aborted) return { status: 499 as const }
   const exit = await runtime.runPromiseExit(handleRaiseRequest(body), { signal })
   if (Exit.isSuccess(exit)) return { status: 200 as const, body: exit.value }
-  if (Cause.hasInterruptsOnly(exit.cause)) return { status: 499 as const } // cancellation without a cleanup fault
+  if (Cause.hasInterruptsOnly(exit.cause)) return { status: signal.aborted ? 499 : 503 }
   return { status: Cause.hasDies(exit.cause) || Cause.hasInterrupts(exit.cause) ? (500 as const) : (422 as const) }
 }
 
 export const onShutdown = async () => {
   draining = true
-  await runtime.dispose()
+  await runtime.dispose() // policy here: interrupt immediately, no grace period
 }
 ```
 
@@ -746,7 +756,7 @@ import { Cause, Effect, Pull } from "effect"
 declare const nextEmployeePage: Pull.Pull<ReadonlyArray<{ id: string }>, Error>
 
 // Distinguish "more rows", "real error", and "done" in one match.
-// Note: onFailure receives the full Cause, onDone receives the leftover.
+// onFailure receives the remaining Cause, onDone receives the leftover.
 const step = Pull.matchEffect(nextEmployeePage, {
   onSuccess: (page) => Effect.succeed(`loaded ${page.length} employees`),
   onFailure: (cause) => Effect.succeed(`hris error: ${Cause.pretty(cause)}`),
@@ -754,7 +764,7 @@ const step = Pull.matchEffect(nextEmployeePage, {
 })
 ```
 
-The user-facing entry point is `Stream.toPull(stream)`: a scoped effect (run it under `Effect.scoped`) that returns a pull. Each evaluation yields the next non-empty array of elements, and completion arrives as a `Cause.Done` failure — which is how you hand a stream to an imperative `while` loop without collecting it. Official guide: [Stream Operations](https://effect.website/docs/v4/stream/operations).
+The user-facing entry point is `Stream.toPull(stream)`. Keep **both** obtaining the pull and the loop evaluating it inside the same `Effect.scoped`; returning a pull from a closed scope can leave it reading a released resource. Each successful evaluation yields the next non-empty array. `Pull.filterDone` accepts `Cause.Done` alone or alongside interruptions as completion. If a failure or defect accompanies it, only the done markers are removed and the remaining cause is reported. Official guide: [Stream Operations](https://effect.website/docs/v4/stream/operations).
 
 > **Note:** This is plumbing. Work with `Stream`, `Channel`, and `Sink` day to day; drop to `Pull` only when writing a custom stream source or low-level operator and need direct control over the produce/fail/done protocol.
 

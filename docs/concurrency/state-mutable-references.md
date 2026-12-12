@@ -1,6 +1,6 @@
 # State & Mutable References
 
-Effect provides fiber-safe shared-state types (`Ref`, `SynchronizedRef`, `SubscriptionRef`) and unsynchronised in-place data structures (`MutableRef`, `MutableList`, `MutableHashMap`, `MutableHashSet`) for hot paths where Effect overhead is undesirable.
+Start with `Ref` for a pure transition, `SynchronizedRef` when the transition itself must run an Effect, or `SubscriptionRef` when readers need a stream. If several cells must change together, use [one transaction](./software-transactional-memory#the-mental-model). The `Mutable*` types below are eager, in-place tools for synchronous code.
 
 > **Official guides:** [Ref](https://effect.website/docs/v4/state-management/ref); section-specific guides are linked where they apply. These track Effect's `main` branch rather than this edition's audited release, so where they differ, this page and the tagged source win.
 
@@ -40,7 +40,7 @@ const claimBudget = Effect.fn("claimBudget")(function*(
   requestedBps: number
 ) {
   return yield* Ref.modify(budgetRef, (remaining) => {
-    if (remaining >= requestedBps) {
+    if (Number.isSafeInteger(requestedBps) && requestedBps > 0 && remaining >= requestedBps) {
       return [true, remaining - requestedBps] as const
     }
     return [false, remaining] as const
@@ -56,15 +56,16 @@ A `Ref` is a cell, not a value, but it has no identity-based `Equal`: `Equal.equ
 
 ### One transition, one call
 
-**Each `Ref` operation is atomic; a sequence of them is not.** `Ref.get` followed by `Ref.set` is two transitions, and any suspension between them — an HRIS call, a log line, a `sleep`, even `Effect.yieldNow` — lets every fiber compute its write from the same stale read. Express the whole read-compute-write as one call and pick the call by what you need back:
+**Each `Ref` operation is atomic; a sequence of them is not.** If two fibers both read `0` before either stores `1`, the second write loses an increment. A suspension between `Ref.get` and `Ref.set` makes that interleaving easy. Express the whole read-compute-write as one call and pick it by what you need back:
 
 | You need back | Use | Updater shape |
 | --- | --- | --- |
 | Nothing | `Ref.update(ref, f)` | `(a) => a` |
 | The new state | `Ref.updateAndGet(ref, f)` | `(a) => a` |
-| The previous state | `Ref.getAndUpdate(ref, f)` / `Ref.getAndSet(ref, a)` | `(a) => a` |
+| The previous state | `Ref.getAndUpdate(ref, f)` / `Ref.getAndSet(ref, next)` | `(a) => next` / a replacement value |
 | A value derived from the old state (an id, an approve/deny decision) | `Ref.modify(ref, f)` | `(a) => [result, next]` |
-| A change only in some states | `Ref.updateSome` / `Ref.modifySome` | return `Option.none()` to keep the current value |
+| Nothing, with a conditional write | `Ref.updateSome(ref, f)` | `(a) => Option<next>`; `None` skips the write |
+| A result even when skipping the write | `Ref.modifySome(ref, f)` | `(a) => [result, Option<next>]` |
 
 ```ts
 import { Effect, Ref } from "effect"
@@ -79,7 +80,7 @@ const lostUpdates = Effect.gen(function*() {
     yield* Ref.set(approvedCount, seen + 1)
   })
   yield* Effect.all(Array.from({ length: 5 }, () => racy), { concurrency: "unbounded" })
-  const afterRacy = yield* Ref.get(approvedCount) // 1 — four approvals were overwritten
+  const afterRacy = yield* Ref.get(approvedCount) // Can be 1 if all five read 0
 
   // One transition per approval: nothing can interleave inside `update`.
   const counted = yield* Ref.make(0)
@@ -141,7 +142,7 @@ A separate reference type whose update operations are serialised even when the u
 import { Effect, SynchronizedRef } from "effect"
 
 // Load comp bands from the HRIS once, then serve from cache.
-// On a refresh signal, any single fiber re-fetches; others wait for the result.
+// A cache miss is shared. Explicit refreshes run one after another.
 interface CompBand { level: string; min: number; mid: number; max: number }
 type CompBandCache = ReadonlyArray<CompBand> | null
 
@@ -167,16 +168,14 @@ const makeCompBandCache = Effect.fn("makeCompBandCache")(function*(
   })
 
   const refresh = Effect.fn("refresh")(function*() {
-    yield* SynchronizedRef.updateEffect(cache, () =>
-      Effect.map(fetchBands, (bands) => bands)
-    )
+    yield* SynchronizedRef.updateEffect(cache, () => fetchBands)
   })
 
   return { get, refresh }
 })
 ```
 
-The semaphore is held for the entire duration of the Effect inside `updateEffect`. If the updater performs a slow async call, other fibers queue and wait. This serialisation prevents two fibers simultaneously deciding "cache is empty, I'll fetch" and firing duplicate requests. For fast atomic swaps on pure values, prefer plain `Ref`.
+**Serialization is not deduplication.** Ten simultaneous calls to this `get()` on an empty cache make one successful fetch because every caller rechecks `current` under the permit. Ten `refresh()` calls make ten sequential fetches. And this wrapper's `get()` waits behind a refresh because it calls `modifyEffect`, unlike a direct `SynchronizedRef.get(cache)`.
 
 Semantics worth knowing before you rely on it:
 
@@ -193,17 +192,17 @@ Official guide: [SynchronizedRef](https://effect.website/docs/v4/state-managemen
 
 `effect/SubscriptionRef` — stable
 
-A serialised reference that can also be observed as a `Stream`. It is its own type — not a subtype of `Ref` or `SynchronizedRef` — with the same operation names (`get`, `set`, `update`, `modify`, the `*Effect` and `*Some*` variants). Every state change is published to an internal unbounded `PubSub` with `replay: 1`, and `SubscriptionRef.changes(ref)` returns a `Stream<A>` over it: a subscriber receives the value current at the moment it subscribes, then every later update. Writes hold a single-permit semaphore while they store and publish, so no update is lost between the two.
+A serialised reference with a `Stream<A>` of snapshots. It has its own `get`, `set`, `update`, `modify`, `*Effect` and `*Some*` operations, not a subtype relationship with `Ref` or `SynchronizedRef`. A writer holds one permit while it updates the cell and publishes. **Writing an equal value still publishes.** Returning `Option.none()` from `updateSome` skips both the write and the notification.
 
 ```ts
 import { Deferred, Effect, Fiber, Stream, SubscriptionRef } from "effect"
 
 // Live headcount ref: write on every hire/departure, stream to dashboards
-const headcountDashboard = Effect.gen(function*() {
+const headcountDashboard = Effect.scoped(Effect.gen(function*() {
   type Headcount = { total: number; byDepartment: Record<string, number> }
   const headcount = yield* SubscriptionRef.make<Headcount>({
-    total: 0,
-    byDepartment: {}
+    total: 1,
+    byDepartment: { Sales: 1 }
   })
   const subscribed = yield* Deferred.make<void>()
 
@@ -221,7 +220,7 @@ const headcountDashboard = Effect.gen(function*() {
     Stream.runDrain,
     Effect.forkScoped
   )
-  // A forked fiber has not run yet. Without this gate both updates could land
+  // Forking doesn't prove readiness. Without this gate both updates could land
   // before the watcher subscribes; it would then see only the latest value and
   // `take(3)` would wait forever.
   yield* Deferred.await(subscribed)
@@ -244,17 +243,17 @@ const headcountDashboard = Effect.gen(function*() {
     }
   }))
 
-  yield* Fiber.join(watcher)
-})
+  yield* Fiber.join(watcher) // Logs totals 1, 2, 1
+}))
 ```
 
-> **Tip:** Each call to `SubscriptionRef.changes` creates a new independent subscriber to the underlying `PubSub`. Two calls yield two streams both receiving the same updates. Unsubscribing (finishing or interrupting the stream) is automatic.
+> **Tip:** Each **run** of `SubscriptionRef.changes(ref)` subscribes independently, even when two consumers share one stream description. Finishing or interrupting a run releases its subscription.
 
-> **Warning:** `changes` replays the *latest* value, not history. A subscriber that starts after three updates receives one element (the current state) and then waits for the next change, so never size a `Stream.take(n)` by counting writes that may precede the subscription. Treat the stream as "current state, then deltas", and bound it with a condition (`Stream.takeUntil`) or the consumer's scope.
+> **Warning:** The internal `PubSub` is **unbounded** with `replay: 1`. A late subscriber receives just the latest state, then each new snapshot, not deltas or history. An existing slow subscriber can accumulate an unbounded backlog without slowing writers. Bound the subscription lifetime with `Stream.takeUntil` or the consumer's scope. For a periodic sample instead, poll `SubscriptionRef.get`.
 
 ### Keep the ref private, expose a Stream
 
-`SubscriptionRef` is a decoupling tool: the writer is typed against the ref, every reader against `Stream<A>` only. Put the ref inside a service, export `changes` plus the few transitions you allow, and no consumer can write state or even learn that a `SubscriptionRef` exists.
+Hide the ref inside a service. A consumer with the full service can still call `advance`; a dashboard that only receives the `changes` stream cannot write to the ref at all.
 
 ```ts
 import { Context, Effect, Layer, Stream, SubscriptionRef } from "effect"
@@ -306,7 +305,7 @@ A tiny synchronous mutable box. Exposes a `.current` field for direct read/write
 ```ts
 import { MutableRef } from "effect"
 
-// Accumulate per-department raise totals in a tight synchronous loop —
+// Accumulate approved raise totals in a tight synchronous loop —
 // no Effect allocation overhead, no fiber involvement.
 interface DeptSummary { raises: number; totalBps: number }
 
@@ -334,13 +333,15 @@ const claimed = MutableRef.compareAndSet(processed, false, true)
 // claimed === true if this fiber is first; false if already claimed
 ```
 
-Use inside a synchronous, single-fiber algorithm when the pipeable Effect style is wanted without any Effect overhead.
+`MutableRef.compareAndSet(box, expected, next)` compares **contents** with `Equal.equals`, not `===`. An independently constructed `{ id: 1 }` can match the record already in the box. Use it inside a synchronous algorithm, not to protect a protocol spanning an `await`.
 
 ## MutableList
 
 `effect/MutableList` — stable
 
-A mutable linked-list-of-buckets optimised for high-throughput append/prepend and front-draining. Uses chunked arrays (buckets) internally: append is amortised O(1), batch takes are nearly free. Tracks `.length`. Supports `append`, `prepend`, `take`, `takeN`, `takeAll`, `appendAll`, `prependAll`, `filter`, `remove`, `clear`. `take` returns the special `MutableList.Empty` symbol (not `null` or `undefined`) when the list is empty. There is no `modify` — `filter(list, predicate)` prunes in place, and `toArray` / `toArrayN` copy without draining. Counts passed to `takeN` / `toArrayN` are normalised: a fractional count is floored, and `NaN` or a non-positive count takes nothing. `appendAll` and `prependAll` copy the values they receive, so later changes to the caller's array do not reach the list. This is the buffer Effect itself uses inside `Queue` and `PubSub`.
+A mutable list of array buckets for appending, prepending and draining from the front. `take` returns the `MutableList.Empty` symbol (not `null` or `undefined`) on an empty list. `takeN` and `takeAll` drain; `toArrayN` and `toArray` copy without draining. A drain can reuse a whole untouched bucket but may have to copy elements. Counts are floored; `NaN` or a non-positive count takes nothing.
+
+`appendAll` and `prependAll` copy the input array's entries, not the objects they refer to. `filter`, `remove` and `clear` mutate the list. Check `.length` for remaining depth. Effect uses this buffer inside `Queue` and `PubSub`.
 
 ```ts
 import { MutableList } from "effect"
@@ -386,7 +387,7 @@ Use for an efficient, growable, front-drainable queue inside a single-fiber cont
 
 `effect/MutableHashMap` — stable
 
-An in-place mutable key/value map supporting both JS reference equality and Effect structural equality (for keys implementing `Equal`/`Hash`). Internally layers a native `Map` for ordinary keys with hash-bucket collision chains for structural keys. Is `Iterable<[K, V]>`.
+An in-place, iterable key/value map. An exact key can hit the native `Map` directly, but an object lookup can also match by Effect `Hash` and `Equal`. **Plain records count**: setting `{ id: 1 }` twice can replace the first value even if you allocated two different objects. Keep keys immutable; use a native `Map` if identity matters.
 
 Key operations: `empty`, `make`, `fromIterable`, `get` (returns `Option`), `set`, `has`, `remove`, `modify`, `modifyAt`, `forEach`, `keys`, `values`, `size`, `isEmpty`, `clear`.
 
@@ -436,15 +437,13 @@ for (const [dept, summary] of result) {
 // Sales: 1 raises, 200 bps total
 ```
 
-> **Tip:** `modifyAt(map, key, f)` passes `Option.none()` when the key is absent and `Option.some(current)` when present. Return `Option.none()` to delete the key, or `Option.some(newValue)` to insert or update. This is the single function that handles upsert, increment, and conditional delete in one pass. `modify(map, key, f)` is the simpler sibling — it takes `f: (v: V) => V` and is a no-op when the key is absent, so use it only when you know the key exists.
-
 Use for a fast mutable accumulator map inside a single-fiber context: tallying per-key counts, building adjacency lists, grouping data during pipeline steps.
 
 ## MutableHashSet
 
 `effect/MutableHashSet` — stable
 
-A mutable set built on `MutableHashMap` — each element is a map key pointing to `true`. Supports structural equality via `Equal`/`Hash`: elements are deduplicated by value, not reference. Is `Iterable<V>`. Supports `add`, `has`, `remove`, `size`, `clear`, `make`, `fromIterable`, `empty`.
+A mutable, iterable set built on `MutableHashMap`. The same equality rules apply: two plain records with the same fields can collapse into one member. Supports `add`, `has`, `remove`, `size`, `clear`, `make`, `fromIterable`, `empty`.
 
 ```ts
 import { MutableHashSet } from "effect"

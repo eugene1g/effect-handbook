@@ -49,7 +49,7 @@ pnpm docs:examples    # extract, type-check, and execute every TypeScript/TSX fe
 pnpm docs:test        # build and verify everything
 ```
 
-After `pnpm docs:build`, open [`dist/effect-4-handbook.html`](dist/effect-4-handbook.html) directly in a browser. The file currently contains all 65 pages (52 concise pages and 13 deep-dive pages including the landing page) and offers **Copy page Markdown**, **Copy all Markdown**, and **Download .md** without fetching another asset.
+After `pnpm docs:build`, open [`dist/effect-4-handbook.html`](dist/effect-4-handbook.html) directly in a browser. The file contains every concise page and deep dive and offers **Copy page Markdown**, **Copy all Markdown**, and **Download .md** without fetching another asset.
 
 The deterministic retrieval suite is stored in [`evals/retrieval-cases.json`](evals/retrieval-cases.json). It gates Recall@1/Recall@3. The separate [portable solution tasks](evals/README.md#portable-solution-tasks) freeze a built Markdown snapshot for independently generated programs, then score strict TypeScript, Effect diagnostics, and observable behavior with injected dependencies. Unit tests exercise the grader with correct and incorrect controls in CI; actual agent runs are explicit, not a network dependency of PR validation.
 

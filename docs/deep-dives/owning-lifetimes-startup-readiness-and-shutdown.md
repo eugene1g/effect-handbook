@@ -1,7 +1,5 @@
 # Owning Lifetimes — Startup, Readiness, and Shutdown
 
-Behavioral claims marked *probed* describe the tracked runtime probes; consult the validation results for the current release run.
-
 Every service is three programs: the one that starts it, the one that serves, and the one that stops it. Only the middle one is usually written on purpose. This guide follows one HR-platform service — a raise-approval worker with a payroll database pool, a telemetry exporter, and an intake loop — and makes the other two explicit: who owns each thing, in what order it comes up, what "ready" means, and what a single shutdown looks like on every host.
 
 Use [Core Runtime & Execution](../foundations/core-runtime-execution) for the definitive treatment of runners, fork ownership, `Scope`, and `AbortSignal` mechanics; [Services, Context & Layers](../foundations/services-context-layers) for Layer composition; [Platform & Runtime Hosts](../interfaces/platform-runtime-hosts) for what each host guarantees; and [Testing & Dev Tooling](../tooling/testing-dev-tooling) for `TestClock`. This page is the policy that sits on top of them.
@@ -10,7 +8,7 @@ Use [Core Runtime & Execution](../foundations/core-runtime-execution) for the de
 
 Effect's boundary rule is "keep it explicit inside, collapse it at an edge that owns the decision". Lifetimes are the second recurring shape, and one reading habit covers `Scope` in `R`, the fork variants, Layer sharing, and queue termination alike. For every resource, fiber, and runtime, ask:
 
-1. **Who closes it?** Exactly one named scope. "The process, eventually" is not an owner.
+1. **Who closes it?** Name the parent fiber, scope, or host shutdown hook. "The process, eventually" is not an owner.
 2. **What bounds it?** A capacity when it fans out, a deadline when it waits.
 3. **What runs when it loses?** Interruption, a failed sibling, a closed scope — the cleanup path, not the happy path.
 
@@ -18,13 +16,13 @@ A missing answer is a design defect, not a detail to fill in later.
 
 ## Write the ownership ledger first
 
-Before any lifecycle code, list every long-lived thing. This is the ledger for the running service:
+Before any lifecycle code, list every long-lived thing. These are example **production targets**. The runnable simulation below shortens the drain and replaces external resources with log lines.
 
 | Thing | Acquired by | Lifetime | Owner scope | Release, and its bound | Proof after release |
 | --- | --- | --- | --- | --- | --- |
 | Telemetry exporter | `Telemetry.layer` | application | root Layer scope | flush final batch, 3 s | last batch visible downstream |
 | Payroll DB pool | `PayrollDb.layer` | application | root Layer scope | `pool.end()`, 5 s, then logged and ignored | a new query is rejected |
-| Intake loop fiber | `ApprovalConsumer` via `forkScoped` | application | that Layer's scope | interrupted at once | no job taken after close |
+| Intake loop fiber | `ApprovalConsumer` via `forkScoped` | application | that Layer's scope | interrupt and await | no job taken after intake stops |
 | Admitted approval jobs | intake loop via `FiberSet.run` | request | the consumer's `FiberSet` | drained 10 s, survivors interrupted | `FiberSet.size` is 0 |
 | Export temp file | `makeTempFileScoped` | operation | `Effect.scoped` around the export | deleted on scope close | path does not exist |
 | `payroll-cli` child process | `spawner.spawn` | operation | scope around the spawn | `SIGTERM`, `forceKillAfter` 2 s | process group gone |
@@ -33,7 +31,7 @@ Before any lifecycle code, list every long-lived thing. This is the ledger for t
 Four lifetimes cover almost everything: **operation** (a temp file, a transaction, a subprocess), **request or session** (a subscription, an upload, an admitted job), **application instance** (a pool, a listener, an exporter), and **foreign host instance** (a plugin's `ManagedRuntime`). Choose the narrowest one that is still valid:
 
 - **Do not request-scope something expensive and shareable.** A pool per request is a connection storm. It belongs to the application instance.
-- **Do not application-scope request identity.** A principal, a tenant, or a trace context stored in a Layer leaks into the next request.
+- **Do not application-scope request identity.** A shared Layer that captures one request's principal can use it on the next request. Supply identity per request instead.
 - **A Layer describes construction; it does not prove the right scope exists.** A Layer provided inside a request handler, and not already built by the enclosing graph, is acquired and released once per request. Where it is provided decides its lifetime.
 - **Work that must outlive its request is transferred, never detached.** Hand it to a named, Layer-owned supervisor with a capacity and a shutdown path (shown [below](#bridge-into-a-host-that-is-not-effect)). `forkDetach` "so it survives interruption" produces a fiber that nothing closes, bounds, or observes.
 
@@ -63,21 +61,23 @@ class PayrollPool extends Context.Service<PayrollPool, Pool>()("app/PayrollPool"
   static layer: Layer.Layer<PayrollPool> = Layer.effect(PayrollPool, pool)
 }
 
-// Owner = something you manage by hand (a session, a tenant). You now owe exactly one close.
+// A session may end early, but cannot outlive its enclosing scope.
 const session = Effect.gen(function*() {
-  const scope = yield* Scope.make()
+  const scope = yield* Scope.fork(yield* Effect.scope)
   const sessionPool = yield* Scope.provide(pool, scope)
   return { sessionPool, end: Scope.close(scope, Exit.void) }
 })
 ```
 
-If `Scope` reaches your entrypoint's `R`, do not make the error go away with whatever compiles. Decide which of the three owners above is right.
+Keep the session's users inside the parent lifetime. `end` reports successful closure; use `Scope.use` if the session is one operation whose own exit should reach finalizers. A bare `Scope.make()` has no parent: if interrupted between opening the pool and returning `end`, nobody would close it.
 
 ## Startup is a transaction
 
 A service that is half up is worse than one that is down: it holds connections, passes liveness, and serves errors. Treat startup as all-or-nothing, in this order: stay closed to traffic → acquire in dependency order → probe through the assembled graph → install intake → publish ready last.
 
-Layers already implement the transactional part. **Dependencies build first; a Layer's release is registered only after its acquisition succeeds; if a later Layer fails, everything already acquired is released in reverse and the build fails with the original error** (probed — see the second test [below](#test-the-lifetime-not-just-the-behavior)). The same holds when a signal arrives mid-startup: the build is interrupted, acquired resources are released, and "ready" is never published because the readiness Layer was never reached (probed).
+**Dependencies build first.** If a later probe fails under `Layer.launch`, the scope closes and releases registered resources before the failure escapes (second test [below](#test-the-lifetime-not-just-the-behavior)). That unwinds allocations, not external writes. A cleanup defect can change the final cause. Shared resources stay live for other owners; concurrent branches have no mutual release order.
+
+If interruption reaches startup before the readiness step, the program skips that step. `Effect.acquireRelease` masks interruption during acquisition and release registration by default. A connection attempt that never returns can therefore stall shutdown. Give the driver its own deadline; don't simply abandon a Promise that could later resolve to a live pool.
 
 > **Example status — Contextual:** `createPool` stands for a driver.
 
@@ -101,10 +101,10 @@ class PayrollDb extends Context.Service<PayrollDb, DriverPool>()("app/PayrollDb"
       Effect.gen(function*() {
         const pool = yield* Effect.acquireRelease(
           Effect.sync(() => createPool(url)),
-          // A finalizer cannot fail, so choose the policy here: bounded, then logged and ignored.
+          // No typed failure may escape: log rejection or timeout, then continue.
           (pool) =>
             Effect.tryPromise(() => pool.end()).pipe(
-              Effect.timeoutOption("5 seconds"),
+              Effect.timeout("5 seconds"),
               Effect.ignore({ log: true })
             )
         )
@@ -119,6 +119,8 @@ class PayrollDb extends Context.Service<PayrollDb, DriverPool>()("app/PayrollDb"
     )
 }
 ```
+
+Here `createPool` is assumed synchronous and infallible; a throw would be a defect. Configure a query deadline in the driver. `Effect.timeout` bounds the wait for `end()`, not the life of its underlying Promise: this API accepts no abort signal. `timeoutOption` would turn a timeout into a successful `None`, so `ignore({ log: true })` would miss it.
 
 **One `acquireRelease` per allocation.** The release is attached when `acquire` *succeeds*. An acquire effect that opens a pool and then a lock, and fails on the lock, leaves a pool with no finalizer. Split it in two (the earlier one unwinds when the later one fails) or make the acquire roll back its own partial work. The same rule applies inside a `Layer.effect` body.
 
@@ -136,11 +138,11 @@ Model the phase as one value with **exactly two writers**, and make those writer
 - It becomes `"draining"` before anything else starts to close, so a load balancer stops routing while the listener still answers.
 - There is no `"stopped"` value to store: once the root scope has closed, the only reader left is the host, and what it reads is the `Exit`.
 
-If your platform needs time to notice "not ready" (a load balancer's deregistration interval), sleep for that interval inside the readiness release. It is the one unconditional wait in the sequence; every other wait ends as soon as the work does.
+Changing a flag does not stop traffic. Have intake reject new requests while not ready, and budget for the load balancer's deregistration interval before closing the listener. A startup flag also does not monitor a worker that fails later. If losing the worker makes the service unusable, supervise its exit and withdraw readiness or fail the main program.
 
 ## One shutdown operation
 
-**Closing the root scope is the shutdown.** Not a `stop()` method beside it, not an array of callbacks: one operation, idempotent because a scope closes once. Its sequence is the acquisition sequence reversed, so you design shutdown by designing dependencies — *stop intake → drain in-flight work with a bound → interrupt survivors → release resources in reverse order*:
+**Closing the root scope is the shutdown.** A second `Scope.close` runs no finalizers and can return while the first close is still pending. If several callers must await completion, share a single shutdown Promise or `Deferred`. Design the order through dependencies — *stop intake → drain in-flight work with a bound → interrupt survivors → release resources*:
 
 - `Layer.provide` and `Layer.provideMerge` build the provided Layer first, so the consumer depends on the pool and therefore stops **before** the pool closes.
 - Inside one Layer, finalizers run in reverse registration order: register the survivor-interrupting owner first, the bounded drain second, the intake fiber last.
@@ -149,7 +151,7 @@ If your platform needs time to notice "not ready" (a load balancer's deregistrat
 > **Example status — Runnable:** the complete service, driven through a scope the program owns so the same graph runs unchanged under `NodeRuntime.runMain(Layer.launch(AppLive))`.
 
 ```ts
-import { Context, Effect, Exit, FiberSet, Layer, Queue, Ref, Scope } from "effect"
+import { Context, Deferred, Effect, FiberSet, Layer, Queue, Ref } from "effect"
 
 const say = (line: string) => Effect.sync(() => console.log(line))
 
@@ -176,21 +178,26 @@ class PayrollDb extends Context.Service<PayrollDb, {
       yield* Effect.acquireRelease(say("db: pool opened"), () => say("db: pool closed"))
       return {
         // "stuck" stands in for a statement that never returns.
-        applyRaise: (approvalId) => approvalId === "stuck" ? Effect.never : Effect.sleep("20 millis")
+        applyRaise: (approvalId) => approvalId === "stuck" ? Effect.never : Effect.void
       }
     })
   ).pipe(Layer.provide(Telemetry.layer))
 }
 
-// Lifecycle state: written by exactly two places, read by probes and intake.
+// Lifecycle state: written by readiness acquisition and release.
 type Phase = "starting" | "ready" | "draining"
 
 class Lifecycle extends Context.Service<Lifecycle, Ref.Ref<Phase>>()("app/Lifecycle") {
   static layer = Layer.effect(Lifecycle, Ref.make<Phase>("starting"))
 }
 
-class ApprovalInbox extends Context.Service<ApprovalInbox, Queue.Queue<string>>()("app/ApprovalInbox") {
-  static layer = Layer.effect(ApprovalInbox, Queue.bounded<string>(16))
+interface Job {
+  readonly id: string
+  readonly admitted: Deferred.Deferred<void>
+}
+
+class ApprovalInbox extends Context.Service<ApprovalInbox, Queue.Queue<Job>>()("app/ApprovalInbox") {
+  static layer = Layer.effect(ApprovalInbox, Queue.bounded<Job>(16))
 }
 
 // Intake: the owner of every admitted job.
@@ -217,10 +224,12 @@ const ApprovalConsumer = Layer.effectDiscard(
     )
     // Runs 1st: intake stops, so the set can only shrink.
     yield* Effect.addFinalizer(() => say("consumer: intake stopped"))
-    yield* Effect.forkScoped(
-      Effect.forever(Effect.flatMap(Queue.take(inbox), (approvalId) => FiberSet.run(inFlight, handle(approvalId))))
-    )
-    yield* say("consumer: intake started")
+    yield* Effect.forkScoped(Effect.forever(Effect.gen(function*() {
+      const job = yield* Queue.take(inbox)
+      yield* FiberSet.run(inFlight, handle(job.id))
+      yield* Deferred.succeed(job.admitted, undefined)
+    })))
+    yield* say("consumer: intake scheduled")
   })
 )
 
@@ -240,27 +249,29 @@ const AppLive = Readiness.pipe(
   Layer.provideMerge(Layer.mergeAll(PayrollDb.layer, ApprovalInbox.layer, Lifecycle.layer))
 )
 
-// A host-neutral harness: build the graph in a Scope we own, use it, close it.
+// The scope closes on success, failure or interruption. Only the recording Ref escapes.
 const program = Effect.gen(function*() {
-  const scope = yield* Scope.make()
-  const context = yield* Layer.buildWithScope(AppLive, scope)
-  const inbox = Context.get(context, ApprovalInbox)
-
-  yield* Queue.offerAll(inbox, ["apr-1", "apr-2", "stuck"])
-  yield* Effect.sleep("50 millis")
-
-  yield* say("host: shutdown requested")
-  yield* Scope.close(scope, Exit.void)
-  yield* say(`host: stopped, phase = ${yield* Ref.get(Context.get(context, Lifecycle))}`)
+  const phase = yield* Effect.scoped(Effect.gen(function*() {
+    const context = yield* Layer.build(AppLive)
+    const inbox = Context.get(context, ApprovalInbox)
+    for (const id of ["apr-1", "apr-2", "stuck"]) {
+      const admitted = yield* Deferred.make<void>()
+      yield* Queue.offer(inbox, { id, admitted })
+      yield* Deferred.await(admitted).pipe(Effect.timeout("5 seconds"))
+    }
+    yield* say("host: shutdown requested")
+    return Context.get(context, Lifecycle)
+  }))
+  yield* say(`host: stopped, phase = ${yield* Ref.get(phase)}`)
 })
 
-Effect.runPromise(program)
+await Effect.runPromise(program)
 ```
 
 ```text
 telemetry: exporter started
 db: pool opened
-consumer: intake started
+consumer: intake scheduled
 lifecycle: ready
 job apr-1: applied
 job apr-2: applied
@@ -274,25 +285,28 @@ telemetry: final batch flushed
 host: stopped, phase = draining
 ```
 
-Read the second half against the ledger: every row's release happened, in the order the dependencies demand, and the stuck job lost its row lock *before* the pool that holds the connection went away. An in-memory inbox still loses whatever it holds at the end; when that matters, the intake must be durable — see [The Durability and Distribution Ladder](./durability-and-distribution-ladder).
+The handshake proves the stuck job was admitted before shutdown. Its interruption hook runs **before** pool release. The hook stands in for cleanup; no real row lock was tested. `forkScoped` proves ownership, not readiness. Here intake needs no setup and the queue can buffer early offers. For a listener, await the bind result before publishing ready.
+
+Two limits of this three-job simulation matter in production. A bounded inbox limits **queued** jobs, not running fibers: use a [bounded worker](./structured-concurrency-through-a-bounded-worker) for continuous intake. And `FiberSet.awaitEmpty` waits for termination, not success. It does not drain queued jobs or recover a job interrupted between dequeue and registration. For reliable delivery, use durable intake with acknowledgement after successful work — see [The Durability and Distribution Ladder](./durability-and-distribution-ladder).
 
 ### Signals, exit codes, and the time budget
 
 Let the platform runner deliver the signal; application code never calls `process.exit()`. `NodeRuntime.runMain` (and the Bun and Deno equivalents) turns SIGINT and SIGTERM into interruption of the main fiber, which closes the root scope. The process exits only after teardown: `0` for success, `130` when the Cause holds only interruptions, otherwise the error's `[Runtime.errorExitCode]` or `1`. A component that ends the program on purpose by interrupting the main fiber can annotate that interruption with `Runtime.InterruptExitCode` to exit with its own code instead of `130` — see [Runtime](../foundations/fibers-scopes-runtimes#runtime); a real signal arriving alongside still yields `130`.
 
-- **A repeated signal does not force an exit** (probed: SIGTERM, SIGINT, SIGTERM during a slow finalizer still ran it to completion and exited `130`). Forced termination is the orchestrator's SIGKILL, which no finalizer survives — so every finalizer needs its own bound.
+- **Node's runner does not escalate a second signal.** It requests interruption again. SIGKILL bypasses cleanup entirely.
 - **Add the bounds up.** Deregistration wait + drain + child `forceKillAfter` + pool close + exporter flush must fit inside the platform's grace period (Kubernetes: `terminationGracePeriodSeconds`, 30 by default) with room to spare.
-- **Two built-in bounds to know.** `NodeHttpServer` stops accepting on scope close, lets in-flight requests finish, and after `gracefulShutdownTimeout` (20 seconds unless you pass one) interrupts the handlers that remain; the client of an interrupted handler received a 503 (probed). Only interruptible handlers stop there: `HttpRouter` routes are interruptible unless added with `uninterruptible: true`, but an effect served directly with `HttpServer.serve` runs uninterruptibly unless wrapped in `Effect.interruptible`, and shutdown waits for it past the timeout. Connected WebSocket clients get a `1001` (Going Away) close frame as soon as shutdown starts, and upgraded connections still open when the timeout expires are destroyed. The server waits for *connections*, not only responses, so a keep-alive client can hold the close open past the last response — about three seconds against a `fetch` client in the probe — and the budget should assume the full timeout. A scoped child process is awaited without any bound unless the command sets `forceKillAfter` — see [ChildProcessSpawner](../interfaces/platform-runtime-hosts#childprocessspawner).
-- **In a container, make sure the signal arrives.** A shell-form entrypoint makes the shell PID 1 and Node never sees SIGTERM. Use the exec form or an init that forwards signals.
+- **A grace period is not a wall-clock cap.** `NodeHttpServer` normally waits for server close for up to `gracefulShutdownTimeout` (default 20 seconds) before interrupting remaining handlers. `disablePreemptiveShutdown: true` skips that wait. `HttpRouter` routes are interruptible unless added with `uninterruptible: true`, but an effect served directly with `HttpServer.serve` runs uninterruptibly unless wrapped in `Effect.interruptible`. Shutdown can still wait for masked work and finalizers after the timeout.
+- **Budget for open connections and processes.** Node sends WebSockets a `1001` (Going Away) close frame on shutdown and destroys upgraded sockets still open after the grace period. Set `forceKillAfter` on child commands to escalate when a child ignores its termination signal — see [ChildProcessSpawner](../interfaces/platform-runtime-hosts#childprocessspawner).
+- **In a container, make sure the signal arrives.** A shell-form entrypoint can leave the shell as PID 1 without forwarding SIGTERM. Use the exec form or an init that forwards signals.
 
 The copy-ready entrypoint is [Recipe: A Graceful Node Entrypoint](../recipes/graceful-entrypoint-and-shutdown).
 
 ## Bridge into a host that is not Effect
 
-When Express, Hono, a UI framework, or a plugin API owns invocation, the root scope is a `ManagedRuntime`, and the same sequence has to be written by hand on the host side, because the host — not a Layer — owns intake. Three probed facts shape the protocol:
+When Express, Hono, a UI framework, or a plugin API owns invocation, give the host one `ManagedRuntime`. The host owns intake and has three responsibilities:
 
-- **`dispose()` is not a drain.** It interrupts every fiber the runtime started *while* the Layer scope closes — in the probe a request's finalizer was still running when the pool was released. Stop admission and wait for in-flight work first; then dispose. A second `dispose()` is a no-op, and a run after disposal dies with `ManagedRuntime disposed`.
-- **The first run pays for the Layer, and a failed build is permanent.** The build runs once; its failure is replayed to every later call. Warm the runtime at boot (`runtime.runPromise(Effect.void)`) so a broken deployment fails its start-up probe, and treat that failure as fatal rather than something the next request retries.
+- **Stop admission and allow a bounded drain first.** Host-side `dispose()` interrupts active managed runs and waits for their cleanup **before releasing the Layer**. It does not allow them to finish normally. Overlapping host calls wait for disposal; later calls release nothing twice. New runs die with `ManagedRuntime disposed`.
+- **Warm the runtime at boot.** `await runtime.context()` starts construction without accepting requests. The Layer builds once in a separate fiber: cancelling a waiting request doesn't stop it, and failure is cached. On startup failure, dispose and fail boot rather than waiting for another request to retry.
 - **Cancellation crosses two hops.** `runtime.runPromise(effect, { signal })` turns the host's abort into interruption; inside, `Effect.tryPromise((signal) => …)` must hand *Effect's* signal to the SDK. An already-aborted signal still runs the Effect's synchronous prefix, so check `signal.aborted` before calling the runtime.
 
 The per-callback protocol — warm, admit, forward, one memoized shutdown — is written out in [Recipe: ManagedRuntime at an Imperative Boundary](../recipes/managed-runtime-integration), and the two hops are proven end to end in [Recipe: Request Cancellation Through a Host](../recipes/request-cancellation-through-a-host).
@@ -324,7 +338,7 @@ class AuditOutbox extends Context.Service<AuditOutbox, {
 }
 ```
 
-The request returns as soon as `enqueue` does; the delivery fiber belongs to the Layer, appears in the ledger, and stops in order. Give it the same bounded drain as the consumer above if losing queued events at shutdown is not acceptable.
+`enqueue` acknowledges admission, not delivery. This single worker can be interrupted mid-delivery and its pending queue is in memory. To drain gracefully, stop producers, end intake, and wait for the worker to finish queued events before closing its scope. If an audit event must survive a crash, write a durable outbox record in the same transaction as the business change.
 
 ## The host matrix
 
@@ -332,8 +346,8 @@ The business code is the same in every row. What changes is who owns the runtime
 
 | Host | Who owns the runtime | When it is disposed | What cancels one unit of work |
 | --- | --- | --- | --- |
-| Node, Bun, or Deno server process | The platform `runMain`; the root scope is `Layer.launch(AppLive)` | SIGINT, SIGTERM, or the main Effect ending → scope close → exit code | The server adapter interrupts the request fiber when the client disconnects; scope close interrupts the rest |
-| Serverless or Web-standard handler | Module scope: `{ handler, ready, dispose }` from `HttpRouter.toWebHandler`; await `ready()` to fail fast on a build error | When the platform calls your shutdown hook — possibly never. Design so that losing the isolate loses nothing | `request.signal`, forwarded by the adapter |
+| Node, Bun, or Deno server process | The platform `runMain`; the root scope is `Layer.launch(AppLive)` | SIGINT, SIGTERM, or the main Effect ending → scope close → exit code | Adapter-specific: e.g. Node requests interruption on early response close |
+| Serverless or Web-standard handler | Module scope: `{ handler, ready, dispose }` from `HttpRouter.toWebHandler`; await `ready()` to fail fast on a build error | Stop admission and finish requests before `dispose()`. The platform may never invoke a shutdown hook | `request.signal` when the host aborts it; interruption still requires interruptible work |
 | Foreign framework callback | One `ManagedRuntime`, created at boot | The host's shutdown hook: stop admission → drain → `dispose()`, memoized | The `AbortSignal` you forward as `{ signal }` |
 | Browser page | `BrowserRuntime.runMain` for the app | A non-persisted `pagehide` interrupts the main fiber; completion of asynchronous cleanup is not guaranteed | Whatever signal or fiber handle the UI callback holds |
 | CLI | The platform `runMain` around `Command.run` | The command finishing, or Ctrl+C | Ctrl+C: interruption, or a typed `QuitError` inside a prompt |
@@ -346,7 +360,7 @@ Before choosing a serverless or edge row, get five answers from the platform: ar
 
 A lifetime claim is testable, and the oracle is always the same: **live state before close, terminal state after.** Build the graph in a scope the test owns, assert what is up, close the scope, then assert the order and that every acquisition has its release. Use a handshake (`Deferred`) wherever the test must know work is in flight, and `TestClock` wherever it must know a bound — a sleep proves neither.
 
-> **Example status — Runnable in Vitest:** all three are tracked runtime examples with `@effect/vitest`.
+> **Example status — Runnable in Vitest:** place these three examples in a test file using `@effect/vitest`.
 
 ```ts
 import { assert, it } from "@effect/vitest"
@@ -372,7 +386,7 @@ it.effect("releases in reverse order and leaks nothing", () =>
       Layer.provide(recorded(events, "exporter"))
     )
 
-    const scope = yield* Scope.make()
+    const scope = yield* Scope.fork(yield* Effect.scope)
     yield* Layer.buildWithScope(App, scope)
     // Live state BEFORE close: everything is up, nothing has been released.
     assert.deepStrictEqual(yield* Ref.get(events), ["+exporter", "+pool", "+listener"])
@@ -416,7 +430,7 @@ it.effect("drains for at most the bound, then interrupts survivors before the po
       })
     ).pipe(Layer.provide(recorded(events, "pool")))
 
-    const scope = yield* Scope.make()
+    const scope = yield* Scope.fork(yield* Effect.scope)
     yield* Layer.buildWithScope(Worker, scope)
     yield* Deferred.await(started) // a handshake, not a sleep
 
@@ -440,7 +454,7 @@ Recording resources are the cheapest of three fidelities, and each proves less t
 | Real adapters, test-owned scope | The port can be re-bound, the lock re-acquired, the pool rejects use after close | Signal handling, exit codes, packaging |
 | Built artifact in a subprocess | Readiness flips, SIGTERM drains, the exit code is `130`, bundled workers still load | Other operating systems — a POSIX signal test says nothing about Windows |
 
-Tests at every level own and close what they open and exit without force flags; a suite that needs `--forceExit` has found a leak.
+Tests at every level should own and close what they open. If the suite hangs, inspect open handles and blocked fibers before adding force-exit flags.
 
 ## Operational checklist
 

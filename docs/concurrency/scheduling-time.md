@@ -1,6 +1,6 @@
 # Scheduling & Time
 
-_Effect provides a composable time stack: typed duration values, a testable clock-aware date/time system, a cron parser, an effect-native PRNG, and `Schedule`, the algebraic policy engine powering retry and repeat._
+Use `Effect.retry` to react to a failure, `Effect.repeat` to poll after a success, and `Effect.schedule` to **wait before the first run**. All three take a [Schedule](#schedule). Use [Duration](#duration) for elapsed time, [DateTime](#datetime) for instants and calendar math, [Cron](#cron) for wall-clock rules and [Random](#random) for reproducible jitter.
 
 > **Official companions:** Effect's release-matched `ai-docs` corpus has executable [Schedule](https://github.com/Effect-TS/effect/tree/effect%404.2.1/ai-docs/src/06_schedule) and [DateTime](https://github.com/Effect-TS/effect/tree/effect%404.2.1/ai-docs/src/07_datetime) examples.
 
@@ -17,7 +17,7 @@ _Effect provides a composable time stack: typed duration values, a testable cloc
 ### Primitive constructors
 
 ```ts
-import { Schedule, Duration } from "effect"
+import { Schedule } from "effect"
 
 // Retry/repeat up to N additional times (after the initial attempt)
 const fiveTimes = Schedule.recurs(5)
@@ -61,31 +61,22 @@ const noDelayForever = Schedule.forever
 const echoStatus = Schedule.identity<"Pending" | "Approved" | "Rejected">()
 ```
 
-> **Warning:** A schedule with no stopping condition retries or repeats forever, and `Schedule.forever` does so in a hot loop. Every policy that reaches production needs a bound (`recurs`, `upTo`, `during`) and, for remote calls, a delay.
+**Choose the cadence by what happens when work runs late.** Suppose the first schedule step is at 0s, the next run starts at 10s, and it finishes at 23s. `spaced("10 seconds")` waits until 33s, `windowed("10 seconds")` waits until 30s, and `fixed("10 seconds")` runs immediately because the 20s tick was missed. None starts overlapping copies of the operation.
+
+> **Warning:** `Schedule.forever` adds no delay. Retrying a fast failure with it can create a hot loop. Bound retries and give long-lived pollers a cadence and a lifetime, such as an owning scope.
 
 ### Composing schedules
 
 `Schedule.max([...])` continues only while *all* schedules recur and waits for the slowest delay. `Schedule.min([...])` continues while *any* schedule recurs and waits for the fastest delay. `Schedule.concat` sequences one policy after another, and `Schedule.upTo` bounds an existing policy by elapsed duration, recurrence count, or both.
 
 ```ts
-import { Schedule, Schema } from "effect"
+import { Schedule } from "effect"
 
-class HrisUnavailable extends Schema.TaggedError<HrisUnavailable>()(
-  "HrisUnavailable",
-  { retryable: Schema.Boolean }
-) {}
-
-// === HRIS retry policy ===
-// Exponential backoff starting at 250 ms, each delay capped at 10 s via
-// min picks the shorter delay, jitter spreads callers after an outage,
-// and upTo hard-stops after 6 schedule recurrences.
+// Apply jitter before the cap, or a 10-second delay could grow to nearly 12.
 const hrisRetryPolicy = Schedule.min([
-  Schedule.exponential("250 millis"),
+  Schedule.exponential("250 millis").pipe(Schedule.jittered),
   Schedule.spaced("10 seconds")
-]).pipe(
-  Schedule.jittered,
-  Schedule.upTo({ times: 6 })
-)
+]).pipe(Schedule.upTo({ times: 7 }))
 
 // === Merit-cycle sync policy ===
 // Retry aggressively at first (3 quick attempts), then back off to a slow
@@ -96,11 +87,11 @@ const warmThenSteady = Schedule.exponential("100 millis").pipe(
 )
 ```
 
-`max` and `min` output the selected `Duration`, so add `Schedule.passthrough` later if the retry input must become the output.
+`max` and `min` output the selected `Duration`, so add `Schedule.passthrough` later if the retry input must become the output. **Put a count bound outside `min`**: `min([backoff, recurs(3)])` would pick the zero delay at first and then keep going with the backoff. It does not stop after three retries.
 
 `concatResult(first, second)` preserves which phase emitted an output: first-phase values are `Result.Failure`, second-phase values are `Result.Success`. Use it instead of `concat` when downstream logic must distinguish warm-up from steady state.
 
-`upTo({ times: n })` counts **schedule recurrences**, not the initial evaluation: a retry/repeat effect can therefore run up to `n + 1` times. Schedules may also fail—for example an effectful predicate or an invalid `Schedule.cron`—and `Effect.schedule` / `scheduleFrom` expose that schedule error alongside the wrapped effect's own error.
+`upTo({ times: n })` counts **recurrences**. A retry/repeat effect can therefore run up to `n + 1` times. `upTo({ duration })` and `during` compare elapsed time **at the step**, starting at the first step, inclusive of the limit. They do not shorten the chosen delay or cancel running work. For example, `spaced("10 seconds").pipe(Schedule.upTo({ duration: "5 seconds" }))` still admits a ten-second wait on the first failure. Put `Effect.timeout` **outside** `Effect.retry` to time out the entire operation, including the initial call and sleeps.
 
 Official guide: [Choosing and combining schedules](https://effect.website/docs/v4/scheduling/choosing-and-combining-schedules) (`upTo`, `while`, `modifyDelay`, `jittered`, `tap`, `max`, `min`, and `concat`).
 
@@ -119,13 +110,14 @@ class HrisError extends Schema.TaggedError<HrisError>()("HrisError", {
 
 // Only retry when the HRIS says the failure is transient (e.g. 503, not 404).
 const hrisRetry = Schedule.exponential("250 millis").pipe(
-  (backoff) => Schedule.min([backoff, Schedule.spaced("10 seconds")]),
   Schedule.jittered,
+  (backoff) => Schedule.min([backoff, Schedule.spaced("10 seconds")]),
   Schedule.setInputType<HrisError>(),
-  Schedule.while(({ input }) => input.retryable)
+  Schedule.while(({ input }) => input.retryable),
+  Schedule.upTo({ times: 7 })
 )
 
-// `tap` observes the complete metadata object without changing behavior.
+// Put tap after the filters so only admitted retries are logged.
 const instrumented = hrisRetry.pipe(
   Schedule.tap(({ duration, input }) =>
     Effect.logDebug(
@@ -136,21 +128,19 @@ const instrumented = hrisRetry.pipe(
 
 declare const fetchEmployee: (id: string) => Effect.Effect<{ name: string }, HrisError>
 
-const loadEmployee = fetchEmployee("emp-42").pipe(
-  Effect.retry(instrumented),
-  Effect.orDie
-)
+// A permanent failure or exhausted policy still leaves HrisError in E.
+const loadEmployee = fetchEmployee("emp-42").pipe(Effect.retry(instrumented))
 ```
 
-The complete schedule metadata is `{ input, output, duration, attempt, start, now, elapsed, elapsedSincePrevious }`. `tap`, `addDelay`, and `modifyDelay` callbacks all receive that same object, so instrumentation and adaptive delays can use attempt and elapsed-time context without reconstructing it.
+`tap`, `addDelay`, and `modifyDelay` receive `{ input, output, duration, attempt, start, now, elapsed, elapsedSincePrevious }`. Step attempts start at **1**. Inside the operation, `yield* Schedule.CurrentMetadata` instead describes the step that led to this run: attempt **0** on the initial `retry`/`repeat` run, then 1, 2, … . `Effect.schedule` starts at 1 because it steps first. The timestamps and elapsed fields are milliseconds measured **before** the sleep. A failing `tap` or predicate adds its own error to the runner's error channel.
 
-`addDelay` adds an effectfully computed duration to the policy's selected delay; `modifyDelay` replaces that delay. A provider's `Retry-After` value is therefore usually a `modifyDelay` lower bound:
+`addDelay` adds to the chosen wait; `modifyDelay` replaces it. Treat a parsed `Retry-After` as a **minimum**. If the provider wants two minutes but you permit at most one, stop and return the error rather than retry early:
 
 ```ts
 import { Duration, Effect, Schedule } from "effect"
 
 interface ProviderError {
-  readonly status: 429 | 500 | 503
+  readonly status: 400 | 429 | 500 | 503
   readonly retryAfter: Duration.Duration | undefined
 }
 
@@ -158,16 +148,14 @@ const providerRetry = Schedule.exponential("1 second").pipe(
   Schedule.setInputType<ProviderError>(),
   Schedule.modifyDelay(({ input, duration }) =>
     Effect.succeed(
-      Duration.min(
-        input.retryAfter === undefined
-          ? duration
-          : Duration.max(duration, input.retryAfter),
-        Duration.minutes(1)
-      )
+      input.retryAfter === undefined ? duration : Duration.max(duration, input.retryAfter)
     )
   ),
   Schedule.upTo({ times: 6 }),
-  Schedule.while(({ input }) => input.status === 429 || input.status >= 500)
+  Schedule.while(({ input, duration }) =>
+    (input.status === 429 || input.status >= 500) &&
+    Duration.isLessThanOrEqualTo(duration, Duration.minutes(1))
+  )
 )
 ```
 
@@ -200,7 +188,7 @@ const waitForMeritApproval = (cycleId: string) =>
   getMeritApprovalStatus(cycleId).pipe(Effect.repeat(pollUntilSettled))
 ```
 
-**`Effect.repeat` fails as soon as one run fails, and the caller loses the schedule context.** `Effect.repeatOrElse(effect, schedule, orElse)` hands the failure (the effect's or the schedule's) to a handler that must produce the schedule's output type, together with `Option<Schedule.Metadata>` for the previous step — `None` when the very first run failed. `Effect.retryOrElse(effect, policy, orElse)` is the failure-side twin: when the policy is exhausted, `orElse(lastError, scheduleOutput)` supplies a fallback instead of the last error.
+`Effect.repeatOrElse(effect, schedule, orElse)` handles a typed failure of the operation **or the schedule**. Its fallback returns the schedule's output type and receives the last successful step's metadata (`None` before any successful step). In contrast, `Effect.retryOrElse(effect, policy, orElse)` calls `orElse(lastError, scheduleOutput)` when the policy **completes**; a failure in the policy itself propagates rather than triggering that fallback.
 
 ```ts
 import { Effect, Option, Schedule } from "effect"
@@ -234,7 +222,7 @@ Official guide: [Using schedules](https://effect.website/docs/v4/scheduling/usin
 | `until` | Stop retrying once the error matches | Stop repeating once the value matches |
 | `times` | At most `n` retries after the first attempt | At most `n` repetitions after the first run |
 
-The object is sugar for `Schedule.passthrough(schedule ?? Schedule.forever)` filtered with `Schedule.while`, which explains the two surprises:
+The runner starts with `Schedule.passthrough(schedule ?? Schedule.forever)` and applies `while`, then the negation of `until`, then `times`. All applicable checks must allow another run.
 
 - **The result is the last value, not a schedule counter.** `Effect.repeat(poll, { until })` returns the value that satisfied `until`.
 - **Omitting `schedule` means zero delay.** `{ while: isTransient }` alone is an unbounded hot loop against a struggling dependency. Always pair a predicate with `schedule`, `times`, or both.
@@ -265,8 +253,7 @@ declare const getApprovalStatus: Effect.Effect<"Pending" | "Approved" | "Rejecte
 const hrisBackoff = Schedule.exponential("250 millis").pipe(Schedule.jittered)
 
 // Classification sits at the call site that knows what this operation can fail with.
-// `while` here is a plain predicate, not a type guard, so `times`/`schedule`
-// have no bearing on its type — they only bound the retry count and pacing.
+// The bound may stop a transient retry, so either error can still escape.
 const loadEmployee = (id: string) =>
   fetchEmployee(id).pipe(
     Effect.retry({
@@ -304,18 +291,18 @@ A third form avoids `Schedule.setInputType`: pass a builder, `Effect.retry(($) =
 A retry policy is a specification, so write it down before composing combinators, then [test its shape](#testing-a-policy).
 
 - **Classify first.** Which typed errors are transient? Defects and interruption are never retried; everything not named retryable must fail on the first attempt.
-- **Bound it.** Maximum recurrences *and* a total time budget (`upTo({ times, duration })`), inside the caller's timeout rather than multiplying it.
+- **Bound it.** Use `upTo({ times })` for the recurrence count and an outer `Effect.timeout` for the overall deadline. A timeout **inside** retry restarts on every attempt if its error is retryable.
 - **Pace it.** Backoff with a per-delay cap, plus `Schedule.jittered` in production so recovering callers do not synchronize.
 - **Retry the transient operation, not the whole use case.** Wrap the HRIS call, not the workflow that also wrote an audit row.
-- **Build the side effect inside the retried Effect.** `Effect.retry` re-runs an Effect description. `const pending = client.fetch(id)` followed by retrying `Effect.promise(() => pending)` replays one settled Promise; call the client inside `Effect.tryPromise` so every attempt starts fresh work.
+- **Build the side effect inside the retried Effect.** `Effect.tryPromise(() => pending)` observes the same Promise on every attempt. Use `Effect.tryPromise(() => client.fetch(id))` to start fresh work. `Effect.promise` turns rejection into a defect, which `retry` does not handle.
 - **Confirm idempotency** for anything that writes; retry gives at-least-once attempts.
 - **Decide what is observed:** a `Schedule.tap` log or metric per retry, and the final failure left in `E`.
 
-Interruption stops both the running attempt and the pending delay, so a retried effect needs no extra cancellation plumbing.
+Interruption cancels a pending delay and requests interruption of an active attempt. It cannot undo an external write or automatically cancel a foreign Promise. Pass the `AbortSignal` supplied by `Effect.tryPromise` to clients that support cancellation.
 
 ### Scheduled repeat via Schedule.cron
 
-`Schedule.cron` parses a standard 5-field (or 6-field with seconds) cron expression and builds a schedule sleeping until the next matching wall-clock time. Accepts an optional IANA timezone string and an optional `{ onDstOverlap }` policy (see [Cron](#cron)); a pre-parsed `Cron` value keeps its own policy. Without a timezone, the host's zone is used and its DST transitions are followed, so `"30 9 * * *"` keeps firing at 09:30 local time on both sides of a spring-forward or fall-back change; pass an explicit zone (`"UTC"` included) on servers whose local zone is not a deliberate choice. `Schedule.cron` is also the one part of `Schedule` that needs `Intl` at run time. DST transitions are handled correctly: `Cron.next` will not return a past occurrence or exhaust its search limit when the current time falls inside a repeated DST interval. A step that lands less than a nanosecond before a tick counts as being on that tick, so `Schedule.cron` (like `Schedule.fixed` and `Schedule.windowed` at their boundaries) waits for the following one instead of recurring again with a zero delay.
+`Schedule.cron` accepts a five-field expression (or six with seconds), a zone name or `DateTime.TimeZone`, and an optional `{ onDstOverlap }` policy (see [Cron](#cron)). A pre-parsed `Cron` keeps its own policy. The runner reads `Clock` to find the next tick. If the delay rounds to zero nanoseconds it chooses the following tick. Without an explicit zone it uses the host zone, **not** `DateTime.CurrentTimeZone`; named zones need runtime `Intl` data.
 
 ```ts
 import { Effect, Schedule } from "effect"
@@ -355,11 +342,11 @@ const progress = Effect.log("merit cycle still running").pipe(
 const program = Effect.raceFirst(runMeritCycle, progress)
 ```
 
-> **Warning:** Use `Effect.raceFirst` here, not `Effect.race`. `race` waits for the first *success*: if `runMeritCycle` fails while the repeater is still healthy, `race` keeps waiting on a side task that never finishes and the failure is never reported. Because `raceFirst` also settles on the side task's failure, make a fallible side task infallible first (`Effect.ignore`), or a lost heartbeat cancels the merit cycle.
+> **Warning:** `Effect.race` waits for the first *success*, so a failed main task can leave you waiting forever for the repeater. `raceFirst` observes the first completion, including heartbeat failure. If a lost heartbeat should not cancel the work, handle its typed error **before** repeating: `heartbeat.pipe(Effect.ignore, Effect.repeat(Schedule.fixed("5 seconds")))`. Ignoring failure **after** `repeat` would let the side task finish successfully and win the race.
 
 ### Inspecting a schedule
 
-A schedule is a step function from *(now, input)* to *(output, delay)*, and `Schedule.toStep` hands you that function. Feeding it timestamps and inputs by hand prints the exact delay sequence of a composed policy without running an effect or sleeping — the cheapest way to answer "does my capped backoff really plateau at two seconds and stop after five recurrences?". The step is a `Pull`: success is `[output, delay]`, and exhaustion arrives on the done channel, so close the loop with `Pull.catchDone` rather than an error handler.
+`Schedule.toStep` gives you a fresh stateful step function. Feed it timestamps and inputs to check the delay sequence without running the job or automatically sleeping. Each step is a `Pull`: success is `[output, delay]`, exhaustion is `Done` and failures propagate. Schedule effects such as logging still run.
 
 ```ts
 import { Duration, Effect, Pull, Schedule } from "effect"
@@ -373,9 +360,12 @@ const delays = Effect.gen(function*() {
   const step = yield* Schedule.toStep(policy)
   const millis: Array<number> = []
 
-  const loop: Effect.Effect<void> = step(0, undefined).pipe( // caller supplies `now` and the input
+  let now = 0
+  const loop: Effect.Effect<void> = Effect.suspend(() => step(now, undefined)).pipe(
     Effect.flatMap(([, delay]) => {
-      millis.push(Duration.toMillis(delay))
+      const wait = Duration.toMillis(delay)
+      millis.push(wait)
+      now += wait // Simulate an instantaneous operation between sleeps.
       return loop
     }),
     Pull.catchDone(() => Effect.void)
@@ -386,7 +376,7 @@ const delays = Effect.gen(function*() {
 })
 ```
 
-Keep `Schedule.jittered` out of such a trace, or pin it with `Random.withSeed`; jitter draws from the `Random` service.
+`Schedule.toStepWithSleep` and `toStepWithMetadata` instead read the clock and **sleep** for the computed delay before yielding the output or metadata. Keep `Schedule.jittered` out of an exact trace, or pin it with `Random.withSeed`.
 
 ### Testing a policy
 
@@ -411,7 +401,7 @@ The complete harness is in [Recipe: Typed Retry with TestClock](../recipes/retry
 | `once` | Recur immediately once, with no delay; outputs `void` |
 | `exponential(base)` | Exponential delay, 2× factor by default |
 | `fibonacci(one)` | Fibonacci delay growth: `one`, `one`, `2·one`, `3·one`, `5·one`, … |
-| `during(d)` | Stop after this much elapsed time; adds no delay |
+| `during(d)` | Allow steps through elapsed time `d` inclusive; adds no delay |
 | `forever` | Recur without end and without delay; outputs the recurrence count |
 | `identity<A>()` | Recur without end; output equals input |
 | `max([s1, s2])` | Continue while all recur; use the slowest delay |
@@ -420,7 +410,7 @@ The complete harness is in [Recipe: Typed Retry with TestClock](../recipes/retry
 | `jittered` | Multiply delay by 0.8–1.2 randomly |
 | `while(pred)` | Stop when predicate returns false |
 | `passthrough` | Output the input instead of policy output |
-| `upTo({ duration, times })` | Bound elapsed time and/or recurrences |
+| `upTo({ duration, times })` | Check elapsed time and/or recurrence count at each step, not a timeout |
 | `addDelay(f)` | Add an effectful metadata-derived delay |
 | `modifyDelay(f)` | Replace the selected delay effectfully |
 | `tap(({ input, output, duration, ... }))` | Observe full step metadata |
@@ -432,7 +422,7 @@ The complete harness is in [Recipe: Typed Retry with TestClock](../recipes/retry
 | `Effect.retry(effect, policy)` | Immediately | Each typed error | The first success; the last error if the policy stops |
 | `Effect.repeat(effect, schedule)` | Immediately | Each success value | The schedule's final output (the last value, for the options form) |
 | `Effect.schedule(effect, schedule)` | After the schedule's first delay | `undefined`, then each success value | The schedule's final output |
-| `Effect.retryOrElse` / `Effect.repeatOrElse` | As `retry` / `repeat` | As above | `retryOrElse`: the fallback once the policy is exhausted; `repeatOrElse`: the fallback once a run fails |
+| `Effect.retryOrElse` / `Effect.repeatOrElse` | As `retry` / `repeat` | As above | `retryOrElse`: fallback on exhaustion; `repeatOrElse`: fallback on typed operation or schedule failure |
 
 **Reach for it when** you need to retry failed API calls with backoff, poll a workflow for a terminal state, run background jobs on a cron cadence, or express any policy combining timing, attempt count, and error classification.
 
@@ -503,6 +493,8 @@ Duration.fromIso("P1M")                   // Option.none() — months have no fi
 
 `Duration.fromInput` and `fromInputUnsafe` accept the full `Duration.Input` union: a `number` is **milliseconds**, a `bigint` is **nanoseconds**, a string is `"<n> <unit>"` (`nanos` through `weeks`, singular or plural) or `"Infinity"` / `"-Infinity"`, a `[seconds, nanos]` tuple is high-resolution time, and an object such as `{ minutes: 1, seconds: 30 }` adds its fields. `Schema.DurationFromString` decodes **strings only**; `Config.Duration` parses text from its provider. Their string grammars agree, not their full accepted input domains.
 
+**Parsing is not validation of a timeout.** Numeric `NaN` becomes zero, and negative or infinite durations can parse successfully. For a finite positive delay check `Duration.isFinite(d) && Duration.isPositive(d)` and enforce your own upper bound before handing it to a native timer.
+
 ```ts
 import { Config, Duration, Effect, Option, Schema } from "effect"
 
@@ -524,6 +516,9 @@ const cacheTtl = Option.getOrElse(
 
 const program = Effect.gen(function*() {
   const timeout = yield* hrisTimeout
+  if (!Duration.isPositive(timeout) || Duration.isGreaterThan(timeout, Duration.minutes(1))) {
+    return yield* Effect.fail("HRIS_TIMEOUT must be positive and at most one minute")
+  }
   // Combine spans with Duration arithmetic, not + and *.
   const budget = Duration.sum(Duration.times(timeout, 3), Duration.seconds(1))
 
@@ -536,7 +531,7 @@ const program = Effect.gen(function*() {
 ```
 
 - **`Duration.infinity` has no nanosecond value**: `Duration.toNanos` returns `Option.none()` for it, while `Duration.toNanosUnsafe` throws. Use the `Option` form whenever a configurable TTL or timeout may be infinite.
-- **Pick the codec by the precision and range you promise.** `Schema.DurationFromMillis` encodes through a JavaScript `number`, so nanosecond-precision durations beyond 2^53 ns do not survive a round trip. `Schema.DurationFromNanos` (a `bigint` carrier) is exact but rejects an infinite duration when encoding. `Schema.DurationFromString` is exact and carries `"Infinity"`.
+- **Pick the codec by the precision and range you promise.** `Schema.DurationFromMillis` encodes through a JavaScript `number` and can lose nanoseconds. `Schema.DurationFromNanos` uses an exact `bigint` but cannot encode infinity. `Schema.DurationFromString` carries `"Infinity"` and exact nanosecond strings, but is not a universal round trip: `Duration.millis(1e25)` encodes as `"1e+25 millis"`, which the decimal parser rejects.
 - **Large finite integer milliseconds convert through `bigint` before scaling to nanoseconds.** This avoids overflow in `millis * 1_000_000` and preserves the represented integer's precision; it cannot recover precision already lost in an input JavaScript number. Equal millisecond and nanosecond representations compare and hash equally even at very large magnitudes.
 - **Fractional scaling rounds to the nearest nanosecond, ties away from zero.** `Duration.times(Duration.nanos(3n), 0.5)` is `2n` nanoseconds; negative ties round away from zero too. Non-finite scaling and overflowing nanosecond input totals are normalized through Duration's infinity/zero handling rather than throwing during `BigInt` conversion.
 
@@ -550,7 +545,7 @@ Official guide: [Duration](https://effect.website/docs/v4/data-types/duration).
 
 `effect/DateTime` — stable
 
-**What it is.** `DateTime` is Effect's Clock-aware, timezone-capable replacement for the native `Date` type. Two flavors: `DateTime.Utc` (a pure millisecond instant) and `DateTime.Zoned` (an instant pinned to an IANA timezone with rendered local time). Covers parsing, current time, arithmetic, and formatting.
+**What it is.** `DateTime.Utc` represents an instant. `DateTime.Zoned` adds either a named zone with its time-zone rules or a fixed offset. The same UTC instant can be Monday for payroll in London and Sunday for an employee in Los Angeles.
 
 **Mental model.** An instant is always stored as UTC epoch milliseconds. A `Zoned` value wraps that instant with a timezone tag so calendar-math (add 1 month, start of week) respects DST transitions. Attaching a zone does not change the underlying timestamp — it changes the lens through which it is read.
 
@@ -581,7 +576,9 @@ function vestedShares(grant: EquityGrant, asOf: DateTime.Utc): number {
   const grantParts = DateTime.toParts(grant.grantDate)
   const asOfParts = DateTime.toParts(asOf)
   let monthsVested = (asOfParts.year - grantParts.year) * 12 + asOfParts.month - grantParts.month
-  if (asOfParts.day < grantParts.day) monthsVested -= 1
+  // Compare the actual anniversary, including time of day and month-end clamping.
+  const anniversary = DateTime.add(grant.grantDate, { months: monthsVested })
+  if (DateTime.isLessThan(asOf, anniversary)) monthsVested -= 1
   const fraction = Math.min(monthsVested / 48, 1)
   return Math.floor(grant.shares * fraction)
 }
@@ -625,9 +622,11 @@ DateTime.toEpochSeconds(fromSeconds) // 1_718_460_600
 const grantDate = DateTime.makeUnsafe("2023-01-15T00:00:00Z")
 ```
 
-`DateTime.Input` is an existing `DateTime`, a JavaScript `Date`, epoch milliseconds, a partial parts object such as `{ year: 2026, month: 4 }` (missing parts default to the start of the period, in UTC), or a string.
+`DateTime.DateTime.Input` accepts an existing `DateTime`, JavaScript `Date`, epoch milliseconds, `{ epochMilliseconds }` with an optional `timeZoneId`, a string, or partial parts such as `{ year: 2026, month: 4 }` applied to the Unix epoch in UTC. `make` preserves an existing `Zoned` value; use `makeZoned` to read a `timeZoneId` from an object.
 
-> **Warning:** **A zone-less string and a zone-less `Date` do not mean the same thing.** `DateTime.make("2026-01-01 04:00:00")` treats the text as UTC and yields `04:00Z` — as does every string without a zone designator, including loose forms such as `"2024-1-15"`, `"Jan 15 2024 10:00"`, or the 12-hour `"1/15/2024 10:00 PM"`, which JavaScript's `Date` would read as host local time. A trailing `Z`, offset, `GMT`/`UT`/`UTC`, or US abbreviation such as `PDT` (optionally followed by a parenthesized comment) is honored instead. `DateTime.make(new Date("2026-01-01 04:00:00"))` inherits JavaScript's rule that a zone-less date-time string is *host local time*, so the same text becomes `03:00Z` on a machine running at UTC+1 — and a different instant on every other machine. Pass strings, not pre-built `Date` objects, and when the text is a wall-clock reading in a known zone, use [`makeZoned` with `adjustForTimeZone`](#constructing-zoned-values-from-wall-clock-input). `DateTime.fromDateUnsafe` throws on an invalid `Date`.
+> **Warning:** `DateTime.make("2026-01-01T04:00:00")` interprets zone-less text as UTC (`04:00Z`). `DateTime.make(new Date("2026-01-01T04:00:00"))` receives an instant JavaScript already interpreted in the host zone (`03:00Z` on a UTC+1 host). Prefer ISO text with `Z` or an offset; for wall-clock input use [`makeZoned` with `adjustForTimeZone`](#constructing-zoned-values-from-wall-clock-input). `DateTime.fromDateUnsafe` throws on an invalid `Date`.
+
+`make` returns `None` for an unparseable value, **not** every invalid calendar date. JavaScript can normalize `"2026-02-30"` to March 2, and support for loose text such as `"Jan 15 2024 10:00"` varies by runtime. For a strict `YYYY-MM-DD` field, validate the shape and compare `formatIsoDateUtc` of the parsed result with the input.
 
 ### Time zones (IANA)
 
@@ -689,13 +688,13 @@ const fixedOffset = DateTime.setZoneOffset(reviewOpens, 5.5 * 60 * 60 * 1000)
 
 `DateTime.zoneToString(zone)` renders the id or offset back to text.
 
-**A named zone keeps the identifier you supplied.** `TimeZone.Named.id` is the input id, aliases included: `"Europe/Kyiv"`, `"Etc/UTC"`, and `"US/Eastern"` stay as written even where `Intl` resolves them to `"Europe/Kiev"`, `"UTC"`, or `"America/New_York"`. `Intl` only fixes the casing when its resolved id differs from the input in case alone, so `"europe/london"` becomes `"Europe/London"` while `"europe/kyiv"` stays lowercase. `zoneToString`, the bracket in `formatIsoZoned`, and the Schema string and JSON encodings all write that `id`, but `Equal` and `Hash` use `Intl`'s resolved id — so `Europe/Kyiv` and `Europe/Kiev` are equal zones that serialize differently. Normalize ids at the boundary (validate against your own canonical list) when stored or compared text must be stable.
+**A named zone keeps the identifier you supplied**, including aliases such as `"US/Eastern"`. When the `Intl` resolved id differs only in case, Effect adopts that casing. `zoneToString`, the bracket in `formatIsoZoned`, and the Schema string and JSON encodings use the resulting `id`, but `Equal` and `Hash` use the resolved id. On a host where two aliases resolve to the same id, equal zones can serialize differently. Normalize against your own canonical list when stored text must be stable.
 
 ### Constructing zoned values from wall-clock input
 
 `setZone*` attaches a zone to an instant that is already correct. The other common case is the reverse: the input is a **local wall-clock reading** — "the merit cycle closes at 09:00 in New York" — and the instant is what you need to compute.
 
-**By default `DateTime.makeZoned` reads its input as UTC and merely attaches the zone; `adjustForTimeZone: true` interprets the input as local time in that zone**, which produces a different instant:
+**For zone-less text `DateTime.makeZoned` defaults to UTC interpretation and then attaches the requested zone.** `adjustForTimeZone: true` interprets those fields as local time in that zone instead. Omitting `timeZone` on an ordinary timestamp captures the host's **fixed offset at that instant**, not its DST rules. For a local calendar pass `DateTime.zoneMakeLocal()` explicitly.
 
 ```ts
 import { DateTime, Option } from "effect"
@@ -787,7 +786,7 @@ const local     = DateTime.layerCurrentZoneLocal
 const fromValue = DateTime.layerCurrentZone(DateTime.zoneMakeNamedUnsafe("Europe/Rome"))
 ```
 
-A Layer fixes the zone for the whole application. For a per-request or per-employee zone, scope `CurrentTimeZone` to one effect with `DateTime.withCurrentZone(zone)`, `withCurrentZoneNamed(id)`, `withCurrentZoneOffset(millis)`, or `withCurrentZoneLocal`. `withCurrentZoneNamed` adds `IllegalArgumentError` to the effect's error channel for an unknown id, whereas `layerCurrentZoneNamed` fails when the Layer is built. `DateTime.setZoneCurrent(dateTime)` re-zones an existing value using the service.
+`DateTime.nowInCurrentZone` and `DateTime.setZoneCurrent(dateTime)` require `DateTime.CurrentTimeZone`. Unlike `Clock`, it has no default. A Layer supplies it only to the program you provide it to. For a per-request zone use `DateTime.withCurrentZone(zone)`, `withCurrentZoneNamed(id)`, `withCurrentZoneOffset(millis)`, or `withCurrentZoneLocal`. An unknown id adds `IllegalArgumentError` to the effect's error channel for `withCurrentZoneNamed`, or fails the Layer build for `layerCurrentZoneNamed`.
 
 ```ts
 import { DateTime, Effect } from "effect"
@@ -810,8 +809,8 @@ Picking the wrong formatter silently changes what a database column or API consu
 | `DateTime.formatIsoOffset` | The value's zone | `2026-03-02T09:00:00.000-05:00` |
 | `DateTime.formatIsoZoned` | The value's zone | `2026-03-02T09:00:00.000-05:00[America/New_York]` — the form `makeZonedFromString` parses |
 | `DateTime.formatIsoDate` / `formatIsoDateUtc` | The value's zone / UTC | `2026-03-02` — the two differ near midnight |
-| `DateTime.format(dt, options)` | The value's zone | `Intl.DateTimeFormat` output, e.g. `Mar 2, 2026, 9:00 AM` |
-| `DateTime.formatUtc` / `formatLocal` | UTC / the host's zone | As `format`, with the zone forced |
+| `DateTime.format(dt, options)` | The value's zone unless `options.timeZone` overrides it | `Intl.DateTimeFormat` output, e.g. `Mar 2, 2026, 9:00 AM` |
+| `DateTime.formatUtc` / `formatLocal` | Forced UTC / host zone by default | `formatLocal` honors an explicit `timeZone` |
 | `DateTime.formatIntl(dt, formatter)` | The formatter's | Bring your own `Intl.DateTimeFormat` |
 
 **Persist `formatIso` (an instant) or `formatIsoZoned` (an instant plus the place it was meant for); keep `format*` with `Intl` options for display only.**
@@ -826,19 +825,19 @@ Official guide: [DateTime](https://effect.website/docs/v4/data-types/datetime) (
 
 `effect/Cron` — stable
 
-**What it is.** A pure cron expression parser and evaluator. Parses a standard 5-field (or 6-field with seconds) cron string into a typed `Cron` value queryable for next/previous run times, instant matching, or an infinite sequence of future fire times. Also backs `Schedule.cron`. A `Cron` without a timezone is evaluated in the host's zone, and `Cron.next` / `Cron.prev` follow that zone's DST transitions.
+**What it is.** A parser and evaluator for five-field expressions (or six with seconds). `Cron.next` and `Cron.prev` find occurrences strictly after or before the starting instant. Without a zone on the `Cron` they use a zoned input's zone, otherwise the host zone, following DST. For `Cron.sequence` put the zone on the `Cron` itself: after the first step its input is a plain `Date`.
 
-**Mental model.** A `Cron` is six `Set<number>` values — one per field (seconds, minutes, hours, days, months, weekdays) — plus an optional timezone. Matching is O(1) set lookups; computing the next occurrence walks forward in time field by field.
+**Pass the starting time explicitly in tests.** Omitting it in `next`, `prev` or `sequence` uses `new Date()` and bypasses `TestClock`. Inside an Effect use `Cron.next(rule, yield* DateTime.now)` or drive the job with `Schedule.cron`.
 
 ```ts
 import { Cron, Result, DateTime } from "effect"
 
-// parse() returns Result<Cron, CronParseError> — never throws
-const everyHour = Result.getOrThrow(Cron.parse("0 * * * *"))
+// Keep the Result when parsing a user's expression.
+const everyHour: Result.Result<Cron.Cron, Cron.CronParseError> = Cron.parse("0 * * * *")
 
 // parseUnsafe for hardcoded, known-valid expressions
 // Nightly payroll run at 01:00 UTC (6-field form with seconds)
-const nightly = Cron.parseUnsafe("0 0 1 * * *")
+const nightly = Cron.parseUnsafe("0 0 1 * * *", "UTC")
 
 // Quarterly merit-cycle kickoff: 08:00 on 1 Jan, 1 Apr, 1 Jul, 1 Oct (NY time)
 const quarterlyMerit = Cron.parseUnsafe("0 8 1 1,4,7,10 *", "America/New_York")
@@ -852,7 +851,7 @@ const nextPayroll: Date = Cron.next(nightly, new Date("2026-06-20T00:00:00Z"))
 // → Sat Jun 20 2026 01:00:00 UTC
 
 // Enumerate the next 3 nightly payroll runs
-const seq = Cron.sequence(nightly)
+const seq = Cron.sequence(nightly, "2026-06-20T00:00:00Z")
 const next3 = [seq.next().value, seq.next().value, seq.next().value]
 
 // Serialize for a config editor. A sole zero-seconds field is omitted by default.
@@ -864,7 +863,7 @@ Cron.format(nightly, { includeSeconds: true })        // "0 0 1 * * *"
 
 ### Repeated local times when clocks fall back
 
-When a zone's clocks fall back, an hour of local time happens twice. `Cron.parse`, `Cron.parseUnsafe`, `Cron.make`, and `Schedule.cron` take `{ onDstOverlap }` to choose which occurrences count: `"earlier"` (the default) keeps the first, `"later"` the second, and `"both"` both, in chronological order. Zones without repeated times (UTC, fixed offsets) behave the same under every policy. The policy does not govern times *skipped* when clocks spring forward: a matching time inside that gap resolves to the instant after it.
+`Cron.parse`, `Cron.parseUnsafe`, `Cron.make`, and `Schedule.cron` take `{ onDstOverlap }` to choose which occurrences to schedule: `"earlier"` (default) keeps the first, `"later"` the second, and `"both"` both, in chronological order going forward. This does not govern spring-forward gaps: Berlin's missing 02:30 on 29 March 2026 resolves to 03:30 local time, not 03:00.
 
 ```ts
 import { Cron } from "effect"
@@ -879,7 +878,7 @@ Cron.next(later, "2026-10-24T12:00:00Z")   // 2026-10-25T01:30:00.000Z
 Cron.next(both, "2026-10-25T00:30:00Z")    // 2026-10-25T01:30:00.000Z — the second occurrence also fires
 ```
 
-Pick `"earlier"` or `"later"` for a job that must run once a day, and `"both"` for an hourly sampler that must not lose an hour of local time.
+**`Cron.match` checks calendar fields, not the overlap policy.** It returns `true` for *both* 02:30 instants even with `earlier`. Use `next`, `prev` or `sequence` to preview scheduled occurrences. Choose `"both"` for a sampler that needs the repeated hour too.
 
 ### Building a Cron from structured fields
 
@@ -910,7 +909,7 @@ Cron.prev(secondWeek, new Date("2026-06-01T00:00:00Z")) // 2026-05-14T02:00:00.0
 import { Effect, Schedule } from "effect"
 
 // Schedule.cron wraps Cron.parse internally and emits CronParseError if invalid.
-// Prefer parseUnsafe for literals you control.
+// If the first run must not happen on a bad expression, step the schedule first.
 const payrollCron = Schedule.cron("0 1 * * *", "UTC")  // 01:00 UTC every night
 
 declare const runPayrollBatch: Effect.Effect<void>
@@ -932,9 +931,7 @@ Official guide: [Scheduling work with cron](https://effect.website/docs/v4/sched
 
 `effect/Random` — stable
 
-**What it is.** Effect-native pseudo-random number generation. Every `Random.*` function returns an `Effect` reading from a `Context.Reference` holding the PRNG service. Because that service can be locally replaced rather than relying on a process-global generator, it is **seedable** and **reproducible** — test suites can pin the seed and get deterministic runs.
-
-**Mental model.** `Math.random()` is a black box mutating hidden global state. `Random.next` is an effect reading from an injectable, swappable PRNG. Swap the reference with `Random.withSeed("my-seed")` and you get the same sequence every run.
+`Random.next` reads a defaulted `Context.Reference` backed by `Math.random()`. `Random.withSeed("my-seed")` replaces the generator for one Effect without changing the process global. Pin the seed **and the draw order** for a reproducible simulation.
 
 ```ts
 import { Effect, Random } from "effect"
@@ -965,6 +962,8 @@ const program = Effect.gen(function*() {
 })
 ```
 
+`Random.nextIntBetween` rounds the lower bound up and the upper bound down. Supply a nonempty range; it does not validate the bounds. `Random.choice` snapshots the iterable when called. An empty collection fails with `Cause.NoSuchElementError`; a statically nonempty tuple like the one above removes that error from `E`.
+
 ### Deterministic testing
 
 ```ts
@@ -991,29 +990,20 @@ Each evaluation of an effect wrapped with `Random.withSeed` restarts the sequenc
 
 ### Jitter without coupling to Math.random
 
-`Schedule.jittered` internally uses the `Random` reference, so it is also seedable in tests. Retry delays with jitter are fully deterministic under a fixed seed.
+`Schedule.jittered` reads the `Random` reference. Wrap the **whole retry or repeat** in `withSeed`, not just the operation: the schedule draws after a run finishes. This pins the chosen delays, not actual wall-clock wake-up times.
 
 ```ts
-import { Effect, Random, Schedule, Schema } from "effect"
+import { Effect, Random, Schedule } from "effect"
 
-class HrisError extends Schema.TaggedError<HrisError>()("HrisError", {
-  status: Schema.Int.check(Schema.isBetween({ minimum: 100, maximum: 599 })),
-  retryable: Schema.Boolean
-}) {}
-
-// Load-test: simulate concurrent compensation-plan API calls with random
-// employee IDs and staggered delays, reproducibly.
+// One client: sample 100 employees sequentially with a jittered gap.
 const compPlanLoadTest = Effect.gen(function*() {
-  // Random employee ID in a realistic range
-  const empId  = yield* Random.nextIntBetween(10000, 99999)
-  // Random startup delay so not all fibers hammer the API at t=0
-  const jitter = yield* Random.nextBetween(0, 50)
-  yield* Effect.sleep(`${jitter} millis`)
+  const empId = yield* Random.nextIntBetween(10000, 99999)
   yield* Effect.log(`Querying comp plan for employee ${empId}`)
 }).pipe(
-  // Run 100 times total with a 10 ms gap between completions.
-  Effect.repeat(Schedule.spaced("10 millis").pipe(Schedule.upTo({ times: 99 }))),
-  // Seed the PRNG so the load test is fully reproducible in CI
+  Effect.repeat(Schedule.spaced("10 millis").pipe(
+    Schedule.upTo({ times: 99 }),
+    Schedule.jittered
+  )),
   Random.withSeed("comp-load-test-v1")
 )
 ```

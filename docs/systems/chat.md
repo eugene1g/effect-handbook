@@ -1,6 +1,6 @@
 # Chat Bots
 
-`effect/chat` builds chat bots on Effect. You write a bot once against a small core: a `ChatHandler` receives inbound `ChatEvent`s (messages, reactions, stop requests), the `Chat` service posts, edits, reads history, and starts threads at a `ChatThread` address, and `ChatInteraction` turns typed buttons, selects, modals, and slash commands into handlers with private (`ephemeral`) and deferred replies. `ChatMarkdown` splits long Markdown at block boundaries and streams model output into a message without cutting a grapheme cluster or a code fence in half. Platform adapters register themselves in the `Chat` router: `@effect/chat-slack`, `@effect/chat-discord`, `@effect/chat-teams`, `@effect/chat-telegram`, and `@effect/chat-whatsapp`. `ChatTest` runs the whole stack in memory and ships the conformance suite every adapter must pass.
+`effect/chat` separates **accepting events** (`ChatHandler`), **answering interactions** (`ChatInteraction`) and **sending messages** (`Chat` at a `ChatThread` address). Use `ChatMarkdown` for splitting and streamed replies. Slack, Discord, Teams, Telegram and WhatsApp share a router, not a delivery guarantee or feature set. Check the [adapter table](#platform-adapters) before choosing a transport. `ChatTest` provides a fake adapter and conformance checks.
 
 Every module in the family is `@stability unstable`.
 
@@ -12,7 +12,7 @@ Every module in the family is `@stability unstable`.
 | Post, edit, delete, read history, open a thread | `Chat.Chat`, addressed by `ChatThread` |
 | Buttons, selects, modals, slash commands | `ChatInteraction` definitions, `group(...).toLayer`, `ChatInteraction.layer` |
 | Answer a command privately, or later | `ChatInteraction.respond` / `ChatInteraction.defer` + `Chat.followUp` |
-| Post Markdown of any length, or stream LLM deltas | `ChatMarkdown.post` / `ChatMarkdown.stream` |
+| Split long Markdown or stream LLM deltas | `ChatMarkdown.post` / `ChatMarkdown.stream` (default 5 parts) |
 | Recover from a platform failure | `ChatError` reasons and their `retry` value |
 | Know what a platform can do before calling it | `Chat.descriptor(platform)` — `ChatAdapter.Descriptor` |
 | Test a bot without a platform, or certify an adapter | `ChatTest.layer`, `ChatTest.conformance` |
@@ -20,7 +20,7 @@ Every module in the family is `@stability unstable`.
 
 ## A bot end to end
 
-A handler that answers a mention with a button, a typed handler for the click, and the Slack adapter mounted on an HTTP server. Swapping platforms changes only the adapter layers; the handlers stay the same.
+This Slack bot answers a mention with a button and edits the message on click. It demonstrates routing, not deployment authorization. A decoded button value says what was clicked, not who may approve it. Verify the actor, current state and operation id in application code before a real deployment.
 
 ```ts
 import { createServer } from "node:http"
@@ -45,12 +45,12 @@ const Bot = ChatHandler.layer(Effect.fnUntraced(
       actions: [Approve.of({ version: "v1.4.2" })]
     })
   },
-  // Refuse only what a redelivery can fix; the platform then sends the event again.
+  // On Slack's event route a refusal asks for redelivery.
   Effect.catchTag("ChatError", (error) =>
     error.retry === "retry" ? Effect.fail(new ChatHandler.NotAccepted()) : Effect.logWarning("reply failed", error))
 ))
 
-// Clicks answer by return value, within the platform's 3 seconds, and have no error channel.
+// Clicks answer by return value within the adapter's deadline.
 const Interactions = ChatInteraction.group(Approve).toLayer({
   approve: (click) =>
     Effect.gen(function*() {
@@ -93,12 +93,12 @@ export const Main = Slack.pipe(
 The wiring rules:
 
 - **`Chat.layer` is the base.** It provides the `Chat` router and an empty `ChatAdapter.Registry`; every adapter layer registers into that registry, and a platform you do not want is a layer left out. Several adapters can share one router; `Chat` routes each call by `thread.platform` and fails with reason `NoAdapter` for an unregistered platform.
-- **Two services, two jobs.** `ChatHandler` receives `ChatEvent`s, which are at-least-once and must be accepted quickly. `ChatInteraction.Handler` receives clicks, submits, and commands, which need an answer inside the platform's 3 seconds and so answer by return value. A bot with no interactive elements needs no `ChatInteraction` layer.
-- **Do slow work after accepting.** An adapter answers the platform only after `handle` returns, and Slack answers `503` (so Slack redelivers) past a 2.5 second deadline. Forking the work and returning loses it on a crash, so hand anything slow — a model call — to a durable queue or worker and accept the event.
+- **Two services, two jobs.** `ChatHandler` accepts events or refuses them with `NotAccepted`; the transport decides whether to redeliver. `ChatInteraction.Handler` answers clicks, submissions and commands by return value under an adapter-specific deadline. Leave out the interaction layer if you do not need it.
+- **Do slow work after accepting.** Slack's Events API route returns `503` on refusal or after 2.5 seconds by default. An inline post like the one above may land before a timeout and be repeated on redelivery. In production, atomically claim the event and enqueue the work before returning success. Forking and returning loses work on a crash. Slack does not retry interactions like events.
 
 ## An LLM-backed bot
 
-Keep conversation memory in an `effect/ai` `Chat` per thread and stream the model's text deltas into the chat thread. `ChatMarkdown.stream` uses the platform's native stream when there is one (Slack, given a `recipient`), and otherwise posts and then edits at the adapter's write interval.
+Run the worker serially per conversation, including the session lookup. This example assumes a single tenant and that every participant may see the same history. A channel address may be shared by many users; partition the session key by tenant, audience and thread as needed. For Slack native streaming the destination must be a **thread** and you need a recipient. Otherwise expect edits or, without edit support, one post per completed part.
 
 ```ts
 import { Effect, Stream } from "effect"
@@ -115,11 +115,15 @@ export const answerInThread = Effect.fnUntraced(function*(event: ChatEvent.Messa
     Stream.map((part) => part.delta)
   )
   const result = yield* ChatMarkdown.stream(event.thread, deltas, { recipient: event.message.author.id })
-  return result.parts.map((part) => part.messageId)
+  return { messageIds: result.parts.map((part) => part.messageId), stopped: result.stopped }
 })
 ```
 
-The effect needs `AiChat.Persistence` (`AiChat.layerPersisted({ storeId })`), a `LanguageModel`, and `Chat.Chat` plus `ChatAdapter.Registry` from `Chat.layer`. It fails with a `ChatMarkdownError<AiError>` that says which text the platform confirmed, which is uncertain, and which was never sent. A user's stop click (Slack's stop button) arrives as a `StopRequested` event; end the delta stream with `Stream.interruptWhen` or `Stream.haltWhen` so a `Result` with `stopped: true` still comes back.
+Provide `AiChat.Persistence` (`AiChat.layerPersisted({ storeId })` over persistence), a `LanguageModel`, and `Chat.Chat` plus `ChatAdapter.Registry` from `Chat.layer`. Failure and completion are separate at each boundary:
+
+- `getOrCreate` has its own `PersistenceError | AiError` channel before anything is sent. Separate loads of the same key do not share a generation lock.
+- `ChatMarkdownError<AiError>` distinguishes upstream failure from a platform or overflow failure and records confirmed and uncertain text. A successful post does not prove a complete model answer: the filter drops `error` parts and the `finish` part carrying usage. Observe those **before** filtering. [AI Chat](ai-language-models#chat) can auto-save partial output even on interruption; use your own transcript for complete-only history.
+- A `StopRequested` event does not itself cancel a worker. Signal the matching worker and end its deltas with `Stream.interruptWhen` or `Stream.haltWhen` to get a `Result`. Track that signal separately: `stopped: true` reports a native stop, not every upstream termination. Interrupting the entire effect instead leaves only ids captured by `onPart`.
 
 ## Chat
 
@@ -129,14 +133,14 @@ The routed outbound service. `Chat.Chat` has the same ops as every adapter — `
 
 `getUser(platform, id, { in })` takes the platform first because a bare user id names none; `followUp` is routed by the deferred command's thread.
 
-- **`post` never splits.** Markdown must fit `limits.messageLength` in the adapter's own unit, or the call fails `TooLarge` before reaching the platform; use [`ChatMarkdown.post`](#chatmarkdown) for text of any length.
-- **Nobody is notified by default.** Mentions in posted Markdown do not ping, and link previews are off; each adapter's scoped `withPostOptions` opts in (`SlackChat.withPostOptions({ notify: { users: [...] } })`, `DiscordChat.withPostOptions(...)`). Command answers and follow-ups never mention anyone.
+- **`post` never splits.** Markdown must fit `limits.messageLength` in the adapter's own unit, or the call fails `TooLarge`; use [`ChatMarkdown.post`](#chatmarkdown) for multipart text.
+- **Posts suppress mention notifications and link previews by default.** Where supported, opt in with scoped adapter options such as `SlackChat.withPostOptions({ notify: { users: [...] } })`. Do not generalize the preview rule to edits or native streams. Command answers and follow-ups never mention anyone.
 - **`edit` replaces the whole message**, so an edit without `actions` removes the message's buttons.
-- **`history` is a lazy stream**: `{ direction: "backward" }` newest first, `"forward"` oldest first, `from` exclusive. A thread's oldest message is its opener, which is addressed to the parent channel.
+- **`history` is a lazy stream**: `{ direction: "backward" }` newest first, `"forward"` oldest first, `from` exclusive. When present, the oldest message is the opener, addressed to the parent. Use `opener` to read it without paging; a deleted or non-message root can give `None`.
 - **`startThread(channel, messageId)` is get-or-create**: the only way from a message to the thread under it.
 - **`download(thread, attachment, { maxBytes })` streams** and fails `TooLarge` as soon as more than `maxBytes` arrive. Attachments never carry a URL.
 - **Every op exists everywhere.** A platform without the capability fails with reason `Unsupported` naming it; read `descriptor(platform)` first to branch without a failed call.
-- **Retries.** Adapters retry `retry` failures up to three times (the platform's `retryAfter`, otherwise exponential from 500 ms) and never retry `uncertain` ones. `Chat.withoutRetries(effect)` makes every adapter call inside it a single attempt; its name is provisional.
+- **Retries.** `ChatAdapter.retrySafe` retries `retry` failures up to three times (`retryAfter`, otherwise exponential from 500 ms), never `uncertain` ones. `Chat.withoutRetries(effect)` disables this policy. `followUp` is not retried; multipart and native-stream recovery have separate rules.
 - Each call runs in a `Chat.<op>` span with `chat.platform` and `chat.op` attributes, and on failure `chat.error.reason` and `chat.error.retry`.
 
 ```ts
@@ -164,7 +168,7 @@ export const summarizeLastTen = (thread: ChatThread.ChatThread) =>
 
 The address of a channel, thread, or direct conversation: `{ platform, id }`, where `id` is opaque to the core and owned by the adapter (Slack `{team}/{channel}` or `{team}/{channel}/{threadTs}`, Discord the channel snowflake, Telegram `{chatId}` or `{chatId}/{topicId}`, WhatsApp `{phoneNumberId}/u/{user}`).
 
-Each adapter exports `thread(...)` and `parts(thread)` helpers for its own format. The address does not say which kind it is; `ChatEvent.MessageCreated.kind` and `Chat.getThread` do.
+Build addresses with the adapter's `thread(...)` helper. Slack, Teams, Telegram and WhatsApp expose `parts(thread)`; Discord uses the channel id directly. Do not infer conversation kind from the address: use `ChatEvent.MessageCreated.kind` or `Chat.getThread` where supported.
 
 `ChatThread.make`, `equals`, `toString` (`{platform}:{id}`), `fromString` (splits at the first `:`, `None` when either part is empty), and the `ChatThread.FromString` codec. The string form is frozen because it is meant to be persisted as session keys, entity ids, and URLs.
 
@@ -182,13 +186,13 @@ ChatThread.fromString(key) // Option.some(thread)
 
 The inbound events, as Schemas: `MessageCreated` (`thread`, `kind`: `"channel" | "thread" | "direct"`, `message`, `raw`), `ReactionAdded` / `ReactionRemoved` (`emoji` as Unicode or `custom:{name}`; on Slack `thread` is the channel even for a threaded message), and `StopRequested` (a user asked the bot to stop; nothing has been stopped yet, and an empty `messageIds` does not mean no stream is open). The union is **open** — later versions add members such as edits and deletes — so a `switch` over `_tag` needs a `default`.
 
-Delivery is at-least-once and the library keeps no seen-store: `ChatEvent.dedupeKey(event)` gives two deliveries of one event the same key (`message/{thread}/{id}`, `reaction/.../added`, `stop/{thread}/{id}`), and Slack's `message` and `app_mention` for one message share a key.
+`ChatEvent.dedupeKey(event)` computes a string; it stores nothing. Messages use `message/{thread}/{id}` (Slack's `message` and `app_mention` share one), stops use `stop/{thread}/{id}`. Reactions use `reaction/{messageId}/{userId}/{emoji}/added` or `/removed`, **without a platform, thread or occurrence id**. Scope stored keys to the installation and conversation. If an add → remove → add sequence matters, do not suppress the second add forever.
 
 ## ChatMessage
 
 `effect/chat/ChatMessage` — unstable
 
-A message read from a platform, the same shape on every read path (events, `fetchMessage`, `history`): `id`, `thread` (the address it was posted to, which never changes), `author` (`id`, best-effort `name`, `isBot`, `isSelf`), `text`, `mentions` (UTF-16 offsets into `text`, with `isSelf`), optional `replyTo`, `attachments` (ids only), `timestamp`, and `raw`.
+A message read from a platform has the same shape on events, `fetchMessage` and `history`: `id`, `thread` (the address it was posted to), `author` (`id`, best-effort `name`, `isBot`, `isSelf`), `text`, `mentions` (UTF-16 offsets into `text`, with `isSelf`), optional `replyTo`, `attachments`, `timestamp` and `raw`. Each attachment has an id and optional `name`, `contentType` and `size`, not a download URL. Enforce `maxBytes` when downloading even when a size is reported.
 
 `text` is the platform's own content verbatim, mention tokens and code fences included — not outbound Markdown, so do not post it back as is. The one exception: Slack renders the bot's own `rich_text` messages back as Markdown (link destinations keep their parentheses). `ChatMessage.mentionsSelf(message)` tests for a mention of the bot; `repliesToSelf(message)` for a reply to one of its messages, which is not a mention. Slack messages carry no `replyTo`.
 
@@ -217,7 +221,7 @@ A definition carries an id and the value schemas; `of` (elements) and `open` (mo
 
 - **Values travel encoded.** `encodeValue` sends a string-only schema as is and anything else as JSON through `Schema.toCodecJson`; a value posted under an older schema that no longer decodes is answered `ack`/`close` without calling the handler and reported to `unhandled` as `InvalidValue`. Value schemas may not need services.
 - **Private and deferred answers.** `respond` and `defer` default to `visibility: "ephemeral"`. A platform without the `ephemeral` capability refuses a private answer through `Handler.refused` and never sends it publicly. `defer` is plain data (it can go on a queue) and holds the command's `raw`, which is a credential until `limits.followUpAge`; send the answer with `Chat.followUp(deferred, { markdown })`. One follow-up per deferral is the portable contract: a second posts another message on Slack and overwrites the first on Discord. A private answer has no message id that any op can use.
-- **The deadline.** `ChatInteraction.handle(event, deadline)` is the one place the rule lives, and adapters call it with their share of the platform's 3 seconds (Slack 2.5 s, Discord 2 s, Teams 4 s, Telegram click 2.5 s / command 10 s). It gives `Late` past the deadline: a late click's handler keeps running detached (a late `OpenModal` is dropped and reported to `Handler.refused` as `NotFound` / `interaction_expired`), while a late submit or command is interrupted. A command that cannot finish in time returns `defer` first.
+- **The deadline.** `ChatInteraction.handle(event, deadline)` returns `Late` when time runs out. Defaults differ: Slack 2.5 s, Discord 2 s, Teams 4 s, Telegram click 2.5 s / command 10 s. A late click's handler continues detached (a late `OpenModal` is dropped and reported through `Handler.refused`); a late submit or command is interrupted. Slack acknowledges a late click but returns `503` for a late submit or command. Return `defer` before starting slow command work.
 - **No dedupe key.** Slack and Discord do not redeliver interactions, but a submit can arrive twice after a late, interrupted first run. Telegram and WhatsApp do redeliver: use their adapter's `deliveryKey`.
 - **Portable modals** keep a title of 24 characters or fewer, labels of 45 or fewer, at most 5 fields, and an id plus metadata under 100 characters. A modal the platform will not take fails only after the handler returned it, through `Handler.refused`. Text in a modal is plain, not Markdown.
 
@@ -245,7 +249,8 @@ export const Interactions = ChatInteraction.group(Reject, RejectReason, Summariz
         ? ChatInteraction.errors({ reason: "Say a bit more." })
         : ChatInteraction.close
     ),
-  // Answer at once with a deferral; the summary follows privately when ready.
+  // Best effort only: a detached fiber can race the acknowledgment or die
+  // with the process. Persist work that must survive a restart.
   summarize: (command) =>
     Effect.gen(function*() {
       const deferred = ChatInteraction.defer(command)
@@ -291,9 +296,10 @@ export const announce = (thread: ChatThread.ChatThread) =>
 
 Posting long and streamed Markdown through `Chat`, with one splitter that measures with the adapter's `measure`, cuts at block boundaries (after a blank line or a closed code fence; a closed code block that fits one message stays whole), otherwise at a line, whitespace, or grapheme cluster — never inside one — and closes and reopens a code fence across parts.
 
-- **`ChatMarkdown.post(thread, markdown, options?)`** posts each part once, paced by `minWriteInterval`. `files` and `actions` go with the last part (which is cut to leave room for them). `unattachedNote` retries a post whose files were refused (`denied` with detail `file_refused`) without them, ending in your note. An empty input posts nothing.
-- **`ChatMarkdown.stream(thread, deltas, options?)`** writes a `Stream<string>` as one reply: native appends with a `recipient` on an adapter that has `nativeStream` (falling back when the start fails `Unsupported`), otherwise post-then-edit, and on an adapter without `edit` (WhatsApp) each part is posted once when it is complete. An intermediate edit that fails `retry` or `uncertain` is dropped because the next edit carries the whole text. When the upstream fails or the call is interrupted, what arrived is written out within a short timeout and left posted. `stream` takes no files or actions: add them after the result with `chat.edit(thread, last.messageId, { markdown: last.markdown, actions })`.
-- **Shared options:** `replyTo` (first part), `maxParts` (default 5) with `overflow: "fail" | { file: { name } }`, `minWriteInterval` (defaults to the adapter's), and `onPart`, which runs uninterruptibly for each created message so an interrupt cannot lose an id.
+- **`ChatMarkdown.post(thread, markdown, options?)`** posts parts without editing. `files` and `actions` go with the last part or in their own message. Empty text posts nothing unless files or actions are present. `unattachedNote` retries without files only after `denied` with detail `file_refused`, not an uncertain write or every `TooLarge`.
+- **`ChatMarkdown.stream(thread, deltas, options?)`** takes a `Stream<string>`. With `recipient` and `nativeStream` it tries native appends. Without them, or if the first start fails `Unsupported`, it posts and edits. Without `edit` (WhatsApp), nothing appears until a part fills or the reply ends. Add actions afterward by editing the last part where supported. Post files separately.
+- **Recovery depends on the write.** A later full edit can replace an intermediate `retry` or `uncertain` edit. Three consecutive retryable native append failures or one uncertain append trigger a full rewrite and fallback to edits. Forced rollover on `TooLarge` can leave a native part's fence open. Interruption or upstream failure triggers a time-limited attempt to flush partial text; already posted messages remain.
+- **Shared options:** `replyTo` (first part), `maxParts` (default 5), `overflow` (default `"fail"`, or `{ file: { name } }`), `minWriteInterval` (defaults to the adapter's), and `onPart`, which runs uninterruptibly for each created message. Keep that callback short.
 - **Results and errors.** `Result.parts` lists each message (`messageId`, `markdown` as sent, `text` from the input, `transport: "post" | "edit" | "native"`), and `stopped` reports a stop click. `ChatMarkdownError<E>` (a `Data.TaggedError`, not a Schema error) carries `posted`, `uncertain`, `remaining`, `remainingFence`, and a `cause` of `Chat`, `Upstream`, or `Overflow`; its `message` and `toJSON` leave the text out. A failure in the middle leaves earlier parts posted.
 
 **Reach for it when** a reply may outgrow one message or arrives as a stream; use `Chat.post` only for text you know fits.
@@ -310,7 +316,7 @@ Every chat op fails with one `ChatError` (`platform`, `op`, `reason`). The twelv
 | `uncertain` | A write may or may not have landed (`Unknown`, a write's `Transport` / `PlatformUnavailable`) | Nobody automatically: reconcile first |
 | `denied` | Sending again gives the same answer | Nobody |
 
-`detail` is a redacted platform code such as `channel_not_found`, never message text or ids; `ChatError.fileRefused` (`"file_refused"`) and `ChatError.interactionExpired` (`"interaction_expired"`) are the core's fixed details. `cause` is unredacted (URLs, ids, payloads) and `toJSON` leaves it out, so logging the error does not print it. Match reasons with `Effect.catchReason("ChatError", "NotFound", ...)`; `ChatError.isChatError` is the guard.
+`detail` is a platform code such as `channel_not_found`; `ChatError.fileRefused` (`"file_refused"`) and `ChatError.interactionExpired` (`"interaction_expired"`) are fixed details. The optional `cause` can contain URLs, ids and payloads. `toJSON` omits it, but that is not a guarantee for schema encoding or every logger. Log selected fields. Match reasons with `Effect.catchReason("ChatError", "NotFound", ...)`; `ChatError.isChatError` is the guard.
 
 ```ts
 import { Effect } from "effect"
@@ -395,17 +401,19 @@ it.effect("replies to a mention and handles the click", () =>
   }).pipe(Effect.provide(TestBot)))
 ```
 
-**Adapter conformance.** `ChatTest.conformance({ platform, thread, userPosts, parseMention, refuseFiles?, failNext?, interactions? })` returns the rules every adapter obeys as plain Effects keyed by stable rule name, so any runner can execute them, against the fake or live. A rule is never skipped: a missing capability turns it into its inverse (the op must fail `Unsupported`), so a descriptor that lies in either direction fails. Run it on a live `Clock`. `checkMessage`, `checkEvent`, and `checkInteraction` assert per-value invariants for fixture tests; each adapter exports a `parseMention` for them. Failures are `ChatTest.ConformanceFailure` (`rule`, `expected`, `actual`).
+**Adapter conformance.** `ChatTest.conformance({ platform, thread, userPosts, parseMention, refuseFiles?, failNext?, interactions? })` returns Effects keyed by rule name. Run with a live `Clock` in a writable test channel. Most missing capabilities are checked by expecting `Unsupported`; `modalErrors` has no inverse rule. Hooks determine coverage: `failNext` enables retries, `refuseFiles` file refusal, `interactions` clicks and `interactions.command` command cases. A live outbound-only run does not prove interaction handling. `checkMessage`, `checkEvent` and `checkInteraction` check fixtures. Failures are `ChatTest.ConformanceFailure` (`rule`, `expected`, `actual`).
 
 **Reach for it when** testing a bot's handlers without a platform, or certifying a third-party adapter.
 
 ## Platform adapters
 
-Each adapter package exports one namespace with the same shape: a `layer` that registers the adapter (and provides its own service for platform-only calls such as `SlackChat.user` or `WhatsAppChat.sendTemplate`), transport layers that verify inbound requests and call your `ChatHandler`, pure `normalize` / `normalizeInteraction` functions for your own transport, `thread` / `parts` address helpers, a scoped `withPostOptions`, and `parseMention` for `ChatTest`. Adapter layers need an `HttpClient` and the `ChatAdapter.Registry` from `Chat.layer`; webhook layers also need `HttpRouter`. Signature checks use the `effect/crypto` services, which no adapter provides: use `NodeCrypto.layerMac` (or the Bun, Deno, browser equivalent), or `Mac.layerWebCrypto` with `SecureRandom.layerWebCrypto` on Workers.
+Register the outbound adapter in the `ChatAdapter.Registry` from `Chat.layer`, then supply its inbound transport. Webhooks need `HttpRouter`; transport and crypto dependencies differ by platform. For Slack HMAC, for example, supply `NodeCrypto.layerMac` or `Mac.layerWebCrypto` with `SecureRandom.layerWebCrypto`. Discord needs dfx's `DiscordREST` as well as `HttpClient`.
+
+All five export `thread`, `normalize` and `parseMention`. Slack, Discord and Telegram have a separate `normalizeInteraction`; WhatsApp's `normalize` includes clicks. Teams has no `withPostOptions`. Normalizing a payload in your own transport does not verify its origin.
 
 | Package | Layers | Inbound transport and verification | Configuration and secrets | Default capabilities | Platform limits |
 | --- | --- | --- | --- | --- | --- |
-| `@effect/chat-slack` | `SlackChat.layer({ botToken, teamId })`, `layerWebhook`, `layerInteractivity` | Events API webhook and a separate Interactivity URL (buttons, modals, slash commands), both checking the `v0` HMAC signature within five minutes (`401`) and dropping other apps' payloads; `503` on refusal or past a 2.5 s deadline so Slack retries; Socket Mode through `normalize` / `SlackChat.interaction` | Bot token, `teamId`, signing secret, `appId`; needs `Mac`; one workspace per layer | Everything except `replyTo`, including `nativeStream` (with stop button), `modalErrors`, `commands`, `ephemeral` | 12,000 code points per message; 10 files, 1 GiB; writes 1 s apart, edits to one message 3 s apart; native stream 10 min; 25 elements, id + value 2,000; modal title 24; `followUp` within 30 min (up to 5) |
+| `@effect/chat-slack` | `SlackChat.layer({ botToken, teamId })`, `layerWebhook`, `layerInteractivity` | Events API and separate Interactivity URL, both checking the `v0` HMAC signature within five minutes (`401`) and dropping other apps' payloads. Refused or late events get `503` for retry; interactions are not retried. Socket Mode through `normalize` / `SlackChat.interaction` | Bot token, `teamId`, signing secret, `appId`; needs `Mac`; one workspace per layer | Everything except `replyTo`, including `nativeStream` (with stop button), `modalErrors`, `commands`, `ephemeral` | 12,000 code points per message; 10 files, 1 GiB; writes 1 s apart, edits to one message 3 s apart; native stream 10 min; 25 elements, id + value 2,000; modal title 24; `followUp` within 30 min (up to 5) |
 | `@effect/chat-discord` | `DiscordChat.layer` (over dfx's `DiscordREST`), `layerGateway`, `layerGatewayInteractions`, `layerDispatchHook` | dfx gateway (long-running process), or `layerDispatchHook` so a restarted host resumes and replays unacknowledged events; `dispatch` / `interaction` accept payloads from your own transport — an HTTP interactions endpoint must verify Discord's request signature itself | Bot token, intents, and sharding in your dfx config; privileged Message Content intent; `applications.commands` scope; register commands with `commandRequests(group)`; peer dependency `dfx` ^1.1.2 | Everything except `nativeStream` and `modalErrors` | 2,000 code points; 10 files, 10 MiB; writes 1.5 s apart; up to 5 action rows, 25 elements; `custom_id` data 99; modals 5 fields, title and labels 45; `followUp` overwrites, within 15 min |
 | `@effect/chat-teams` | `TeamsChat.layer({ appId, tenantId, credentials, cloud?, interactionKeys?, modalButtons?, unverified? })`, `layerWebhook({ path })` | Bot Framework messaging endpoint: RS256 bearer token from Bot Framework's key set, issuer, audience, `serviceUrl`, and tenant checked (`403`); `503` on refusal or past 10 s | Single-tenant Azure Bot: client secret or a token provider; `publicCloud` or your own `Cloud`; HMAC keys for button tokens; needs `Mac`, `Digest`, and `Signature`; the `HttpClient` must follow no redirects | `edit`, `delete`, `getThread`, `getUser`; buttons, modals, commands, `startThread`, `download` exist behind `unverified` flags; not yet run against a real tenant | 44,288-unit message budget (provisional); no files, reading, selects, or native stream; 6 elements per card; writes 1 s apart |
 | `@effect/chat-telegram` | `TelegramChat.layer({ token, environment?, apiUrl?, unverified? })`, `layerWebhook`, `layerPolling` | Webhook checking the `X-Telegram-Bot-Api-Secret-Token` header in constant time (`401`), or `getUpdates` long polling — one or the other; register with `setWebhook`; `503` / retried so Telegram redelivers; `deliveryKey` for idempotency | Bot token; a 32–256 character secret token for the webhook; privacy mode hides plain mentions in groups | `edit`, `delete`, `replyTo`, `download`, `getThread`, `getUser`; files, buttons, commands behind `unverified`; no `ephemeral`, history, selects, modals, or reactions | 31,725 per rich message; writes 3 s apart; downloads up to 20 MB; button data 63 bytes; command answers within 15 s |

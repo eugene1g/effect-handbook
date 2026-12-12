@@ -1,10 +1,10 @@
 # Caching & Batching
 
-Caching avoids repeating the same lookup result; batching combines many logically independent requests into fewer physical calls. `Cache` stores both successful and failed lookup `Exit` values, while `ScopedCache` owns resource lifetimes. `Request` and `RequestResolver` describe data fetching so Effect can deduplicate and batch it safely.
+Caching reuses an answer; batching combines independent questions into fewer calls. `Cache` stores both successful and failed lookup `Exit` values, while `ScopedCache` also owns entry lifetimes. `Request` and `RequestResolver` let you batch without caching. Equal requests still reach a plain resolver as separate entries.
 
 > **Official example:** The release-matched [`ai-docs` batching example](https://github.com/Effect-TS/effect/tree/effect%404.2.1/ai-docs/src/05_batching) builds a batched `RequestResolver`.
 
-> **Official guides:** [Batching](https://effect.website/docs/v4/batching) (it enables batching with `Effect.forEach(..., { batching: true })`, an option `Effect.forEach` does not have — see [RequestResolver](#requestresolver) for what triggers a batch here). These guides track Effect's `main` branch rather than this edition's audited release, so where they differ, this page and the tagged source win.
+> **Official guide:** [Batching](https://effect.website/docs/v4/batching). The guides on `effect.website` track development rather than this edition's audited release. See [RequestResolver](#requestresolver) for the exact conditions that form a batch here.
 
 ## Which problem do you have?
 
@@ -16,12 +16,14 @@ Repeated work shows up on a dashboard as "too many HRIS calls", but it has sever
 | **Repeat lookup** — the same key again inside a freshness window | Lookup count ≈ request count; the same keys recur | [`Cache`](#cache): key, capacity, TTL | Batching shrinks one burst; it remembers nothing afterwards |
 | **Cold stampede** — many callers, same key, nothing warm yet | A burst of identical lookups at startup or right after expiry | Already solved by `Cache.get`: concurrent misses for one key share a single lookup. No promise map or lock needed | — |
 | **N+1** — many *different* keys at once that the backend could answer together | Lookups scale with rows; every backend call carries one id | [`RequestResolver`](#requestresolver) + `Effect.request` | A cache cannot help: remembering `L4` does nothing for `L5` and `L6` |
-| **Entries own resources** — a connection per tenant shard | Handles leak or linger after eviction | [`ScopedCache`](#scopedcache) | `Cache` drops the value without releasing it |
+| **Entries own resources** — a connection per tenant shard | Handles leak or linger after eviction | [`ScopedCache`](#scopedcache) if removal can close the handle; [RcMap](../concurrency/concurrency-coordination#rcmap) if active borrowers must keep it open | `Cache` drops the value without releasing it |
 | **Results must survive a restart** | Cold start repeats work another instance already did | `RequestResolver.persisted` or [PersistedCache](../tooling/persistence#persistedcache) | In-memory caches die with the process |
 
-**Single-flight is not batching.** Single-flight collapses concurrent cold gets of the *same* key into one lookup. Batching collapses concurrent requests for *different* keys into one backend call. A service often needs both, and they compose: `RequestResolver.withCache` and `RequestResolver.asCache` put a cache in front of a batched resolver.
+**Single-flight is not batching.** For concurrent requests `L4, L5, L4`, a cache alone starts two cold lookups. A plain batch resolver can make one backend call but must answer three entries. Combine the two with `RequestResolver.withCache` or `RequestResolver.asCache` and a cold batch need only answer `L4` and `L5`. Build the cache or resolver once and share it; allocating one per call defeats both strategies.
 
 For the neighboring choices (`Resource`, `Pool`, `Semaphore`) see [Cache vs ScopedCache vs Resource vs RequestResolver](../reference/choosing-effect-primitives#cache-vs-scopedcache-vs-resource-vs-requestresolver).
+
+If a screen still shows old data after a write, check both layers. Even when a [reactive read](../systems/reactivity-atom#reactivity) or [Effect UI query](../deep-dives/effect-ui-shared-state-and-remote-data) reruns, it may still hit a separate `Cache`. Invalidate the underlying entry before asking the screen to reload.
 
 ## Caching a single Effect
 
@@ -63,14 +65,14 @@ export const makeCompBandsHandle = Effect.cachedWithTTL(
 | --- | --- | --- |
 | `Effect.cached(e)` | For as long as the handle lives | None |
 | `Effect.cachedWithTTL(e, ttl)` | For `ttl`, a `Duration.Input` **or** `(exit) => Duration.Input` | Expiry, read from the `Clock` — `TestClock.adjust` controls it in tests |
-| `Effect.cachedInvalidateWithTTL(e, ttl)` | For `ttl`, a `Duration.Input` **or** `(exit) => Duration.Input` | Expiry, or the returned `invalidate` effect (an invalidation while the effect is running discards that run's result instead of caching it) |
+| `Effect.cachedInvalidateWithTTL(e, ttl)` | For `ttl`, a `Duration.Input` **or** `(exit) => Duration.Input` | Expiry, or the returned `invalidate` effect. Existing waiters still get the in-flight result; new callers start a fresh run, and the old run cannot overwrite it. |
 
-- **Yield the outer effect once and share the handle.** `yield* Effect.cached(load)` at every call site builds a fresh, empty cell each time and caches nothing.
+- **Yield the outer effect once and share the handle.** `yield* Effect.cached(load)` at every call site builds a fresh, empty cell each time and caches nothing. The handle still requires `R`, but the caller starting a run supplies the context for everyone who shares its answer. Don't share a single token handle across accounts.
 - **Failures are stored — interruptions are not.** With `Effect.cached` or a fixed-TTL `cachedWithTTL`, a transient `HrisUnavailable` is replayed to every caller until expiry, which for `cached` is never. Branch on the `Exit` and return `0` for non-success so the next caller retries. Interrupted computations are never cached: the pending work is interrupted only after every waiting caller has been interrupted (abandonment), and the next caller then starts a fresh computation.
 - **`Cache` applies the same abandonment rule**: an interrupted `Cache.get` lookup is never retained; the next caller starts fresh.
 - **Reach for [`Cache`](#cache) as soon as there is a key**, and for [`Resource`](../foundations/services-context-layers#resource) when the value needs scheduled refresh or owns a resource.
 
-Official guide: [Caching Effects](https://effect.website/docs/v4/caching/caching-effects) (its "once" heading is not an API name; the code under it uses `Effect.cached`).
+Official guide: [Caching Effects](https://effect.website/docs/v4/caching/caching-effects).
 
 ## Cache
 
@@ -78,15 +80,15 @@ Official guide: [Caching Effects](https://effect.website/docs/v4/caching/caching
 
 Effectful memoization table with bounded capacity and optional TTL. A lookup effect is provided at construction; the cache handles concurrent requests, LRU eviction, and TTL expiry. When several fibers ask for an absent key at once, the lookup runs once and all of them await its result.
 
-**Mental model.** Bounded `Map<Key, Deferred<A, E>>` that deduplicates concurrent misses. The first fiber to request a missing key starts the lookup and parks a deferred; subsequent fibers await that same deferred. On completion its full `Exit` is stored, so failures are cached too. Reading an existing entry—including a pending or failed one—moves it to the end of the map, and capacity pressure evicts the least recently accessed entry.
+**Mental model.** Each entry holds a lookup fiber. The first `get` on a missing key starts it; later callers join it or read its completed `Exit`. A hit with `get`, `getOption`, or `getSuccess` moves even a pending or failed entry to the end of the eviction order. `has` does not. Capacity bounds entries, **not concurrent work**: eviction or invalidation can detach a pending entry while its waiters still receive the old answer. A new `get` can then start a second lookup.
 
 | Lookup outcome | Stored? | Consequence |
 | --- | --- | --- |
 | Success | Yes, until its TTL passes or it is evicted | Later `get` calls are hits |
-| Typed failure or defect | **Yes, for the same TTL** | Every caller receives the stored failure without a new lookup — protection against a stampede on a failing backend, and a recovery delay if the TTL is long (see [Failure and freshness policy](#failure-and-freshness-policy)) |
+| Typed failure or defect from the returned effect | **Yes, for the same fixed TTL** | Every caller receives the stored failure without a new lookup — protection against a stampede on a failing backend, and a recovery delay if the TTL is long (see [Failure and freshness policy](#failure-and-freshness-policy)) |
 | Interruption | No — interrupted results are never cached | Concurrent callers share the lookup; the lookup is interrupted only once every waiting caller has been interrupted (abandonment). A call made while the abandoned computation is still finalizing starts a fresh lookup. Keep lookups safe to interrupt and to repeat |
 
-The TTL is measured from the moment the lookup completes and is read from the `Clock`; a hit moves the entry to the fresh end of the eviction order but does not extend its TTL.
+The TTL starts at lookup completion and uses the `Clock`. A hit does not extend it. Keep `lookup` and `timeToLive` callbacks total: throwing while *constructing* the lookup effect or calculating its TTL defects the call without installing a new completed entry. Use `Effect.fail` for a typed lookup error.
 
 ```ts
 import { Cache, Effect } from "effect"
@@ -150,7 +152,7 @@ const program = Effect.gen(function*() {
 import { Cache, Data, Effect } from "effect"
 
 class BandKey extends Data.Class<{ readonly region: string; readonly level: string }> {
-  // The only way in: normalize once, at ingress.
+  // Use this factory at ingress; `new BandKey(...)` bypasses normalization.
   static fromInput(region: string, level: string): BandKey {
     return new BandKey({ region: region.trim().toLowerCase(), level: level.trim().toUpperCase() })
   }
@@ -174,24 +176,24 @@ export const program = Effect.gen(function*() {
 
 | Function | What it does |
 | --- | --- |
-| `Cache.make({ lookup, capacity, timeToLive? })` | Create a cache. `timeToLive` is a `Duration.Input` string or millis; omitted means entries never expire. |
-| `Cache.makeWith(lookup, { capacity, timeToLive: (exit, key) => Duration })` | Dynamic TTL — vary per key or per outcome. A zero TTL means "share the in-flight lookup, retain nothing afterwards". |
+| `Cache.make({ lookup, capacity, timeToLive? })` | Create a cache. `timeToLive` accepts `Duration.Input` (e.g. a duration string or milliseconds); omitted means no time-based expiry. |
+| `Cache.makeWith(lookup, { capacity, timeToLive: (exit, key) => Duration.Input })` | Dynamic TTL — vary per key or per outcome. A zero TTL means "share the in-flight lookup, retain nothing afterwards". |
 | `Cache.get(cache, key)` | Get or compute. Concurrent misses share one lookup. |
 | `Cache.getOption(cache, key)` | Read without starting a lookup. Returns `None` if absent/expired, awaits an existing pending entry, returns `Some<A>` on success, and fails with the cached lookup error on failure. |
 | `Cache.getSuccess(cache, key)` | Non-blocking peek: `Some<A>` only for an entry that has already resolved successfully; `None` for missing, expired, pending, or failed entries. Never fails. |
-| `Cache.refresh(cache, key)` | Force and await a new lookup. An existing entry remains readable by other fibers until it completes, then is replaced. Unlike concurrent `get` misses, concurrent `refresh` calls are not deduplicated. |
+| `Cache.refresh(cache, key)` | Force and await a new lookup. An existing entry stays readable while valid; a missing key gets a pending entry that `get` can join. Concurrent `refresh` calls are not deduplicated. |
 | `Cache.invalidate(cache, key)` | Remove one entry, whatever its outcome. |
-| `Cache.invalidateWhen(cache, key, predicate)` | Remove the entry only if it holds a *successful* value matching the predicate; returns whether it did. A cached failure is never removed this way. |
+| `Cache.invalidateWhen(cache, key, predicate)` | Wait for an existing lookup and remove its entry only if it still owns the key and its *successful* value matches. Returns `false` for a missing entry, failure, or replacement. |
 | `Cache.invalidateAll(cache)` | Clear everything. |
 | `Cache.set(cache, key, value)` | Manually populate an entry (useful for seeding). |
 | `Cache.has(cache, key)` | Check for an unexpired entry without lookup. |
-| `Cache.size` / `keys` / `values` / `entries` | Inspect the table. Expiry is lazy: `size` counts stored entries, including ones whose TTL has passed but that nothing has touched yet, while `keys`, `values`, and `entries` skip (and drop) expired ones; `values` and `entries` list successful entries only. |
+| `Cache.size` / `keys` / `values` / `entries` | Expiry is lazy: `size` counts stored entries, even expired ones. **Consuming** the iterables from `keys`, `values`, or `entries` drops entries expired at the time the effect ran. `values` and `entries` list only successes. |
 
-> **Tip:** By default, services needed by `lookup` are captured at construction time. Pass `requireServicesAt: "lookup"` to instead capture them at call time — useful when the lookup needs request-scoped services that weren't available when the cache was built.
+> **Services are not keys.** By default `Cache.make` requires the lookup services at construction. `requireServicesAt: "lookup"` moves the requirement to `get` and `refresh`. In either mode the starting caller's context overlays the construction context, and a hit does not re-run the lookup with the next caller's services. Include the tenant and other result-changing inputs in the key, or scope the cache to callers allowed to share answers.
 
 ### Failure and freshness policy
 
-**A cached failure lives exactly as long as a cached success unless you say otherwise.** With `Cache.make({ timeToLive: "30 minutes" })`, one transient `HrisUnavailable` is replayed to every caller for thirty minutes after the HRIS has recovered. Give failures their own, deliberately chosen lifetime with `Cache.makeWith` and branch on the `Exit`:
+**A fixed TTL applies to failures too.** If `HrisUnavailable` is cached at 09:00 for thirty minutes and the HRIS recovers at 09:01, a retry at 09:02 still sees the failure unless the entry was removed or replaced. Retrying `Cache.get` can just replay that failure. Retry *inside* `lookup` to share one retry budget, or give failures their own lifetime with `Cache.makeWith`:
 
 ```ts
 import { Cache, Effect, Exit, Schema } from "effect"
@@ -209,17 +211,17 @@ export const makeMidpointCache = Cache.makeWith(fetchBandMidpoint, {
 
 | Failure TTL | Behavior | Choose it when |
 | --- | --- | --- |
-| Same as success (the `Cache.make` default) | The failure is served for the full TTL | Almost never what you want |
-| Short (seconds) | Callers share one failure briefly, then one of them retries | The usual answer: it shields a struggling backend from a stampede and still recovers quickly |
+| Same as success (the `Cache.make` default) | The failure is served for the full TTL | A negative answer is just as stable as a positive one, e.g. a missing level in a published pay scale |
+| Short (seconds) | Callers share one failure briefly, then the next caller retries | The backend needs time to recover but callers should see recovery soon |
 | Zero | Concurrent callers share the in-flight lookup; the next caller starts a new one | The lookup is cheap, or an outer retry policy already paces the calls |
 
 **TTL is a deadline; invalidation is an event.** When something tells you an entry is wrong *now* — a comp-band update arrived, a retry path just saw a transient failure — call `Cache.invalidate` (any outcome), `Cache.invalidateWhen` (successful values only), or `Cache.refresh` (replace while readers keep the old value). Do not shorten the TTL to approximate an event you could have handled.
 
-> **Correctness guarantees.** `invalidateWhen` never deletes a replacement entry that was written while it was reading the old value; an interrupted or zero-TTL `refresh` of a missing key never removes a newer value written by `Cache.set`; `refresh` never pushes the table past `capacity` when its key is evicted mid-refresh; and a synchronously interrupted lookup is never retained. A cache hit also re-stores the entry under the key instance you just passed to `get`/`getOption`, not the instance used to create it, so replacing an equal-but-distinct key object (for example, a rebuilt `Data.Class`) does not keep the old object pinned in the map. The same guarantees apply to `ScopedCache`.
+> **Refresh is not a write barrier.** A refresh started against an existing entry can repopulate an invalidated key or overwrite a newer `set` when it finishes. A cacheable failure replaces the old success too; zero TTL drops the entry, and interruption does not publish a replacement. Serialize refreshes with writes or key by revision if an older read must never win. For a refresh started on a *missing* key, the pending entry is already in the table: its completion cannot displace a later `set`.
 
 ### Testing a cache deterministically
 
-Count lookups with a `Ref`, move time with `TestClock`, and prove overlap with a `Deferred` gate instead of a sleep. Assert just before and just after each deadline.
+Count lookups with a `Ref`, move time with `TestClock`, and hold a lookup open with a `Deferred` instead of a sleep. The first test checks that expiry is inclusive: at exactly five seconds, the next read retries.
 
 ```ts
 import { assert, describe, it } from "@effect/vitest"
@@ -290,9 +292,9 @@ Official guide: [Cache](https://effect.website/docs/v4/caching/cache) (it shows 
 
 `effect/ScopedCache` — stable
 
-`Cache` variant for entries that own resources. Each cached value gets its own `Scope`; on eviction, invalidation, or TTL expiry, that scope closes and all acquired resources are released. The cache itself lives inside an outer scope; closing it tears down every remaining entry.
+`ScopedCache` gives each lookup its own `Scope`, so `Effect.acquireRelease` inside `lookup` ties cleanup to the entry. Closing the cache's outer scope releases the remaining entries.
 
-**Mental model.** One live resource per key (e.g., a connection per tenant shard) with automatic teardown when a key falls out of use. The lookup receives `Scope.Scope` in its environment, so `Effect.acquireRelease` works directly inside it — the cache wires up the lifetimes.
+**The entry owns the connection, not the reader.** `ScopedCache.get` does not take a lease. Another fiber can evict, replace, or invalidate the connection while your query is running. Use [RcMap](../concurrency/concurrency-coordination#rcmap) for a shared resource that must stay open through each borrower's scope. The example below finishes the query before invalidating the entry.
 
 ```ts
 import { ScopedCache, Effect, Scope } from "effect"
@@ -341,17 +343,22 @@ const program = Effect.scoped(
 
 > **Warning:** If your value has no resources to release, use `Cache` instead. `ScopedCache` runs scope machinery on every entry. Reach for it only when your lookup calls `Effect.acquireRelease`, opens a socket, or otherwise needs cleanup on eviction.
 
-`ScopedCache.makeWith` accepts the same `(exit, key) => Duration` policy as `Cache.makeWith`, and the [key](#keys-are-logical-values) and [failure TTL](#failure-and-freshness-policy) guidance applies unchanged. Three lifetime details are specific to it: `ScopedCache.invalidateAll` detaches every entry from the table *before* closing the entry scopes (concurrently), so an entry that a finalizer re-creates is kept and released later instead of being discarded unreleased; `invalidateAll` and owner-scope shutdown attempt every entry release and then propagate all release defects together, and a release failure discovered by expiry during a `keys` / `values` / `entries` scan, where no caller observes it, is logged at `References.UnhandledLogLevel`; and after the cache's own scope has closed, `get`, `set`, `refresh`, and the invalidation operations are interrupted rather than reopening anything — including a `get` or `getOption` already waiting on a lookup that finishes after the close, whose fresh entry scope is closed instead of cached. A shared lookup also survives any single caller's interruption — if every waiter leaves while the lookup is still pending, the lookup itself is interrupted and its scope closed, and missing-key lookups (including `refresh`) run in a daemon fiber so one caller's cancellation never corrupts the entry for the others.
+Use `ScopedCache.makeWith({ lookup, capacity, timeToLive: (exit, key) => ... })` for a [per-outcome TTL](#failure-and-freshness-policy). Unlike `Cache.makeWith`, it takes **one options object**. `requireServicesAt: "lookup"` moves the lookup's service requirements to `get` and `refresh`, but the cache still needs an owning `Scope` at construction. The [key rules](#keys-are-logical-values) are the same as for `Cache`, but cleanup changes the tradeoffs:
+
+- **Expiry is lazy.** Five minutes after acquisition, the connection may still be open. A read that detects expiry, a `keys` / `values` / `entries` scan, eviction, explicit removal, or owner shutdown releases it. `size` does not sweep. Even a zero TTL is not a close timer.
+- **Replacement closes the old scope.** A refresh of an existing entry can replace a later `set` or repopulate an invalidated key. Even a failed refresh can replace the old resource with a cached failure; an interrupted refresh closes its new scope instead. `set` installs a value in an empty scope — it does not transfer any existing finalizer. Acquire managed resources in `lookup`.
+- **Waiters share a miss.** Interrupting one waiter leaves the lookup running for the others. When the last waiter leaves, the pending entry is detached and the lookup interrupted. A missing-key `refresh` goes through `get` too.
+- **Bulk shutdown attempts every release.** `invalidateAll` clears the map before closing scopes concurrently, so a finalizer that repopulates the open cache creates a new entry. Owner shutdown instead marks the cache closed: future `get`, `set`, `refresh` and invalidations interrupt, and a late lookup cannot publish into it. Both shutdown paths propagate combined release defects. Expiry and capacity eviction log cleanup defects at `References.UnhandledLogLevel` rather than failing unrelated readers.
 
 **Lookups are not traced under the caller's span.** An entry is shared by every later caller, so a lookup does not inherit the span active when `get` or `refresh` triggered it; spans created inside the lookup become children of the span that was active when the cache was constructed, if any, and the entry's finalizers do not keep the first caller's span alive. A caller that needs the wait in its own trace wraps the `get` in `Effect.withSpan`, which times the wait without parenting the shared lookup.
 
-**When to use:** the cached value holds a resource (live connection, file handle, in-process child) that must be released precisely on expiry or eviction.
+**When to use:** the cached value owns a resource whose lifetime can follow entry removal rather than an exact deadline or a caller's scope.
 
 ## Request
 
 `effect/Request` — stable
 
-Typed, data-only description of one thing to fetch from a data source. A `Request<A, E>` is not an effect — it is a plain object carrying the input fields a resolver needs, plus phantom types for success (`A`) and error (`E`). Used by `RequestResolver` and `Effect.request` for batching and deduplication.
+`Request<A, E, R = never>` describes one lookup, not an effect to run. Its fields carry the input; its type records success `A`, error `E`, and the services `R` required from the caller of `Effect.request`. For `Request.Class` the input fields come first, so `R` is the optional **fourth** parameter. The resolver can read those services from `entry.context`.
 
 **Mental model.** A record in a to-do list processed in bulk by a resolver. Multiple fibers each add their own request; when the resolver runs it receives the whole batch and completes each entry exactly once via `entry.completeUnsafe(exit)`.
 
@@ -393,9 +400,9 @@ The completion helpers are Effect-returning counterparts of `entry.completeUnsaf
 | `Request.fail(entry, error)` | A typed failure |
 | `Request.failCause(entry, cause)` | A full `Cause` (defects, interruption) |
 | `Request.complete(entry, exit)` | An `Exit` you already hold |
-| `Request.completeEffect(entry, effect)` | Whatever `effect` produces — runs it, then completes with its success or typed failure |
+| `Request.completeEffect(entry, effect)` | Runs the effect and completes with its success or typed failure. A defect or interruption escapes the helper; use `Effect.exit` and `Request.complete` to deliver a full `Exit` to just this entry. |
 
-An entry can be completed once; later completions are ignored.
+Only the first completion resumes the caller. Complete each entry exactly once: resolver wrappers can still observe later completions.
 
 Requests are structural values: the constructors copy the input's own enumerable string and symbol properties, and `Equal.equals` and `Hash` read those same own enumerable fields (non-enumerable and inherited properties are ignored), whatever order they were supplied in, so two `new GetEmployeeById({ id: 42 })` values are the same key for `RequestResolver.withCache`. The comparison reads fields only, not the class — give requests that share a field shape and a cache a `_tag` (`Request.TaggedClass`).
 
@@ -405,11 +412,11 @@ Requests are structural values: the constructors copy the input's own enumerable
 
 `effect/RequestResolver` — stable
 
-Executes batches of `Request` values. Core job: receive an array of pending request entries, fetch data (ideally in one batch call), then call `entry.completeUnsafe(Exit.succeed/fail(...))` on each entry. Pairing with `Effect.request` collapses concurrent N+1 queries into a single round-trip.
+Executes batches of `Request` values. The resolver receives pending entries, fetches data (ideally in one backend call), then completes every entry with its own `Exit`. `Effect.request` returns that entry's result to the requesting fiber.
 
-**Mental model.** Effect collects all concurrent `Effect.request` calls within a configurable batching window, groups them by resolver, and fires one `resolver.runAll(entries)` call. The resolver fans the single response out to each waiting fiber. Equivalent to DataLoader, but typed and composable.
+**What actually forms a batch.** `Effect.forEach` and `Effect.all` have no `batching` option. Requests that pass the cache check join a pending batch by **resolver instance** and [grouping key](#resolver-combinators). The window closes when the delay completes or `batchN` fills the batch. The next window can open while the first backend call is still running.
 
-**What actually forms a batch.** Batching is a property of the resolver, not of the call site — `Effect.forEach` and `Effect.all` have no `batching` option. Every `Effect.request` registered against the same resolver (and the same [grouping key](#resolver-combinators)) before the resolver's `delay` effect finishes lands in one batch. The default delay is a single `Effect.yieldNow`, so only requests issued *concurrently* meet:
+With a plain resolver, the default `Effect.yieldNow` delay, no other callers, and `get` issuing its request immediately, expect:
 
 | Call site | Batches the resolver sees for ids `1, 2, 3` |
 | --- | --- |
@@ -417,10 +424,10 @@ Executes batches of `Request` values. Core job: receive an array of pending requ
 | `Effect.forEach(ids, get, { concurrency: 2 })` | `[1, 2]`, `[3]` — the concurrency limit caps the batch size |
 | `Effect.forEach(ids, get, { concurrency: "unbounded" })` | `[1, 2, 3]` |
 
-`RequestResolver.setDelay("10 millis")` widens the window so requests from *different* fibers and handlers can meet, at the price of that much latency on every batch.
+`RequestResolver.setDelay("10 millis")` widens the window for unrelated callers sharing a resolver. The first caller pays the delay unless the batch fills early. Sequential requests in one fiber still cannot overlap.
 
 ```ts
-import { Context, Effect, Exit, Layer, Request, RequestResolver, Schema, Tracer } from "effect"
+import { Context, Effect, Exit, Layer, Request, RequestResolver, Schema } from "effect"
 
 // --- Domain errors --------------------------------------------------------
 
@@ -555,7 +562,7 @@ export const buildOrgChart = Effect.gen(function*() {
 A resolver is a small protocol, and part of it is enforced at runtime:
 
 1. **Settle every entry you receive, exactly once** — with `entry.completeUnsafe(exit)` or the [`Request.*` helpers](#request). If `runAll` succeeds and leaves an entry untouched, that caller **dies** with the defect `Effect.request: RequestResolver did not complete request`. The classic trigger is a batch endpoint that silently omits unknown ids.
-2. **Join results to entries by identity, never by position.** Index the rows by id once, then iterate the *entries*. Backend row order is not a contract, and positional pairing hands callers each other's data without any error.
+2. **Join unordered rows by identity, never by position.** Index the rows by id once, then iterate the *entries*. Unless the backend guarantees a result per input in order, positional pairing can hand callers each other's data without any error.
 3. **Decide what a missing row means** — a typed failure or a domain "empty" success — and complete the entry with it. Skipping is not a decision (see rule 1).
 4. **Deduplicate the backend call yourself.** Base batching collects entries; it does not collapse equal requests, so ids `L4, L5, L4` reach the resolver as three entries. Send the distinct ids to the backend and still complete all three entries. Only [`withCache` / `asCache`](#resolver-combinators) collapse equal requests before they reach the resolver.
 5. **Let a failed batch fail.** When `runAll` itself fails with `Request.Error<A>`, every still-pending entry in that batch receives the failure; there is no need to fail entries one by one. Fail individual entries only when the batch call succeeded and *that* row is the problem.
@@ -611,24 +618,25 @@ export const CompSummaryResolver = RequestResolver.makeGrouped<GetCompSummary, s
 | Combinator | Effect |
 | --- | --- |
 | `RequestResolver.make(runAll)` | Batched resolver: `runAll(entries, key)` answers a non-empty batch. Default window: one `Effect.yieldNow`. |
+| `RequestResolver.makeWith(options)` | Build a custom scheduler with `batchKey`, `delay`, `collectWhile`, `runAll` and optional `preCheck`. If `preCheck` returns `false`, that entry bypasses batching and you own its completion. A custom `batchKey` uses JavaScript `Map` semantics; use `makeGrouped` for structural grouping. |
 | `RequestResolver.makeGrouped({ key, resolver })` | Like `make`, with a grouping key computed from each *entry*: `key: (entry) => K`, `resolver: (entries, key) => …`. **The key decides what may share a round trip** — a constant key puts every request in one batch, while keying by tenant, shard, or data source batches within each group and never mixes requests bound for different backends. Keys are compared with `Equal` in the pending batch map and released as soon as their batch stops pending, including after interruption; the resolver does not retain every historical key. `RequestResolver.grouped(f)` adds the same grouping to an existing resolver. |
 | `RequestResolver.fromEffect(f)` | No batch endpoint: `f(entry)` runs once per entry, concurrently, and its `Exit` completes that entry. Each entry runs with its own caller's context, never another caller's services. You still get one call site for caching, tracing, and delay. |
-| `RequestResolver.fromEffectTagged<Req>()({ Tag: (entries) => … })` | One handler per request `_tag`; each returns an iterable of results in the same order as its entries (arrays, iterators, and generators all work). A handler's typed error, defect, or interruption completes every entry of that tag with it. This is the one positional API — prefer `make` when the backend does not guarantee order. |
-| `RequestResolver.fromFunctionBatched(f)` | Quick path: map entries to successes with a pure function; no explicit completions needed. Also positional. |
+| `RequestResolver.fromEffectTagged<Req>()({ Tag: (entries) => … })` | One handler per request `_tag`; each returns an iterable with one result per entry, in order. A handler's typed error, defect, or interruption completes every entry of that tag with it. |
+| `RequestResolver.fromFunction(f)` / `fromFunctionBatched(f)` | Pure successes, one per entry or one iterable in entry order. No explicit completions needed. |
 | `RequestResolver.setDelay(duration)` | Wait before draining — more entries collected, higher latency on first call. `setDelayEffect` takes an arbitrary effect. |
 | `RequestResolver.batchN(n)` | Limit maximum batch size to `n`; a full batch runs immediately instead of waiting out the delay. |
-| `RequestResolver.withSpan(name, options?)` | Wrap each batch in an OTel span (attribute `batchSize`) and add each distinct requesting parent span as a span link. `options` may be a function of the batch; every span option it returns is applied. |
-| `RequestResolver.withCache({ capacity, strategy? })` | Put a bounded in-memory cache in front, keyed by request equality: equal requests in one batch collapse to one entry, and completed results are replayed. `strategy` is `"lru"` (default) or `"fifo"`. **Entries never expire by time and failures are cached like successes** (interrupted results are not), so a transient failure stays until it is evicted by capacity. |
-| `RequestResolver.asCache({ capacity, timeToLive? })` | Convert the resolver into a `Cache` (requests are the keys). Use this instead of `withCache` when you need a TTL — `timeToLive: (exit, request) => Duration`, so the [failure policy](#failure-and-freshness-policy) applies — or `invalidate` / `refresh`. |
-| `RequestResolver.persisted({ storeId, timeToLive?, staleWhileRevalidate? })` | Back the resolver with a `Persistence` store (cross-restart caching). With `staleWhileRevalidate`, a stale entry is served while it refreshes; only refresh results are persisted, a whole-batch refresh failure replaces the stale value, and a refresh that completes no entries leaves the original expiry unchanged. |
-| `RequestResolver.race(a, b)` | Run two resolvers concurrently and use whichever responds first. |
+| `RequestResolver.withSpan(name, options?)` | Wrap each batch in an Effect span (default attribute `batchSize`) and link each distinct requesting parent span. `options` may be a function of the entries. |
+| `RequestResolver.withCache({ capacity, strategy? })` | Yield a resolver that shares pending and completed results by request equality. Capacity is enforced after batch runs, not as a concurrency limit. `strategy` is `"lru"` (default) or `"fifo"`. **Entries never expire by time and failures are cached like successes** (interrupted results are not), so a transient failure can stay until eviction. |
+| `RequestResolver.asCache({ capacity, timeToLive?, requireServicesAt? })` | Yield a `Cache` keyed by requests. Use `Cache.get` instead of `Effect.request` when you need `timeToLive: (exit, request) => Duration.Input`, `invalidate`, or `refresh`. Unlike `Cache.make`, request services default to `"lookup"`. |
+| `RequestResolver.persisted({ storeId, timeToLive?, staleWhileRevalidate? })` | Requires `Persistence` and `Scope`, plus [persistable requests](#primarykey). A durable store can survive restarts. `staleWhileRevalidate(exit, request)` selects **existing hits** to return now and refresh, not expired misses. Only refresh results are written back for those hits; a batch failure can replace stale data, while a refresh with no completions leaves the expiry alone. |
+| `RequestResolver.race(a, b)` | Race the two `runAll` effects on the same entries; the first completion **per entry** reaches its caller. Apply grouping, delay, batch limits and caching to the new resolver: it does not inherit the inputs' scheduling or cache checks. |
 | `RequestResolver.around(before, after)` | Bracket each batch run with setup/teardown effects. |
 
-> **Tip:** Request equality is structural. `Request.Class` and `Request.TaggedClass` instances with equal fields are equal, and so are plain objects built with `Request.of` / `Request.tagged`, because `Equal.equals` compares plain objects structurally. Equality only matters to `withCache` and `asCache`, though (`persisted` keys its store by [`PrimaryKey`](#primarykey)) — a resolver without one of them receives every entry, duplicates included. The same [key normalization](#keys-are-logical-values) rules apply: `{ id: "e-42" }` and `{ id: "E-42" }` are different requests.
+> **Grouping does not partition the cache.** `withCache` checks structural request equality **before** grouping. Two requests for employee 42 with different tenants only in `entry.context` can share an answer even if you group by tenant. Put the tenant in the request as in `GetCompSummary`, or use a separate cache per tenant. Include it in the [primary key](#primarykey) too if you persist results.
 
-> **Correctness guarantees.** `withCache` never retains an entry for a pending request whose caller was cancelled, and it keeps the completed result when the losing side of `RequestResolver.race` is interrupted, so the next equal lookup does not hit the backend again. `persisted` preserves completed results and propagates resolver failures. `fromEffectTagged` preserves a handler's typed errors, defects, and interrupts, and consumes its results as an iterable.
+> **Cancellation depends on timing.** A lone request cancelled during the delay leaves the pending batch and `withCache` drops that entry. An equal waiter joining protects the shared request from cancellation. Once `runAll` starts, cancelling a caller does not cancel the dispatched batch. Do not infer that a backend write was undone.
 
-> **Note:** Inside the resolver, `entry.context` holds the `Context` from the issuing fiber. `RequestResolver.withSpan` collects the distinct `Tracer.ParentSpan` values and records them as links on the batch span, rather than making multiple caller spans its children. Custom resolvers can inspect the same context with `Context.getOption(entry.context, Tracer.ParentSpan)`.
+> **Whose context?** `make` and `makeGrouped` run the batch in the first caller's context, not one context per row. Inspect `entry.context` for each caller's data, for example `Context.getOption(entry.context, Tracer.ParentSpan)`. `fromEffect` installs the corresponding context separately for each entry.
 
 ### Testing a resolver
 
@@ -688,7 +696,7 @@ No clock is involved with the default `Effect.yieldNow` window. A resolver built
 
 Tiny protocol: define `[PrimaryKey.symbol](): string` on a class or object to advertise a stable string identifier. Effect's persistence layer uses this key to store and retrieve serialized exits.
 
-**Mental model.** Natural key in a database: a deterministic, human-readable string uniquely identifying a particular request or entity. Anything implementing `PrimaryKey` can be used as a key in a `Persistable` store without a separate keyspace function.
+**A key is not a codec.** The example implements the identity protocol only. A [Persistable](../tooling/persistence#persistable) request also needs success and error schemas. Use `Persistable.Class` to define those together with `primaryKey`. Include a namespace, tenant and schema version when different answers could otherwise share a store key.
 
 ```ts
 import { PrimaryKey, Request } from "effect"

@@ -1,6 +1,6 @@
 # SQL
 
-> **Note:** The query API, schema adapters, resolvers, models, and migrator live in the `effect` package itself, under `effect/sql` (tagged `@stability unstable`). They are database-agnostic. A driver package like `@effect/sql-pg` contributes one thing: a `Layer` producing the `SqlClient` service wired to a real connection pool and the correct dialect compiler. Write your service against `SqlClient`; swap the driver layer to change databases.
+Write against `SqlClient` from `effect/sql` for parameterized statements, transactions and row decoding. The query API, schema adapters, resolvers, models and migrator are in `effect` itself (tagged `@stability unstable`). A [driver Layer](#the-driver-packages) supplies the compiler and connections. Changing that Layer changes the implementation, **not** the dialect of your SQL: check syntax, returned types, streaming and transaction support before switching databases.
 
 > **Official example:** The release-matched [`ai-docs` SQL example](https://github.com/Effect-TS/effect/tree/effect%404.2.1/ai-docs/src/40_sql) defines a `Model.Class`, runs migrations, and exposes a derived repository through a service.
 
@@ -25,7 +25,7 @@ Generated repositories ([`SqlModel`](#sqlmodel)) remove CRUD boilerplate, but ke
 
 ### The star: parameterized tagged-template queries
 
-Every value interpolated with `${}` becomes a bound parameter, never string-concatenated into the SQL text. The text around interpolations is literal; holes become placeholders (`$1`, `$2` on pg, `?` on sqlite/mysql).
+An ordinary value in `${}` becomes a bound parameter (`$1`, `$2` on pg, `?` on SQLite/MySQL). A SQL fragment, identifier or helper instead contributes SQL structure. Do not put quotes around a placeholder: the driver binds the value separately from the text.
 
 ```ts
 import { Effect } from "effect"
@@ -51,12 +51,12 @@ import { SqlClient } from "effect/sql"
 declare const sql: SqlClient.SqlClient
 declare const requestedSort: string // untrusted: a query-string value
 
-const sortColumns: Record<string, string> = { name: "name", hired: "hired_at", level: "level" }
-const column = sortColumns[requestedSort] ?? "name" // unknown input falls back, it is never quoted through
+const sortColumns = new Map([["name", "name"], ["hired", "hired_at"], ["level", "level"]])
+const column = sortColumns.get(requestedSort) ?? "name"
 const page = sql`select * from employees order by ${sql(column)} limit 20`
 ```
 
-A statement is also an Effect and exposes execution views. `.values` returns rows as positional value arrays; `.valuesUnprepared` does the same through the driver's unprepared/text path. `.unprepared` keeps object rows, `.withoutTransform` skips result-name transforms, `.stream` streams rows, and `.compile()` returns SQL plus bound parameters. Choose an unprepared form only when the driver or proxy cannot use prepared statements.
+See [Statement](#statement) for execution modes and `.compile()` to inspect the generated SQL and parameter list.
 
 ### Helpers you'll use daily
 
@@ -97,7 +97,7 @@ const addEmployee = Effect.fn("addEmployee")(
 
 Additional helpers: `sql.insert([...])` for bulk rows, `sql.update(record, [omitKeys])` for a single-row `SET` clause, `sql.updateValues([...], "alias")` for multi-row updates (not on sqlite), `sql.or`, and `sql.csv("order by", [...])` for comma lists. `sql.updateValues` escapes its alias as an identifier without applying name transforms, so pass a bare alias (not pre-quoted SQL) and quote a mixed-case PostgreSQL alias where the query references it.
 
-**Bulk helpers take a non-empty array.** `sql.insert` and `sql.updateValues` require `NonEmptyReadonlyArray` rows at the type level; narrow a runtime array first and skip the statement when it is empty.
+**Bulk helpers take a non-empty array.** `sql.insert` and `sql.updateValues` require `NonEmptyReadonlyArray` rows at the type level; narrow a runtime array first and skip the statement when it is empty. Give every row the same fields: `sql.insert` chooses columns from the first row. Extra fields on later rows are ignored; missing fields bind `null`, not the column default. Group rows by column set if omissions should use defaults.
 
 ```ts
 import { Array, Effect } from "effect"
@@ -128,9 +128,11 @@ const filter = activeOnly ? sql`where terminated_at is null` : sql``
 const page = sql`select * from employees ${filter} order by id limit 20`
 ```
 
+**Watch the empty case.** Both `sql.and([])` and `sql.or([])` compile to `1=1`. If an empty list of permitted departments means *no access*, use `sql.in("department_id", ids)` (`1=0` when empty), not an `or` over a mapped list. Strings passed directly to `and`, `or`, `csv` or `.returning()` are literal SQL. Use tagged fragments for predicates and `sql(column)` for an allowed identifier.
+
 ### Transactions
 
-`sql.withTransaction(effect)` runs every query in the effect on one reserved connection, inside a transaction. Success commits; failure or interruption rolls back. Nested `withTransaction` calls automatically become **savepoints** rather than a second `BEGIN`.
+`sql.withTransaction(effect)` runs statements issued through that client on one reserved connection. On a transactional driver, the outer call **attempts** `COMMIT` if the body succeeds and rollback if it fails, dies or is interrupted. A nested call uses a savepoint, not another independent commit. An interruption that arrives during commit is not proof of rollback.
 
 The transaction itself can fail after the body succeeds: a failed `COMMIT` remains a typed `SqlError` when cleanup succeeds, so callers can handle it outside `withTransaction`. Drivers can run commit-failure cleanup (notably SQLite rollback for deferred constraints) before reusing the connection. If that cleanup also fails, the combined causes become defects rather than disguising a broken connection as a routine retryable failure. A successful body is not proof of a durable commit; publish events only after the transaction Effect succeeds.
 
@@ -144,7 +146,8 @@ const promote = Effect.fn("promote")(
     const sql = yield* SqlClient.SqlClient
     yield* sql.withTransaction(
       Effect.gen(function*() {
-        yield* sql`update employees set level = ${newLevel} where id = ${employeeId}`
+        const changed = yield* sql`update employees set level = ${newLevel} where id = ${employeeId} returning id`
+        if (changed.length === 0) return yield* Effect.fail("EmployeeNotFound" as const)
         yield* sql`update employees set base_salary = ${newSalaryCents} where id = ${employeeId}`
         // throw / fail / interrupt anywhere in here -> automatic ROLLBACK (no half-applied promotion)
       })
@@ -157,11 +160,11 @@ const promote = Effect.fn("promote")(
 >
 > **Migration:** the `effect.sql.transaction.commit`, `effect.sql.transaction.rollback`, and `effect.sql.transaction.savepoint` span events are gone; dashboards and trace queries that looked for them should match the child spans by `db.operation.name` instead.
 
-**Commit or rollback is decided by exactly one thing: the `Exit` of the effect you pass in.** Sequencing only orders statements; `withTransaction` never inspects what ran inside. Two plausible mistakes therefore commit half a unit:
+**The body's `Exit` decides which operation Effect requests, not whether the database accepts it.** `withTransaction` never inspects which statements ran. Two mistakes can commit half a unit:
 
 | Mistake | What happens | Fix |
 | --- | --- | --- |
-| **Recovering inside the body** — `Effect.ignore`, `Effect.catch`, or `Effect.orElseSucceed` around a failing step | The body's `Exit` is a success, so every write issued before the failure is **committed**. Re-raising afterwards is too late. | Let the failure leave the body; recover *outside* `withTransaction`. |
+| **Recovering inside the body** — `Effect.ignore`, `Effect.catch`, or `Effect.orElseSucceed` around a failed business rule | The body succeeds, so Effect asks to commit the earlier writes. Re-raising afterwards is too late. | Let the failure leave the body; recover *outside* `withTransaction`. |
 | **Opening the transaction late** — the first write runs before `withTransaction` | That write already committed on its own; the rollback cannot reach it. | Put the whole unit inside. |
 
 ```ts
@@ -202,21 +205,25 @@ const atomic = sql.withTransaction(
 )
 ```
 
-Test the forced-rollback path: make the second step fail and assert that *every* related table is unchanged. An identity `withTransaction` fake proves nothing about atomicity.
+Test the forced-rollback path: make the second step fail and assert that *every* related table is unchanged. An identity `withTransaction` fake proves nothing about atomicity. Also check affected rows: a successful `UPDATE` that matched no employee runs neither a business rule nor a rollback for you. Use `RETURNING` and `SqlSchema.findOneOption` where supported.
+
+**A statement failure is different from a business rejection.** On PostgreSQL a constraint violation aborts the transaction. Swallow it and `COMMIT` can return `ROLLBACK`. Native `@effect/sql-pg` detects this and fails with `SqlError`; PGlite can report success and even run `afterCommit` callbacks although the writes were rolled back. If a step is optional, put it in a nested transaction and catch its failure *outside that savepoint*.
 
 Transaction rules:
 
 - **Membership is by client identity.** The active connection travels in the fiber context under a key that is unique per constructed client, so every participant must use the *same* `SqlClient` instance. Two repositories built from one client Layer join one transaction; a second, separately constructed client — even one pointing at the same database — acquires its own connection and runs outside it.
 - **Wrap the smallest database-only unit, at the use-case level.** A transaction holds one pooled connection and its locks for its whole duration. Remote calls, sleeps, and unbounded work do not belong inside: rollback cannot undo an email, and retrying the transaction would send it twice. See [External effects after commit](#external-effects-after-commit-outbox).
 - **Work forked inside a transaction cannot use it after it ends.** A fiber forked inside keeps the context entry that points at the transaction, but once that transaction (or any enclosing one) has committed or rolled back, its statements and nested `withTransaction` calls fail with a `SqlError` whose reason is `UnknownError` ("the transaction has already ended") instead of running on a connection that may already serve someone else. Driver extras that read the transaction directly — MSSQL `call` and `withoutTransforms()`, Bun SQLite `export`, libSQL `reserve` — fail the same way. Register post-commit work with `sql.afterCommit`; for a fiber that should run outside the transaction, remove the entry before forking with `Effect.updateContext(Context.omit(sql.transactionService))`.
-- **A rolled-back SQLite transaction stays closed.** When SQLite itself rolls the transaction back (for example on a constraint conflict with `ON CONFLICT ROLLBACK`), later statements and nested transactions inside that `withTransaction` fail even if the error is caught, rather than autocommitting outside the transaction.
-- **Concurrent branches still share the one reserved connection.** `Effect.all(..., { concurrency })` inside a transaction does not parallelize database work, and nested `withTransaction` calls made from sibling fibers are serialized. A nested call waiting for a sibling's savepoint can be interrupted; once it holds the savepoint, the savepoint and its cleanup run uninterruptibly.
-- **Nested calls are savepoints, not isolation.** A failure that escapes an inner `withTransaction` rolls back to its savepoint; if you recover *around the inner call*, the outer transaction continues and commits without the inner writes — the one legitimate way to make a step optional. The helper does not prevent lost updates: pick an isolation level, `select … for update`, a version column, or a single atomic `update … set remaining = remaining - ${n}` from the invariant you need.
-- **Savepoints release once a nested transaction settles.** The PostgreSQL, PGlite, MySQL, libSQL, and Node/Bun/React Native/WASM SQLite clients release a savepoint as soon as the nested `withTransaction` succeeds or successfully rolls back, freeing PostgreSQL's transaction locks before the outer transaction completes. If an enclosing transaction ends while a nested rollback is still in flight, the release is skipped and the original failure is kept, so cleanup never touches a connection that has already been released. Clients built on `SqlClient.make` always send rollbacks and savepoint releases unprepared, so a prepared statement the server has dropped cannot block cleanup. A custom client built with `SqlClient.makeWithTransaction` opts in with its own `releaseSavepoint` option.
+- **SQLite can roll itself back**, for example on a constraint conflict with `ON CONFLICT ROLLBACK`. The Node, Bun and in-memory WASM clients check whether the database still has a transaction open and reject subsequent statements and nested transactions if it does not. Do not assume every SQLite adapter can make that check.
+- **Concurrent branches still share one connection.** Sibling nested `withTransaction` calls are serialized. Waiting for a sibling's savepoint is interruptible; transaction controls and cleanup are masked, but the body runs with the caller's interruptibility restored. Ordinary sibling statements do not take the savepoint permit. Sequence them explicitly so one branch's writes cannot fall inside another's rollback.
+- **Savepoints are not isolation.** For lost updates, pick an isolation level, `select … for update`, a version check, or a single conditional update such as `update budgets set remaining = remaining - $1 where id = $2 and remaining >= $1 returning remaining`. Check the result before declaring success.
+- **Releasing a savepoint does not commit its writes or unlock the rows it updated.** PostgreSQL, PGlite, MySQL, libSQL and Node/Bun/React Native/WASM SQLite release a savepoint on nested success or successful rollback. This frees PostgreSQL subtransaction resources. Release is skipped if an enclosing transaction ends during rollback. `SqlClient.make` sends rollbacks and releases unprepared so a dropped prepared statement cannot block cleanup. A custom client opts in with `releaseSavepoint`.
 - **Retry the whole transaction, never an inner statement.** After a `DeadlockError` or `SerializationError` the database has already aborted the transaction, so wrap the **outermost** `sql.withTransaction(unit)` in a bounded `Effect.retry`; each attempt begins a fresh transaction and re-runs `unit` and its `COMMIT`. Retrying a nested `withTransaction` only retries its savepoint, which cannot revive an outer transaction the database has aborted. Do **not** retry `ConnectionError` here: a `COMMIT` that lost its connection may have committed, and a retry would apply the writes twice. Because the body runs once per attempt, keep it database-only and put follow-up work in `afterCommit`, which drops the callbacks of a failed attempt.
 - **Commit errors can be typed too.** Acquisition, `BEGIN`, and `SAVEPOINT` failures surface as `SqlError`. A failed `COMMIT` preserves its typed error if commit-failure cleanup succeeds; if cleanup fails too, the combined failures become defects. `ROLLBACK` and savepoint-release failures are defects. Observe both channels on `sql.transaction` spans, and never infer from the error channel alone that a write definitely did not commit.
 
-**Isolation level and post-commit hooks.** Provide `SqlClient.BeginTransaction` (a `Context.Reference<string | undefined>`) to replace the statement that starts a *top-level* transaction, such as `"BEGIN ISOLATION LEVEL SERIALIZABLE"`, saving a separate `SET TRANSACTION` round trip; nested transactions still use savepoints. MySQL cannot set an isolation level in `START TRANSACTION`, so on `@effect/sql-mysql2` a value starting with `SET TRANSACTION` (for example `"SET TRANSACTION ISOLATION LEVEL READ COMMITTED"`) runs immediately before `BEGIN`; any other value replaces `BEGIN`. `@effect/sql-libsql`, `@effect/sql-mssql`, and `@effect/sql-sqlite-do` do not start transactions with a SQL statement and ignore it. The value is sent as raw SQL, so never build it from input. `sql.afterCommit(effect)` runs a `never`-failing effect once the outermost transaction commits (immediately outside a transaction) and drops it on rollback; `Reactivity` invalidations inside a transaction are deferred the same way. Callbacks run uninterruptibly after `COMMIT` and `withTransaction` waits for them, so keep them short and fork long work. It is an in-process hook, not a durable outbox: a crash after commit, or an unknown `COMMIT` outcome, loses it.
+**Isolation level.** Provide `SqlClient.BeginTransaction` (a `Context.Reference<string | undefined>`) to replace the statement that starts a *top-level* transaction. On `@effect/sql-mysql2` a value starting with `SET TRANSACTION` (for example `"SET TRANSACTION ISOLATION LEVEL READ COMMITTED"`) runs immediately before `BEGIN`; any other value replaces `BEGIN`. `@effect/sql-libsql`, `@effect/sql-mssql`, and `@effect/sql-sqlite-do` do not start transactions with a SQL statement and ignore it. The value is raw SQL; never build it from input.
+
+**Post-commit hooks.** `sql.afterCommit(effect)` accepts an `Effect<void, never, R>`. Outside a transaction it runs immediately. Inside, it queues the callback until the outermost commit succeeds and connection release has been attempted. A rolled-back savepoint drops its callbacks; an outer rollback or failed commit drops them all. Callbacks see their registration context without this client's transaction. They run uninterruptibly before `withTransaction` returns; a defect is logged and does not stop later callbacks. Keep them short. `Reactivity.invalidate` and `mutation` defer too when you read the service from the transaction context. A hook can wake a relay, but a crash can lose the wake-up: keep the work itself in an [outbox](#external-effects-after-commit-outbox).
 
 ```ts
 import { Effect } from "effect"
@@ -227,8 +234,8 @@ export const closeCycle = (cycleId: number) =>
     const sql = yield* SqlClient.SqlClient
     return yield* sql.withTransaction(
       Effect.gen(function*() {
-        yield* sql`update merit_cycles set closed = true where id = ${cycleId}`
-        yield* sql.afterCommit(Effect.logInfo("merit cycle closed"))
+        const rows = yield* sql`update merit_cycles set closed = true where id = ${cycleId} and not closed returning id`
+        if (rows.length > 0) yield* sql.afterCommit(Effect.logInfo("merit cycle closed"))
       })
     ).pipe(Effect.provideService(SqlClient.BeginTransaction, "BEGIN ISOLATION LEVEL SERIALIZABLE"))
   })
@@ -267,28 +274,29 @@ A queued `withTransaction` or `sql.reserve` waiting for a connection can be inte
 The transactional outbox closes both gaps: write an **intent row** in the same transaction as the state change, and let a separate relay deliver pending rows after commit.
 
 ```ts
-import { Effect } from "effect"
+import { Effect, Schema } from "effect"
 import { SqlClient } from "effect/sql"
 
 declare const sql: SqlClient.SqlClient
 // Idempotent on `eventId` at the receiver.
 declare const publish: (eventId: string, payload: string) => Effect.Effect<void, "delivery-failed">
 
+// PostgreSQL; outbox.id is a primary key and delivered defaults to false.
 const approveRaise = (employeeId: number, newSalary: number, eventId: string) =>
   sql.withTransaction(
     Effect.gen(function*() {
-      yield* sql`update employees set base_salary = ${newSalary} where id = ${employeeId}`
+      const changed = yield* sql`update employees set base_salary = ${newSalary} where id = ${employeeId} returning id`
+      if (changed.length === 0) return yield* Effect.fail("EmployeeNotFound" as const)
       yield* sql`insert into outbox ${
         sql.insert({ id: eventId, topic: "RaiseApproved", payload: JSON.stringify({ employeeId, newSalary }) })
       }`
     })
   )
 
-// Runs on a schedule, outside any transaction.
+// One relay, outside any transaction. A failed publish stops this pass.
+const decodeRows = Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({ id: Schema.String, payload: Schema.String })))
 const deliverPending = Effect.gen(function*() {
-  const rows = yield* sql<{ id: string; payload: string }>`
-    select id, payload from outbox where delivered = false order by seq
-  `
+  const rows = yield* sql`select id, payload from outbox where delivered = false order by seq limit 100`.pipe(decodeRows)
   for (const row of rows) {
     yield* publish(row.id, row.payload)
     // Acknowledge only after the send succeeded.
@@ -297,7 +305,7 @@ const deliverPending = Effect.gen(function*() {
 })
 ```
 
-**Name the guarantee honestly: at-least-once.** A failed send leaves the row pending and the same event id is sent again; a crash between the receiver accepting and the local acknowledgement re-sends an event that already arrived. Receivers must deduplicate on the event id — never write "exactly once". Count attempts durably and park rows that keep failing instead of retrying them forever.
+**At-least-once delivery needs a running relay.** A failed send leaves the row pending. Restart failed passes: a crash after the receiver accepts but before the acknowledgement commits means the same id can arrive twice. The receiver must record that id atomically with its change. Count attempts durably and park repeated failures so one bad row cannot block the backlog. A duplicate producer insert here rolls back the salary update; it does not return a prior success.
 
 The complete, runnable version — repository errors, forced rollback, acknowledgement loss, and consumer deduplication — is [Recipe: A Transactional Write with an Outbox](../recipes/transactional-write-with-outbox). When the queue itself can live in the same database, [PersistedQueue](../tooling/persistence#persistedqueue) with its SQL store is a ready-made outbox with retry schedules and dead-lettering (its PostgreSQL sequence is a `bigint`, so a long-lived queue does not stop at the 32-bit limit); [the durability ladder](../deep-dives/durability-and-distribution-ladder) covers workflows and cluster delivery.
 
@@ -305,25 +313,34 @@ The complete, runnable version — repository errors, forced rollback, acknowled
 
 Each statement exposes alternate execution modes (covered under Statement): `.stream`, `.values`, `.raw`, `.unprepared`, `.withoutTransform`, `.compile()`. For portable libraries, `sql.onDialect({ pg, sqlite, mysql, mssql, clickhouse })` / `sql.onDialectOrElse({ orElse, pg })` branch on the active database.
 
-`sql.batch([stmtA, stmtB, ...])` runs statements in order on **one connection** and returns each statement's rows as a typed tuple (`[ReadonlyArray<A>, ReadonlyArray<B>]`), under one client span named `BATCH <target>` with `db.operation.batch.size`. Each statement keeps its own client's compiler and row transform. Inside `withTransaction` it uses the transaction's connection; an empty batch returns `[]` without borrowing one. On **PostgreSQL** (the native `@effect/sql-pg` client) and **libSQL**, the batch goes out in one round trip and, outside a transaction, runs as one implicit transaction: a failing statement fails the batch and keeps nothing, and a transaction-local `set_config(..., true)` lasts for exactly the batch. Other drivers run the statements one at a time with no atomicity, so wrap the batch in `withTransaction` when it must be all or nothing.
+`sql.batch([stmtA, stmtB, ...])` runs a fixed sequence through the **receiving client** and returns a typed tuple of row arrays. Each statement keeps its own compiler and row transform, but execution uses one connection, not one per originating client. Multiple statements share a `BATCH <target>` span with `db.operation.batch.size`; an empty batch returns `[]` without borrowing a connection. To use the result of A to construct B, sequence them inside `withTransaction` instead.
+
+| Driver | What happens if the database rejects statement B? |
+| --- | --- |
+| Native `@effect/sql-pg`, libSQL | Outside a transaction, one batch request runs as a transaction and A rolls back. Inside `withTransaction` the batch uses the active connection; let the error escape. |
+| D1 | `batch` uses the binding's atomic batch API directly. Calling `withTransaction` is a defect. |
+| Default fallback, **including PGlite** | Statements execute separately. A may already have committed. Wrap the batch in `withTransaction` on a transactional driver if you need rollback. |
+
+Client-side decoding can still fail after the database commits. `sql.onDialect` cannot distinguish native PostgreSQL from PGlite: both use `pg`. Check `sql.driver` for driver-specific behavior. The query below assumes an existing row-level security policy that reads `app.org_id`; `set_config` alone does not filter anything. Inside a transaction the setting lasts for the transaction, not just the batch.
 
 ```ts
 import { Effect } from "effect"
 import { SqlClient } from "effect/sql"
 
-// Row-level security: the setting lives only as long as this one batch.
+// Native @effect/sql-pg, outside any transaction: set_config is local to this batch.
 export const grantsForOrg = (orgId: string) =>
   Effect.gen(function*() {
     const sql = yield* SqlClient.SqlClient
+    if (sql.driver !== "pg") return yield* Effect.fail("NativePostgresRequired" as const)
     const [, grants] = yield* sql.batch([
       sql`select set_config('app.org_id', ${orgId}, true)`,
-      sql<{ readonly id: number; readonly shares: number }>`select id, shares from equity_grants`
+      sql<{ readonly id: number; readonly shares: bigint }>`select id, shares from equity_grants`
     ])
     return grants
   })
 ```
 
-`sql.reserve` hands a scoped raw `Connection` for manual control. `sql.reactive(keys, effect)` turns a query into a `Stream` that re-runs when those keys are invalidated via the Reactivity service.
+`sql.reactive(keys, effect)` runs a query as a `Stream` and re-runs it on matching Reactivity invalidations. `sql.reactiveMailbox(keys, effect)` returns a scoped Effect yielding a `Queue.Dequeue` instead. Neither watches the database for external writes by itself.
 
 **Reach for it when** you talk to a database at all.
 
@@ -337,11 +354,11 @@ A `Statement<A>` is a list of *segments* (literals, escaped identifiers, bound p
 | --- | --- |
 | `yield* stmt` | Decoded/transformed rows — `ReadonlyArray<A>`. The default. |
 | `stmt.stream` | A `Stream<A, SqlError>` for large result sets ([see `SqlStream`](#sqlstream)). |
-| `stmt.values` | Rows as positional arrays (`ReadonlyArray<ReadonlyArray<unknown>>`) — skips object building. |
-| `stmt.raw` | The driver's raw result object, untouched. |
+| `stmt.values` / `stmt.valuesUnprepared` | Positional rows (`ReadonlyArray<ReadonlyArray<unknown>>`), via the normal or unprepared driver path. |
+| `stmt.raw` | Driver-specific result (`unknown`); compiles without name transforms. |
 | `stmt.unprepared` | Execute without the named prepared-statement cache (for poolers such as PgBouncer in transaction mode that cannot keep named statements). Driver-dependent: on the native `@effect/sql-pg` client a query string must still contain exactly **one** statement, because PostgreSQL's extended protocol rejects multi-statement strings. |
-| `stmt.withoutTransform` | Skip the client's row/column name transform for this query. |
-| `stmt.compile()` | `[sql, params]` — inspect what will actually run. |
+| `stmt.withoutTransform` | Skip both query-name and result-name transforms for this statement. |
+| `stmt.compile()` | `[sql, params]` without executing or applying `Statement.CurrentTransformer`. Pass `true` to skip name transforms. |
 
 ```ts
 import { SqlClient } from "effect/sql"
@@ -356,9 +373,9 @@ const [text, params] = sql`select * from ${sql("comp_bands")} where level in ${s
 
 Segment constructors (`literal`, `identifier`, `parameter`, `arrayHelper`, insert/update helpers, and `custom` for driver extensions) are exported for custom dialect or bespoke helper authoring. Fragments and segments carry the `Statement.FragmentTypeId` / `Statement.SegmentTypeId` symbol brands, and `sql` interpolation recognizes only branded values: a plain object that merely *looks* like a fragment or segment (`{ _tag: "Literal", value: "…" }` parsed from JSON, say) binds as an ordinary parameter, never as SQL text. Build fragments and segments with the `sql` tag and the `Statement` constructors, not with object literals. The `Dialect` type — `"sqlite" | "pg" | "mysql" | "mssql" | "clickhouse"` — is the same one `onDialect` keys on.
 
-None of the execution views disables parameter binding: `.raw` and `.values` change the *projection*, `.unprepared` changes the *execution strategy*, and `${}` holes stay bound parameters in all of them.
+These views still separate values from SQL. `Statement.CurrentTransformer` can rewrite a statement at execution time, including each statement in a batch. `.compile()` inspects the original statement, not that rewrite.
 
-> **Note:** Every execution opens a client span named by the OpenTelemetry database conventions — the client's `db.namespace`, else `server.address[:server.port]`, else `db.system.name`, falling back to `sql.execute` (the rule is exported as `Statement.spanName`). Provide `Statement.SpanNameGenerator` (a `Context.Reference` from the span attributes to a name) to rename statement spans for a region, for example `Effect.provideService(effect, Statement.SpanNameGenerator, () => "sql.execute")` for one stable low-cardinality name; the attributes are unchanged. A client's `spanAttributes` option overrides the driver's defaults for the same keys (`db.namespace`, `server.address`, …), and the span name follows the overridden values; `db.query.text` always reflects the executed statement. It carries `db.query.text` — the compiled SQL with placeholders, never the bound parameters — and the Effect execution method in `effect.sql.method`. Text spliced in through `sql.literal` / `sql.unsafe` *is* part of that query text, one more reason to keep values in `${}`. Driver-level spans (connection acquisition, stream pulls) are not parented under the statement span by default; opt in for a region with `Effect.provideService(Statement.SpanPropagationEnabled, true)` (default `false`, ignored while tracing is disabled). `.returning(...)` helpers escape identifiers per dialect and number placeholders correctly when a cached fragment is reused.
+> **Note:** `Statement.spanName` names a statement span from `db.namespace`, then `server.address[:server.port]`, then `db.system.name`, falling back to `sql.execute`. Client `spanAttributes` override driver defaults. To change the name without changing attributes use `Effect.provideService(effect, Statement.SpanNameGenerator, () => "sql.execute")`. `effect.sql.method` records the execution method; `db.query.text` includes the compiled SQL with placeholders, **including literal text**, but not the separate parameter array. To parent driver spans under the statement span use `Effect.provideService(Statement.SpanPropagationEnabled, true)` (default `false`, ignored when tracing is disabled).
 
 **Reach for it when** you need a non-default execution mode (stream, raw, values, unprepared), want to `compile()` and assert on generated SQL, or you're authoring a custom dialect/helper.
 
@@ -366,7 +383,7 @@ None of the execution views disables parameter binding: `.raw` and `.values` cha
 
 `effect/sql/SqlSchema` — unstable
 
-`SqlSchema` bridges a query and a `Schema`. It wraps execution so the request is encoded before running and every returned row is decoded through a result Schema. Each helper is a factory: provide a `Request` schema, a `Result` schema, and an `execute` callback; receive `(input) => Effect<decoded, SchemaError | ..., R>`. The difference between helpers is result cardinality.
+`SqlSchema` turns a query into a function: `Request.Type` → encode → `execute(requestEncoded)` → decode the selected rows → `Result.Type`. The resulting Effect keeps the execution errors and services, adds `SchemaError` and any codec services, and may add `NoSuchElementError` depending on cardinality. `SqlSchema.void` needs no `Result` and does not decode rows.
 
 ```ts
 import { Effect, Schema } from "effect"
@@ -387,7 +404,7 @@ const makeEmployeeQueries = Effect.gen(function*() {
   const getById = SqlSchema.findOne({
     Request: Schema.Int.check(Schema.isGreaterThan(0)),
     Result: Employee,
-    execute: (id) => sql`select * from employees where id = ${id}`
+    execute: (id) => sql`select id, name, level, department_id as "departmentId" from employees where id = ${id}`
   })
 
   // findAll: a parameterized "employees in a department" query, every row decoded
@@ -395,7 +412,8 @@ const makeEmployeeQueries = Effect.gen(function*() {
     Request: Schema.Int.check(Schema.isGreaterThan(0)),
     Result: Employee,
     execute: (departmentId) =>
-      sql`select * from employees where department_id = ${departmentId} order by level`
+      sql`select id, name, level, department_id as "departmentId" from employees
+          where department_id = ${departmentId} order by level`
   })
 
   return { getById, inDepartment } as const
@@ -423,7 +441,7 @@ const makeEmployeeQueries = Effect.gen(function*() {
 | A row that does not decode | `SchemaError` | Corrupt or incompatible stored data. Not "not found". |
 | Statement or connection fault | `SqlError` | Infrastructure. Not "not found" either. |
 
-To show that row decoding really runs, have one repository test insert a row the current schema must reject, such as one in a pre-migration shape.
+**The order matters on writes.** A request encoding error prevents execution. A result decoding error from `insert … returning` happens *after* execution. In autocommit mode the row can already exist. If decoding must succeed for the write to stand, wrap the **whole query function call** in `sql.withTransaction` and let the error escape. Test by returning a column in the wrong shape and checking whether the row remains.
 
 **Reach for it when** you want queries to return real domain types with validation at the boundary instead of hand-casting `unknown` rows.
 
@@ -431,7 +449,7 @@ To show that row decoding really runs, have one repository test insert a row the
 
 `effect/sql/SqlResolver` — unstable
 
-`SqlResolver` builds schema-aware `RequestResolver`s on top of Effect's Request/Batching machinery: many concurrent lookups collapse into one batched SQL query, with requests deduplicated by payload and results mapped back to callers. Describe one logical lookup (its `Id`/`Request` schema, its `Result` schema, and how to map a result back to the requesting caller). When N callers fire that lookup in one batching window, the resolver encodes all inputs, runs a single `IN (...)`-style query, decodes rows, and completes each request from the shared result set.
+`SqlResolver` batches concurrent requests to the same resolver. Build it once, then call `SqlResolver.request(resolver)` to get an ordinary effectful lookup. For each batch it encodes the inputs and passes the non-empty array of valid inputs to your `execute`. **Only `findById` deduplicates equal inputs automatically.** Batching writes with `ordered` or `void` does not make them idempotent.
 
 ```ts
 import { Effect, Schema } from "effect"
@@ -453,7 +471,8 @@ const makeCompBandLoader = Effect.gen(function*() {
     Id: Schema.String,
     Result: CompBand,
     ResultId: (band) => band.level,
-    execute: (levels) => sql`select * from comp_bands where ${sql.in("level", levels)}`
+    execute: (levels) => sql`select level, salary_min as "salaryMin", salary_mid as "salaryMid",
+      salary_max as "salaryMax" from comp_bands where ${sql.in("level", levels)}`
   })
 
   // turn the resolver into a normal effectful function
@@ -474,12 +493,12 @@ const program = Effect.gen(function*() {
 
 | Constructor | Use for |
 | --- | --- |
-| `findById` | One result per id, matched by `ResultId`; missing ids fail with `NoSuchElementError`. Auto-dedupes. |
-| `grouped` | Many results per key, grouped by `ResultGroupKey` back to each request's `RequestGroupKey`. |
-| `ordered` | Positional mapping: result row `i` answers request `i`; mismatched counts raise `ResultLengthMismatch`. |
+| `findById` | First row per id, matched by `ResultId`; missing ids fail with `NoSuchElementError`. Equal ids share a result within the batch. |
+| `grouped` | A non-empty array per `RequestGroupKey`, matched by `ResultGroupKey`. A missing group fails with `NoSuchElementError`, not `[]`. |
+| `ordered` | One row per encoded request in input order. Mismatched counts raise `ResultLengthMismatch`; same count but wrong order silently misroutes rows. An unordered `IN` query is not enough. |
 | `SqlResolver.void` | Batched side-effect writes with no decoded result. |
 
-> **Tip:** Batches are keyed by the active transaction connection, so lookups made inside a `withTransaction` never get merged with reads outside it.
+> **Tip:** The batch key accounts for the contextual client's transaction and the innermost active transaction, not arbitrary application services. Execution and result decoding use the first entry's context. Include tenant identity in the lookup and query, or isolate resolvers per tenant; do not rely on each caller's ambient tenant being read separately. A bad returned row can fail the entire batch.
 
 **Reach for it when** you'd otherwise fire a query per item in a loop or per field in a GraphQL/RPC resolver.
 
@@ -489,7 +508,7 @@ Official guide: [Batching](https://effect.website/docs/v4/batching) (that guide 
 
 `effect/sql/SqlStream` — unstable
 
-`SqlStream` turns a driver's push-based cursor (event emitter, server-side cursor, callback firehose) into an Effect `Stream` with backpressure. It is plumbing that drivers use to implement `statement.stream` and `connection.executeStream`. `asyncPauseResume` registers an emitter with `single`/`array`/`fail`/`end` callbacks and pause/resume hooks; when the internal bounded queue fills, it calls the driver's `onPause` so the database stops pushing rows faster than they are consumed.
+`SqlStream.asyncPauseResume` adapts a pausable driver source to a `Stream`. It registers `single`/`array`/`fail`/`end` callbacks. When an offer finds the buffer full (default size `128`), it calls `onPause`, then `onResume` after that offer completes. Backpressure depends on the source honoring those hooks. A `.stream` property alone does not imply incremental reads: PGlite buffers the query, and unsupported drivers can defect on consumption.
 
 ```ts
 import { Effect, Stream } from "effect"
@@ -498,9 +517,7 @@ import { SqlClient } from "effect/sql"
 // You almost always interact with it via `.stream` on a statement:
 const streamAllEmployees = Effect.gen(function*() {
   const sql = yield* SqlClient.SqlClient
-  yield* sql`select * from employees order by id`.stream.pipe(
-    Stream.runForEach((row) => Effect.log(row)) // rows arrive incrementally, backpressured
-  )
+  return yield* sql`select id from employees order by id`.stream.pipe(Stream.runCount)
 })
 ```
 
@@ -510,7 +527,7 @@ const streamAllEmployees = Effect.gen(function*() {
 
 `effect/sql/SqlError` — unstable
 
-The single typed failure for the whole SQL stack. Every query, transaction, and connection acquire fails with `SqlError`. It wraps a structured `reason` — connection, auth, syntax, constraint, deadlock, serialization, timeout, unknown — each preserving the original driver cause and exposing whether a retry could help. The outer error delegates `message`, `cause`, and `isRetryable` to its reason.
+Statements and connection acquisition expose `SqlError` for database failures. Its `reason` classifies the driver cause; the outer error delegates `message`, `cause` and `isRetryable` to that reason. Transactions also retain the body's error type; schema helpers and migrations add their own errors. `isRetryable` describes the failure, **not whether replaying your operation is safe**.
 
 ```ts
 import { Effect, Schedule, Schema } from "effect"
@@ -520,18 +537,17 @@ class GrantAlreadyExists extends Schema.TaggedError<GrantAlreadyExists>()("Grant
   employeeId: Schema.Int
 }) {}
 
-// One employee, one active equity grant: `unique (employee_id, status)`, which PostgreSQL
+// One grant per employee and status: `unique (employee_id, status)`, which PostgreSQL
 // names equity_grants_employee_id_status_key.
 const grantEquity = Effect.fn("grantEquity")(
-  function*(employeeId: number, shares: number) {
+  function*(employeeId: number, shares: number, grantDate: string) {
     const sql = yield* SqlClient.SqlClient
     return yield* sql`insert into equity_grants ${
-      sql.insert({ employee_id: employeeId, shares, status: "active" })
+      sql.insert({ employee_id: employeeId, shares, grant_date: grantDate, status: "active" })
     }`.pipe(
-      // Retry only the transient reasons (deadlock, serialization, lock/statement timeout,
-      // connection), at most 3 more times. `while`, `times`, and `schedule` must all allow a retry.
+      // Standalone PostgreSQL write. Inside a larger transaction move retry to its outer boundary.
       Effect.retry({
-        while: (e: SqlError.SqlError) => e.isRetryable,
+        while: (e: SqlError.SqlError) => e.reason._tag === "DeadlockError" || e.reason._tag === "SerializationError",
         times: 3,
         schedule: Schedule.exponential("10 millis")
       }),
@@ -548,11 +564,11 @@ const grantEquity = Effect.fn("grantEquity")(
 
 Reasons marked retryable: `ConnectionError`, `DeadlockError`, `SerializationError`, `LockTimeoutError`, `StatementTimeoutError`. Not retryable: `AuthenticationError`, `AuthorizationError`, `SqlSyntaxError`, `UniqueViolation` (carries the violated `constraint`), `ConstraintError`, `UnknownError`. Guards `isSqlError` / `isSqlErrorReason` and the SQLite classifier `classifySqliteError` are included. `ResultLengthMismatch` lives here too (raised by `SqlResolver.ordered`).
 
-**Match the constraint, not just the tag.** A primary-key collision is a `UniqueViolation` too (`equity_grants_pkey` on the table above), so translating every `UniqueViolation` into one domain conflict misreports unrelated bugs. A lost connection, a rejected login, a timeout, a SQL syntax error, or an undecodable row is an infrastructure failure, never a "not found" or a "conflict". Retrying the insert above is safe only because the unique index makes it idempotent: after a `ConnectionError` the first attempt may have committed, and the retry then reports the conflict instead of writing twice.
+**Match the constraint, not just the tag.** A primary-key collision is a `UniqueViolation` too. Verify the reported constraint on your driver: SQLite can supply a column description or `"unknown"` rather than a named index. A unique index prevents two active grants, but cannot tell you whether a reconnect found your own committed attempt or a competitor's grant. To replay a request safely, persist a unique operation id, the request or its fingerprint, and its outcome together. Check all three before returning the previous success.
 
 ### Normalizing errors at a repository boundary
 
-**A repository owns its failures: map the typed channel into one stable domain error, and leave defects alone.** Callers of `EmployeeRepository` should not import a driver error type, and should not have to guess which of `SqlError` or `SchemaError` a method can raise. The repository fails in exactly two places it owns — the statement and the row decode — so that is where the translation goes.
+**Map the typed channel into one stable storage error and leave defects alone.** `EmployeeRepository` owns request encoding, statement execution and row decoding. Map failures around the whole `SqlSchema` call so callers need not guess which stage failed.
 
 ```ts
 import { Context, Data, Effect, Layer, Option, Schema } from "effect"
@@ -631,9 +647,11 @@ const headcount = Effect.gen(function*() {
   // sql.reserve is scoped: the connection returns to the pool when the scope closes
   const conn = yield* sql.reserve
   const values = yield* conn.executeValues("select count(*) from employees", [])
-  return values // [[1234]]
+  return values // e.g. [[1234n]] on native PostgreSQL (count returns int8)
 }).pipe(Effect.scoped)
 ```
+
+`reserve` is not a way to retrieve the current transaction. On native PostgreSQL it requests a separate checkout; on PGlite it can wait for the very permit the surrounding transaction holds. Use the client's tagged statements to join the transaction. The optional `SqlConnection.Borrower` is for a driver that can lend a connection just for one operation; scoped acquisitions still serve streams, transactions and reservations.
 
 Driver authors: a `Connection` may implement the optional `executeBatch(statements)`, which receives compiled `[sql, params]` pairs and returns untransformed rows per statement, ideally in one round trip; without it, `sql.batch` runs `execute` once per statement on the same connection. `SqlClient.make` requires a `driver` name (`"pg"`, `"sqlite-node"`, …, exposed as `sql.driver`), and hand-written `SqlClient` implementations must provide that field. With the unstable `SqlClient.makeWithTransaction`, `acquireConnection` receives the interruption mask's `restore` and returns a scoped connection effect instead of a `[scope, connection]` tuple, and `begin` receives the `BeginTransaction` statement as its second argument; `SqlClient.make` also accepts a `begin` option for databases that need more than one statement to start a transaction. A driver whose acquirer or extra methods read its transaction service directly should pass the stored `[connection, depth]` tuple through `SqlClient.activeTransactionConnection(transaction)` immediately before using the connection: it fails with a `SqlError` once that transaction or an enclosing one has ended. Declare the driver's own service interface with `extends SqlClient.Base` (the client operations without the generic `SqlClient` type id), and tag it as `Context.Service<MyClient, MyClient & SqlClient.SqlClient>` so a yielded driver client is still usable wherever a `SqlClient` is expected — the pattern every shipped driver follows (see the [migration note](#the-driver-packages) below).
 
@@ -643,7 +661,7 @@ Driver authors: a `Connection` may implement the optional `executeBatch(statemen
 
 `effect/sql/Migrator` — unstable
 
-Versioned, transactional schema migrations. Records applied migration ids in a table (`effect_sql_migrations` by default), runs only pending ones in order inside a transaction, detects duplicate ids, and treats a concurrent run as locked rather than racing. A migration is a numbered file (`0003_create_equity_grants.ts`) whose default export is an `Effect` using `SqlClient`. A loader discovers them; the migrator diffs recorded vs. existing and applies the gap. Use the driver's `Migrator.layer({ loader })` so migrations run during layer construction, before the service starts.
+The migrator records applied ids in `effect_sql_migrations` by default. It rejects duplicate ids in the loader and runs only migrations **above the highest recorded id**. It does not fill gaps or compare checksums. Built-in loaders sort by id. A migration file such as `0003_create_equity_grants.ts` exports an `Effect` using `SqlClient` as its default.
 
 ```ts
 // migrations/0003_create_equity_grants.ts
@@ -681,7 +699,7 @@ const MigratorLive = PgMigrator.layer({
   loader: MigratorFileSystem.fromFileSystem("migrations"),
   schemaDirectory: "migrations" // optional: dump schema via pg_dump after success
 }).pipe(
-  Layer.provide(SqlLive),
+  Layer.provideMerge(SqlLive), // provide MigratorLive to the services that need the migrated client
   Layer.provide(NodeServices.layer) // FileSystem + Path for the loader / dump
 )
 ```
@@ -692,7 +710,7 @@ Loaders: `fromFileSystem(dir)` lives in `effect/sql/MigratorFileSystem` (also re
 
 Each run, including one with nothing pending, is wrapped in a `Migrator.run` span carrying the migrations table name as `effect.sql.migrator.table`. A migration with id `0` (such as `0000_init`) runs on a fresh database like any other.
 
-> **Tip:** All pending migrations run inside **one** `sql.withTransaction` (ClickHouse excepted, as above). On PostgreSQL the migrator first takes an `ACCESS EXCLUSIVE` lock on the migrations table, so a concurrent instance waits and then finds nothing pending; on other dialects the loser's conflicting insert into the migrations table is reported as `Locked` and swallowed. Either way nothing is applied twice.
+> **Tip:** The migrator ensures the history table exists, then wraps the pending batch in **one** `sql.withTransaction` (except ClickHouse). PostgreSQL takes an `ACCESS EXCLUSIVE` lock on that table before reading the latest id. Transactional runs insert **all pending ids before running the migrations**. A `ConstraintError` or `UniqueViolation` on that insert becomes `Locked` and returns `[]`; other SQL errors propagate. An empty result is not proof of schema readiness. Schema dumps run only after a non-empty successful batch; a dump failure is logged, not a migration failure.
 
 ### Operating migrations
 
@@ -703,10 +721,10 @@ PostgreSQL migrations-table discovery uses `to_regclass` without intentionally f
 | Rule | Reason |
 | --- | --- |
 | **Never edit an applied migration, and only ever add higher ids.** | The migrator applies files whose id is greater than the **latest recorded id** and compares nothing else: an edited file is silently skipped wherever it already ran, and a lower-numbered migration merged late from another branch never runs at all. |
-| **One pending batch is one transaction — where the database allows it.** | On PostgreSQL a failing migration rolls back the whole batch, earlier files included, and records nothing. Do not assume transactional DDL elsewhere: MySQL commits implicitly around DDL. |
+| **Check DDL transaction semantics.** | On PostgreSQL a failing migration rolls back the pending batch, history rows included. MySQL can implicitly commit around DDL, leaving ids recorded even for work not yet run. Inspect the schema and ledger together after failure. |
 | **Expand → migrate → contract across releases.** | During a rolling deploy old and new binaries share one schema, so additive changes ship first and destructive ones a release later. |
 | **Keep long backfills out of startup.** | `Migrator.layer` runs during Layer construction, inside the migration transaction (and, on PostgreSQL, under the migrations-table lock); a long backfill blocks every replica's boot. Make backfills bounded, observable, restartable jobs. |
-| **Decide who migrates.** | Running on every instance is safe against double-apply, but a dedicated migration job keeps DDL privileges out of the runtime role and keeps failure handling in one place. Verify the locking behavior on the real database. |
+| **Decide who migrates.** | A dedicated job keeps DDL privileges out of the runtime role. Serialize runners on ClickHouse: a crash after applying a migration but before recording it can cause a replay. Verify recovery on the real database. |
 | **Recover forward.** | Ship a fixing migration and rely on restore-tested backups; a down migration is not a backup. |
 | **Test the schema, not the ledger.** | Run migrations from empty *and* from a representative prior snapshot; assert constraints, indexes, defaults, and backfilled values — not merely rows in `effect_sql_migrations`. |
 
@@ -768,7 +786,11 @@ const program = Effect.gen(function*() {
 })
 ```
 
-Pass `softDeleteColumn` and deletes flip that column to `CURRENT_TIMESTAMP` while every read filters out soft-deleted rows automatically. `SqlModel.makeResolvers` returns `RequestResolver`s (`insert`, `insertVoid`, `findById`, `delete`) so model lookups participate in request batching. It is scoped (`SqlClient | Scope`), and requests made through the `insert` resolver also require the model's decoding services, because it decodes the returned row; use `insertVoid` when you do not need the row back.
+The example assumes matching column names (or driver name transforms) and `Date`-valued timestamps. `idColumn` must be present in **select and update**. `Model.GeneratedByDb` omits update too, so use `FieldExcept(["insert"])` as above or `Model.Field` for an explicit set of variants.
+
+`findById` exposes `NoSuchElementError`. In contrast, `insert` and `update` treat an absent returned row as a **defect**, and `updateVoid` and `delete` do not verify a match. For a normal “employee no longer exists” update, write a `SqlSchema.findOneOption` query. With `softDeleteColumn`, generated deletes set `CURRENT_TIMESTAMP` and lookups and updates filter for `is null`; this does not change your own SQL.
+
+`SqlModel.makeResolvers` returns `RequestResolver`s (`insert`, `insertVoid`, `findById`, `delete`) so model lookups participate in request batching. It is scoped (`SqlClient | Scope`), and requests made through the `insert` resolver also require the model's decoding services, because it decodes the returned row; use `insertVoid` when you do not need the row back.
 
 **Reach for it when** a schema model maps cleanly to a table and you want standard CRUD without re-typing insert/update/select shapes — drop to a raw `sql` tagged template for anything bespoke.
 
@@ -778,7 +800,7 @@ Pass `softDeleteColumn` and deletes flip that column to `CURRENT_TIMESTAMP` whil
 
 - **Size pools from the database-wide budget, not per service.** Replicas × `maxConnections`, plus migration jobs, listeners, long streams, and an admin reserve, must fit under the server's connection limit. A bigger pool is not backpressure — bound application admission instead (see [Semaphore](../concurrency/concurrency-coordination#semaphore)).
 - **Know what *holds* a connection.** A transaction, a `.stream`, `sql.reserve`, and a `listen` subscription keep one for their whole lifetime; an ordinary statement borrows one briefly. With `@effect/sql-pg`'s `multiplex`, plain statements share connections, but transactions, streams, and listeners still reserve one each.
-- **Result streaming is driver-dependent.** The native PostgreSQL client streams incrementally on a pinned session and cancels the statement when the stream is abandoned; PGlite's `.stream` runs the query to completion and then emits the rows. Consume streams inside a scope, keep buffers bounded, and prefer keyset pagination over a stream that would hold a connection for hours.
+- **Result streaming is driver-dependent.** The native PostgreSQL client streams incrementally on a pinned session and requests cancellation when the stream is abandoned; PGlite's `.stream` runs the query to completion and then emits the rows. On MSSQL and libSQL consuming `.stream` dies with `executeStream not implemented`. Keep buffers bounded and prefer keyset pagination over a stream that would hold a connection for hours.
 - **Interruption expresses cancellation intent; the driver decides what reaches the server.** `@effect/sql-pg` sends a PostgreSQL `CancelRequest` for an interrupted statement, except on an unpinned multiplexed connection, where cancelling could hit another fiber's query. `@effect/sql-mysql2` stops an interrupted statement or stream with `KILL QUERY` sent over a separate one-off connection, keeps the pool connection until the statement has settled (destroying it if the kill and the statement have not settled within five seconds), and makes statements that share one transaction or reserved connection run one at a time, so a kill reaches only the interrupted statement; an interrupted wait for a connection in `sql.reserve` or `withTransaction` returns at once. On PostgreSQL, a connection whose cancellation the server never confirms rejects every queued and later query with a `ConnectionError` before writing to the socket — including queries on a `PgPool.get` checkout you are still holding — so a late cancel cannot hit an unrelated statement; the pool replaces it. For other drivers, verify whether server-side work is cancelled or merely abandoned.
 - **Watch the pool, and bound the wait.** `PgClient.poolStats` (and `PgPool.stats`) sample `{ idle, used, acquiring, pending, min, max }` for exporting pool metrics, where `acquiring` counts connections being opened right now and `pending` counts borrowers waiting; a single-session client from `makeClient` always reports one used connection. A retired session keeps its `maxConnections` slot until its socket has closed, and zero occupancy does not prove that sockets have finished closing. `acquireTimeout` on `PgClient` / `PgPool` fails a borrower with a `ConnectionError` reason when the pool stays exhausted, `connectRetrySchedule` (a `Schedule<unknown, SqlError>`) retries a checkout whose connection attempt failed with a retryable reason — a socket error, `connectTimeout`, SQLSTATE class `08` — never an authentication failure, and never a statement or transaction body; bound it, or set `acquireTimeout`, which also bounds the retries, because an unreachable server is retried for as long as the schedule allows. `onAcquire` runs an effect in the borrowing fiber after each checkout (per checkout, not per socket); its requirements become requirements of the client layer.
 - **Give readiness probes a short deadline and their own headroom.** A probe that queues behind a saturated pool turns overload into a restart loop. Keep liveness independent of the database.
@@ -821,27 +843,27 @@ export const Database: Layer.Layer<SqlClient.SqlClient, SqlError.SqlError> = use
 
 - **pkg @effect/sql-pg** — PostgreSQL through Effect's **native wire-protocol client** (no `pg`, `pg-pool`, or `pg-types` dependency). Dialect `pg` with `$1` placeholders and `RETURNING`. The native stack handles connection setup, binary codecs, named prepared statements, optional pipelining (`multiplex`), streaming, cancellation, and notifications. `PgClient.layer` / `layerConfig` build a layer; `PgClient.make(PgPoolConfig)` builds a pool and `PgClient.makeClient(PgClientConfig)` a single connection. `PgMigrator` shells out to `pg_dump` for schema dumps. Result decoding, JSON parameters, statement limits, prepared statements, and `listen()` are covered in [Native client behavior: codecs, JSON, and LISTEN](#native-client-behavior-codecs-json-and-listen). Session defaults, TLS mode, and rotating passwords are configured per physical connection ([Session settings at connect time](#session-settings-at-connect-time)). Span names and the `db.namespace`, `server.address`, and `server.port` attributes follow the resolved connection — a `url` included — and `db.namespace` falls back to the user name, as PostgreSQL does, when no database is configured. If the server ends the session mid-transaction, `withTransaction` fails with a typed `SqlError` rather than a defect.
 
-- **pkg @effect/sql-mysql2** — MySQL / MariaDB via the `mysql2` driver. `?` placeholders; inserts/updates use the `LAST_INSERT_ID` + reselect path. Set `disablePreparedStatements: true` to use mysql2's text protocol globally, notably for proxies such as Cloudflare Hyperdrive that do not support `COM_STMT_PREPARE`. Every statement outside a transaction checks out its own pool connection, so an interrupted one can be stopped with `KILL QUERY` (see [Pools, reservations, and streaming](#pools-reservations-and-streaming)); a `SET TRANSACTION …` `BeginTransaction` runs just before `BEGIN`.
+- **pkg @effect/sql-mysql2** — MySQL / MariaDB via `mysql2`. `?` placeholders; `SqlModel` reselects after insert by `LAST_INSERT_ID()` and after update by the supplied id. Set `disablePreparedStatements: true` to use the text protocol globally, for example behind a proxy without `COM_STMT_PREPARE`. Ordinary statements outside transactions check out a pool connection so an interruption can use `KILL QUERY` (see [Pools, reservations, and streaming](#pools-reservations-and-streaming)); a `SET TRANSACTION …` `BeginTransaction` runs just before `BEGIN`.
 
-- **pkg @effect/sql-mssql** — Microsoft SQL Server (Azure SQL). `mssql` dialect with its own identifier quoting and migrations table DDL. Tedious fails a request whose first response packet takes longer than 15 seconds; set `requestTimeout` to change that, or to a zero or infinite duration to disable it. Its extended `MssqlClient` adds `param(type, value, options?)` for typed Tedious parameter fragments and `call(Procedure.compile(...))` for stored procedures; `Procedure.make`, `param`, `outputParam`, and `withRows` track inputs, outputs, and row types. TLS encryption and certificate validation are enabled by default; use `encrypt: false` only for a server without TLS, or `trustServer: true` for an explicitly trusted self-signed certificate.
+- **pkg @effect/sql-mssql** — Microsoft SQL Server (Azure SQL). The `mssql` dialect has its own identifier quoting and migrations table DDL. Tedious fails a request whose first response packet takes longer than 15 seconds; set `requestTimeout` to change that, or to a zero or infinite duration to disable it. For a typed parameter use `MssqlClient`'s `param(type, value, options?)`. Import `{ MssqlTypes }` from `@effect/sql-mssql` for Tedious's `TYPES` values. For stored procedures use `call(Procedure.compile(...))`; `Procedure.make`, `param`, `outputParam`, and `withRows` track inputs, outputs, and row types. TLS encryption and certificate validation are enabled by default. Keep both enabled for production connections.
 
 - **pkg @effect/sql-sqlite-node** — SQLite through Node's built-in `node:sqlite` module (requires Node 22.16+). File-based and synchronous; ideal for tests, CLIs, and local-first apps. The extended client exposes `backup(destination)` with page-count metadata and `loadExtension(path)`; streaming queries and `updateValues` are unsupported. Its default five-second busy timeout and immediate transactions serialize competing writers and can block the event loop while SQLite is busy, so tune them for latency-sensitive applications. A transaction left open by a failed `COMMIT` — a deferred foreign key violation, for example — is rolled back so the connection can be reused.
 
-- **pkg @effect/sql-sqlite-bun** — SQLite using Bun's built-in `bun:sqlite`. Same dialect, zero extra native deps on Bun. `file:` SQLite URI filenames open correctly on Linux, including the `readonly` and `create` options. Streaming queries are not implemented. As with `@effect/sql-sqlite-node`, a transaction left open by a failed `COMMIT` is rolled back so the connection can be reused.
+- **pkg @effect/sql-sqlite-bun** — SQLite using Bun's built-in `bun:sqlite`. `file:` SQLite URI filenames open correctly on Linux, including the `readonly` and `create` options. Streaming queries are not implemented. As with `@effect/sql-sqlite-node`, a transaction left open by a failed `COMMIT` is rolled back so the connection can be reused. On both Bun and Node, `Effect.provideService(query, SqlClient.SafeIntegers, true)` requests `bigint` for SQLite integer reads (default `false`); match the row schema to that choice.
 
-- **pkg @effect/sql-sqlite-wasm** — SQLite compiled to WebAssembly via `@effect/wa-sqlite`, in-memory in the current runtime or connected to an OPFS-backed worker for durable storage. Only the in-memory client can stream query rows; the worker-backed client cannot. `updateValues` is unsupported by this driver.
+- **pkg @effect/sql-sqlite-wasm** — SQLite compiled to WebAssembly via `@effect/wa-sqlite`. Use the in-memory client in the current runtime for streaming rows. For persistent browser storage, run `OpfsWorker.run({ port, dbName })` from `@effect/sql-sqlite-wasm/OpfsWorker` in a worker and connect the client to its port. The worker uses the origin private file system (OPFS) and cannot stream query rows. Neither client supports `updateValues`.
 
 - **pkg @effect/sql-d1** — Cloudflare D1, the edge SQLite service. Bind a D1 database and query it with the same `sql` tagged-template API from a Worker. Its `D1Client.batch(statements)` sends a fixed tuple as one atomic D1 batch — executed directly on the binding, so it cannot join a `SqlClient` transaction — and returns typed results in statement order. Transactions, streaming queries, and `updateValues` are not supported by this driver, and a statement D1 refuses to prepare fails with a typed `SqlError`, including on `.raw` and `.unprepared`.
 
 - **pkg @effect/sql-sqlite-react-native** — SQLite on React Native via `@op-engineering/op-sqlite`. Uses the driver's synchronous query API by default; `AsyncQuery` / `withAsyncQuery` switch a scoped effect to the asynchronous API. Streaming queries and `updateValues` are not supported by this driver.
 
-- **pkg @effect/sql-sqlite-do** — SQLite backed by a Cloudflare Durable Object's storage — per-object strongly-consistent SQL at the edge. Nested `withTransaction` calls roll back independently of their parent, a failure to complete the native storage transaction surfaces as `SqlError`, and storage-backed transactions do not yield to the scheduler automatically (a queued fiber could deadlock the Durable Object's input gate). Explicit asynchronous work inside a transaction is unsupported.
+- **pkg @effect/sql-sqlite-do** — SQLite backed by a Cloudflare Durable Object. Pass `ctx.storage` as `storage` for `withTransaction`; a SQL handle alone does not enable transactions. Nested calls support independent rollback. A native commit failure surfaces as `SqlError`. Storage-backed transactions disable automatic scheduler yields and do not support explicit asynchronous work. `updateValues` is unsupported.
 
 - **pkg @effect/sql-clickhouse** — ClickHouse for analytics/OLAP. `clickhouse` dialect tuned for columnar, append-heavy workloads: its compiler reports the `clickhouse` dialect, so `sql.onDialect` / `onDialectOrElse` fragments pick the ClickHouse branch, and connection validation uses ClickHouse's `ping()` endpoint, with failed health checks as `SqlError`. The client pings once when it is built; set `disableInitialPing: true` to build it without contacting ClickHouse and handle connection failures per statement. `ClickhouseClient.insertQuery` accepts a `columns` option — an array (`["a", "b"]`) to insert into a subset of columns, or `{ except: ["a"] }` for all columns except the listed ones.
 
 - **pkg @effect/sql-libsql** — libSQL / Turso — SQLite-compatible with remote HTTP/edge protocol and embedded replicas. Each client exposes its active transaction through its `transactionService` tag. On remote (`http` and `ws`) clients, independent statements and transactions run concurrently up to the SDK's `concurrency` limit, so concurrent write transactions contend on the server's write lock rather than queueing in the client; local-file, `:memory:`, and embedded-replica clients still run one statement or transaction at a time.
 
-- **pkg @effect/sql-pglite** — PGlite: Postgres compiled to WASM. Genuine pg dialect that runs in-process or in the browser — great for tests and local dev. Its extended client adds `notify` and a scoped `listen(channel)` — an `Effect` yielding a `Queue.Dequeue<string>` of payloads, not a `Stream` — plus `dumpDataDir(compression?)` for portable snapshots, and `refreshArrayTypes` after extensions or schema changes introduce array types.
+- **pkg @effect/sql-pglite** — PostgreSQL compiled to WASM, in-process or in the browser. `PgliteClient.layer()` owns and closes the instance it creates; with `{ liveClient }` the caller owns it. One permit serializes statements, streams and transactions. Do not call `notify`, `dumpDataDir(compression?)` or `refreshArrayTypes` inside a transaction: they also need that permit. `listen(channel)` yields a scoped `Queue.Dequeue<string>` of payloads, not the native client's notification objects. Use `dumpDataDir` for snapshots and `refreshArrayTypes` after adding array types.
 
 ### Session settings at connect time
 
@@ -876,7 +898,7 @@ export const CompDatabase = PgClient.layer({
 })
 ```
 
-The driver checks the fields it owns (empty names, NUL bytes, reserved names, a non-UTF-8 `client_encoding`) before it opens a socket. The pool is lazy, though, so the layer still builds, and the first query fails with a `SqlError` whose reason is `ConnectionError`. That reason reports `isRetryable: true`, so a retry loop around the query spins on a configuration typo; run one query in a readiness check, and let a bounded schedule end any retry.
+**Configuration validation and connectivity are separate.** `PgClient.layer` rejects empty names, NUL bytes, reserved names and non-UTF-8 `client_encoding` **during Layer construction**, even without a query. The `SqlError` has a `ConnectionError` reason with `isRetryable: true`, but rebuilding the same invalid config will not help. By default the pool opens connections on demand: a successful build does not prove that the server accepts your settings. Execute a bounded readiness query.
 
 TLS follows the URL's `sslmode` unless `ssl` is set explicitly. `sslmode=prefer` and `sslmode=allow` both try TLS first and fall back to plaintext only when the server declines the `SSLRequest`; handshake and certificate failures stay fatal. An attacker on the path can make the server appear to decline, so production connections should use `sslmode=require` or `ssl: true`.
 
@@ -886,21 +908,34 @@ TLS follows the URL's `sslmode` unless `ssl` is set explicitly. `sslmode=prefer`
 
 `@effect/sql-pg` speaks the PostgreSQL wire protocol itself — there is no `pg`, `pg-pool`, or `pg-types` dependency. That native stack decides what comes back from a query and what the server will accept as a parameter.
 
-**Result decoding (binary codecs).** `int8` decodes as `bigint`; `date` decodes as a string; `timestamp` and `timestamptz` decode as a `Date` at millisecond precision, with `infinity`, `-infinity`, and any value outside the JavaScript `Date` range (±8.64e15 epoch milliseconds) decoding to an **invalid** `Date` — `Schema.Date` rejects an invalid `Date`, so map those sentinels in SQL if a column can hold them. `bytea` decodes as `Uint8Array`. `oid` and `regclass` both decode as a numeric OID; cast `::text` in SQL to get a readable name. `inet` and `cidr` decode as formatted strings (through the same formatting `NetAddress`, `IpInterface`, and `IpNetwork` use), not as typed `IpInterface` / `IpNetwork` objects. An OID with no registered codec — an enum, an extension type, any other user-defined type — decodes as UTF-8 text, so a scalar enum column returns its label. A value that cannot be text fails with `PgTypes.CodecError`: invalid UTF-8, or a NUL byte, which PostgreSQL text output never contains and binary layouts almost always do — so enum **arrays**, composites, PostGIS geometries, and pgvector `vector` columns fail rather than decode. The error names the column, its type OID, and (for a table column) the table OID and attribute number; it fails only the query that read the row, and the connection, its transaction, and its `LISTEN` channels stay usable. A binary layout with no zero bytes at all (`ltree`, for example) still decodes as garbled text without an error. Register a codec for any of those (below), or cast the column to `text` in SQL, rather than relying on the fallback. Decode rows with `Schema.Date`, `Schema.DateTimeUtcFromDate`, `Model.DateTimeInsertFromDate` / `DateTimeUpdateFromDate`, and `Schema.Literals([...])` for enum columns.
+**Result decoding (binary codecs).** Start the row schema from the driver's values, not the SQL column names:
 
-**Parameters.** A plain array of strings (and `null`s) binds untyped, like a scalar string, so PostgreSQL infers the array type from the statement: `where id = ANY(${ids})` works against a `uuid` column without `PgTypes.array`. Where the statement gives no type — `unnest(${ids})`, `select ${ids}` — add a cast such as `${ids}::text[]`. Arrays of numbers, `bigint`s, `Date`s, or booleans still bind with their element type, and mixing plain strings with elements of another type fails with `PgTypes.CodecError`. A decoded `interval` value (`{ months, days, microseconds }`) binds back as an `interval`, alone or in an array, without `PgTypes.interval`. A plain object parameter is not inferred as JSON — wrap it with `sql.json(value)`. The `timestamp` and `timestamptz` encoders (`PgTypes.timestamp(value)`, `PgTypes.timestamptz(value)`) accept a `Date` or epoch milliseconds; encoding an invalid `Date` fails. A `Date` interpolated with `${}` binds as `timestamptz`, so inserting it into a `timestamp` (without time zone) column converts it through the session `TimeZone`. Either run sessions in UTC ([`TimeZone: "UTC"` at connect time](#session-settings-at-connect-time)) or bind `PgTypes.timestamp(date)`, which stores the `Date`'s UTC fields whatever the session zone is; `timestamptz` round trips preserve the instant in any zone. Otherwise inferred parameters stay permissive: strings bind untyped so the server derives the type from the statement, and safe integers beyond the `int4` range bind as `int8`.
+| PostgreSQL | Default result | Boundary decision |
+| --- | --- | --- |
+| `int8` (including `count(*)`), `numeric` | `bigint`, decimal string respectively | Preserve precision; a `bigint` needs encoding before JSON serialization. |
+| `date`, `timestamp` / `timestamptz` | Date string, `Date` at millisecond precision respectively | Timestamp infinities and out-of-range values produce invalid dates. `Schema.Date` rejects them. Map sentinels in SQL before decoding with `Schema.DateTimeUtcFromDate` or a model date field. |
+| `json` / `jsonb`, `bytea` | Parsed JSON, `Uint8Array` respectively | Validate JSON structure directly; use `Schema.fromJsonString` for JSON stored as **text** instead. |
+| `oid`, `regclass`, `inet`, `cidr` | Numeric OIDs for the first two, formatted strings for the address types | Cast `regclass` to `text` for a readable name. |
+
+For an unknown type OID the driver tries UTF-8. A scalar enum gives its label (use `Schema.Literals`); binary layouts such as enum arrays often contain NUL or invalid UTF-8. The query fails with `SqlError` wrapping a `PgTypes.CodecError` in `reason.cause`, not a `SchemaError`. This field error includes column and type metadata and need not close the connection or its listeners. A binary layout that passes the text checks can still produce garbage. Register a codec (below) or cast to `text` explicitly.
+
+**Parameters.** PostgreSQL infers the type of a plain string or string array (including null elements) from the statement. `where id = ANY(${ids})` works against a `uuid` column. Where there is no type context, as in `unnest(${ids})`, add a cast such as `${ids}::text[]`.
+
+- Arrays of numbers, `bigint`s, `Date`s or booleans bind with their element type. Nested arrays and incompatible mixtures fail during encoding (`SqlError` wrapping `PgTypes.CodecError`). Safe integers beyond the `int4` range bind as `int8`.
+- A decoded `interval` (`{ months, days, microseconds }`) binds back as an interval. Ordinary objects are not inferred as JSON. Use `pg.json(value)` from `const pg = yield* PgClient.PgClient`, not the generic `SqlClient` service.
+- `PgTypes.timestamp(value)` and `PgTypes.timestamptz(value)` accept a `Date` or epoch milliseconds; invalid dates fail. A plain `Date` binds as `timestamptz`, so inserting it into `timestamp` without time zone converts it through the session `TimeZone`. Use [UTC sessions](#session-settings-at-connect-time) or `PgTypes.timestamp(date)` to store UTC fields. Use `timestamptz` to preserve the instant.
 
 **One statement per query string.** The extended protocol rejects more than one statement per string, even through `stmt.unprepared` — split migrations and seed scripts into separate statements.
 
 **Prepared statements are named and on by default**, cached per connection (`preparedStatementCacheSize`, default 100) and namespaced so two connections never collide on the same statement name. Behind a pooler that cannot keep named statements between queries (PgBouncer in transaction mode with `max_prepared_statements = 0`), set `prepare: false`. `multiplex` behind PgBouncer older than 1.26.0 with `max_prepared_statements > 0` can misorder pipelined `Close` responses and fail connections with `Unexpected ParseComplete during close`: set `prepare: false` or upgrade PgBouncer. If a pooler drops prepared statements anyway, the transaction still ends: rollbacks run unprepared, and a pinned session released while its transaction is still aborted is closed rather than returned to the pool. `Statement.unprepared` / `valuesUnprepared` use unnamed extended queries without touching the cache.
 
-**`listen(channel)`** is a **scoped** `Effect` yielding `Queue.Dequeue<PgConnection.Notification, SqlError>` (`{ processId, channel, payload }`), returned only after PostgreSQL confirms `LISTEN`. Take from the queue inside a scope. Because acquisition completes after confirmation, a notification sent right after it returns cannot be missed. The listener holds a connection until the scope closes; a connection failure after `LISTEN` fails the queue with the original `SqlError`, while closing the scope still interrupts.
+**`listen(channel)`** is a scoped `Effect` yielding `Queue.Dequeue<PgConnection.Notification, SqlError>` (`{ processId, channel, payload }`) after PostgreSQL confirms `LISTEN`. Keep the scope open during consumption: a dropped session fails the queue with `SqlError`; closing the scope interrupts it. `pg.notify(channel, payload)` acquires a connection independently of the active transaction. To notify only on commit, run ``sql`select pg_notify(${channel}, ${payload})` `` through the transaction's client instead.
 
 **Ranges and records.** The built-in `int4range`, `int8range`, `numrange`, `daterange`, `tsrange`, and `tstzrange` types, their multiranges, and arrays of both decode to `PgTypes.Range<A>` values (`{ lower, upper, lowerInclusive, upperInclusive, empty }`, with `null` for an unbounded side; a multirange is an array of ranges). Bind them with the matching encoder, such as `PgTypes.tstzrange(range)` or `PgTypes.int4multirange(ranges)`. Anonymous `record` values (`ROW(a, b)`) and `record[]` decode as arrays of their field values.
 
 **Raw results.** `executeRaw` returns a `PgConnection.Result`, the native client's own result shape. `PgClient.queryTextValues(sql, params?)` (also on `PgConnection`) returns field metadata (`name`, `dataTypeId`) plus positional rows of the server's **text** representation (`string | null`), bypassing codecs, the registry, name transforms, and `Statement.CurrentTransformer`; it runs on the active transaction's connection when there is one. Use it where the exact server text matters, such as `numeric` or `timestamptz` with microseconds. `PgConnection.batch` sends several statements in one write and backs `sql.batch` on this driver; batch statements are unnamed, so they skip the prepared-statement cache.
 
-New tuning knobs beyond the ones above include `multiplex` / `multiplexConcurrency` (pipelining several statements over one connection), `maxMessageSize`, and the pool options `minConnections`, `maxConnections`, `idleTimeout`, and `connectionTTL`. Pass `Statement.SpanPropagationEnabled` (default `false`) with `Effect.provideService` to parent driver spans under the statement span.
+The pool defaults to `minConnections: 0`, `maxConnections: 10` and 60 seconds idle timeout. `multiplex` is off by default; enabling it pipelines up to `multiplexConcurrency` statements per connection (default `32`). A slow statement can delay others on the same connection. `connectionTTL` limits session age; `maxMessageSize` bounds protocol messages, not whole query results.
 
 A per-client `PgTypes.Registry` starts from the built-in codecs and overrides them without touching other clients. Use it for enum arrays, and for any type that needs a codec the built-ins do not provide:
 
@@ -920,7 +955,7 @@ const label: PgTypes.Codec<string> = {
 }
 
 const types = PgTypes.makeRegistry()
-// raise_status[] now decodes to Array<string> instead of garbled text.
+// raise_status[] now uses the label codec for each element.
 types.register(raiseStatusOid, label, { arrayOid: raiseStatusArrayOid })
 // Temporary: timestamptz back to epoch milliseconds (arrays follow the element codec).
 types.register(PgTypes.OID.timestamptz, {
@@ -944,11 +979,12 @@ import { Effect, Schedule, Stream } from "effect"
 export const outboxWakeups = Stream.unwrap(Effect.gen(function*() {
   const pg = yield* PgClient.PgClient
   const notifications = yield* pg.listen("payroll_outbox")
-  return Stream.fromQueue(notifications)
+  // Emit once on (re)registration as well as on each notification.
+  return Stream.concat(Stream.succeed(undefined), Stream.fromQueue(notifications).pipe(Stream.as(undefined)))
 })).pipe(
   // A dropped listener connection fails the stream with its SqlError; LISTEN again.
-  Stream.retry(Schedule.exponential("500 millis"))
+  Stream.retry(Schedule.recurs(5).pipe(Schedule.addDelay(() => Effect.succeed("1 second"))))
 )
 ```
 
-> **Note:** Typical usage: build `SqlLive = PgClient.layer({ ... })`, run `PgMigrator.layer({ loader })` on top at startup, define table models as `Model.Class`, derive repositories with `SqlModel.makeRepository`, reach for `SqlResolver` in resolvers to batch lookups, and drop to the `sql` tagged-template API plus `SqlSchema` for anything custom. One client service, swappable driver, typed all the way down.
+> **Note:** `Stream.retry` resets its schedule when the stream emits. Here a successful registration emits a wake-up, so the bound applies to consecutive failed registrations. Observe terminal listener failures and keep polling independently.

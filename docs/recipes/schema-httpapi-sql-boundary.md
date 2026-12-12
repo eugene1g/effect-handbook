@@ -11,7 +11,7 @@ Use one domain Schema across the HTTP contract and SQL result decoder, while kee
 - **Core handler type:** after `EmployeeRepository` is supplied, the HttpApi handler Layer has no business-service requirement. `SqlSchema` retains `SchemaError | SqlError | NoSuchElementError`; this recipe treats those as invariant/infrastructure defects at the repository boundary, so endpoint handlers expose no declared domain error.
 - **Runnable program type:** `Effect<ReadonlyArray<Employee>, SqlError, never>` because building the embedded database Layer can fail.
 - **Required Layers:** PGlite supplies generic `SqlClient`; `EmployeeRepositoryLive` uses it; HttpApiTest additionally needs `Path`, `FileSystem`, `Etag.Generator`, and `HttpPlatform` test Layers.
-- **Lifetime and interruption:** PGlite and the HttpApi test pipeline are scoped by their Layers. Interrupting the caller stops its Effect-side continuation; closing the scope closes the managed embedded database. A `SqlClient.withTransaction` region rolls back on failure or interruption.
+- **Lifetime and interruption:** Layer scope owns the in-memory PGlite database; `Effect.scoped` owns the test client. There is no explicit transaction. Interrupting the caller does not undo an insert the database already committed.
 
 ## Complete file
 
@@ -151,9 +151,13 @@ console.log(JSON.stringify(await Effect.runPromise(runnable)))
 
 ## Why these primitives?
 
-`Employee` is the decoded domain value and the shared contract. HttpApi derives request decoding, response encoding, the typed client, routing, and OpenAPI shape from it. `SqlSchema` encodes requests before execution and decodes unknown driver rows back into `Employee`, preventing unchecked database objects from leaking inward. `SqlClient` remains an injected capability, so PGlite can be replaced by PostgreSQL without changing repository or handler code.
+Follow one create through the program:
 
-`HttpApiTest.groups` exercises real request encoding, routing, response encoding, and client decoding without opening a socket. It is stronger than directly invoking the handler and faster than an external integration server.
+1. `HttpApiTest.groups` builds a client for the selected group. It encodes the `Employee`, routes the request and decodes the payload for the handler without opening a socket. The simple contract checks a positive integer id and two strings, not email syntax.
+2. `SqlSchema.findOne` encodes the request for SQL. The tagged template binds the values separately. `returning` supplies a driver row, which the result schema decodes to `Employee` before HttpApi encodes the response. The client decodes it again.
+3. `list` reads back the table in id order. `findAll` decodes every row and returns `[]` for an empty table. `Schema.Void` means there is no query input; call the function with `undefined`.
+
+`Layer.merge(EmployeesHandlers, Migrations)` builds both branches concurrently. This works because constructing the repository only **defines** queries, and the program waits for both branches before issuing the first request. If the repository needs a table during construction, supply `Migrations.pipe(Layer.provideMerge(DatabaseLive))` to `EmployeesHandlers` instead. That makes the dependency explicit and preserves the shared client.
 
 ## Production variation: a repository error and a declared conflict
 
@@ -167,11 +171,11 @@ import { SqlClient, type SqlError, SqlSchema } from "effect/sql"
 class Employee extends Schema.Class<Employee>("Employee")({
   id: Schema.Int.check(Schema.isGreaterThan(0)),
   name: Schema.String,
-  // The rule lives on the contract: HttpApi rejects a malformed email with 400 before the handler runs.
+  // A minimal format check: a raw request outside this pattern gets a 400 before the handler runs.
   email: Schema.String.check(Schema.isPattern(/^[^@\s]+@[^@\s]+$/))
 }) {}
 
-// Public: declared on the endpoint, serialized to clients — a tag and a safe identifier only.
+// Public response: include the submitted email only if the caller may see this conflict.
 class EmployeeEmailTaken extends Schema.TaggedError<EmployeeEmailTaken>()(
   "EmployeeEmailTaken",
   { email: Schema.String },
@@ -236,7 +240,7 @@ export const EmployeesHandlers = HttpApiBuilder.group(
         Effect.catchTag("RepositoryError", (error) =>
           error.violates("employees_email_key")
             ? Effect.fail(new EmployeeEmailTaken({ email: payload.email })) // an intentional 409
-            : Effect.die(error)) // anything else: a sanitized 500, the full Cause in the server log
+            : Effect.die(error)) // not a declared endpoint error; configure server reporting separately
       ))
   })
 )
@@ -245,14 +249,15 @@ export const EmployeesHandlers = HttpApiBuilder.group(
 Probed on PGlite with the table declared as `constraint employees_email_key unique (email)`: a second employee with the same email fails the typed client with `EmployeeEmailTaken`, while a duplicate *primary key* — also a `UniqueViolation` — stays a defect. Matching on the reason tag alone would have reported the wrong conflict; name your constraints and match on them.
 
 - **Use `Effect.mapError`, not `Effect.catchCause`, at the repository seam.** `catchCause` also captures defects and interruption, so a programming bug would be reported as a routine storage failure and a shutdown could be swallowed.
-- **Absence is a successful empty result.** Map `NoSuchElementError` to a declared `404` only for a lookup that ran and found nothing; a timeout or a lost connection is never "not found".
-- **Decide what an unknown request field means.** By default HttpApi drops a property the payload schema does not declare, so a client's misspelled optional field is silently ignored. Annotating the API with `HttpApi.ParseOptions` `{ onExcessProperty: "error" }` turns it into the same `400` as any other decode failure, matching the `additionalProperties: false` the OpenAPI document already advertises ([HttpApi](../interfaces/http-api#httpapi)).
+- **Interpret absence per operation.** A missing lookup can mean `404`; no row from this unconditional `insert … returning` is an invariant failure. A timeout is neither.
+- **Decoding happens after execution.** Even a `SchemaError` can follow a committed write here. If a malformed returned row must undo the insert, use `sql.withTransaction(insert(employee))` **before** mapping its error. A response lost after commit still needs a durable request id and a way to recover the original outcome; a `409` alone cannot distinguish a replay from a different create.
+- **Decide what an unknown request field means.** The default drops undeclared fields. Use `.annotate(HttpApi.PayloadParseOptions, { onExcessProperty: "error" })` to reject them in this body without tightening headers or query parameters. This affects both server decoding and client encoding ([HttpApi](../interfaces/http-api#httpapi)).
 - **Split the schemas the moment they diverge.** One `Employee` for the endpoint and the row decoder is honest while the public shape and the table coincide. When the table gains an internal column, or a field is renamed, keep a row schema for `SqlSchema` and a DTO for the endpoint, and map between them in the repository — the public contract must not move because a column did.
 - The status table behind these choices is in [HttpApi status mapping](../interfaces/http-api#status-mapping-is-part-of-the-contract); repository error normalization is in [SqlError](../interfaces/sql#sqlerror); making related writes atomic, and delivering side effects only after commit, is the [transactional write with outbox recipe](transactional-write-with-outbox).
 
 ## Proving the boundary
 
-`HttpApiTest` proves codecs, routing, and status mapping, but its typed client cannot send malformed input — encoding fails locally first. To prove that validation lives on the contract, send a raw request through `HttpRouter.toWebHandler` and assert both the `400` and that a counting repository fake was never called; the full test is in [What each test ring proves](../interfaces/http-api#what-each-test-ring-proves).
+The runnable file tests a successful create and list, not the conflict path or network behavior. Exercise the variation with different ids and the same email, then with the same id and different emails. Only the first case should decode as `EmployeeEmailTaken`. For malformed payloads, a typed client can fail locally before dispatch. Send a raw request through `HttpRouter.toWebHandler` and assert both the `400` and that a counting repository fake was never called; see [What each test ring proves](../interfaces/http-api#what-each-test-ring-proves). Re-run repository tests on the production driver to check constraint names and decoded row types.
 
 ## Common wrong alternative
 

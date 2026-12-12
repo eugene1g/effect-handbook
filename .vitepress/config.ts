@@ -149,8 +149,7 @@ export default defineConfig({
           { text: "Module index .md", link: absoluteArtifactUrl("effect-4-modules.md"), target: "_blank" },
           { text: "Standalone HTML", link: "/effect-4-handbook.html", target: "_blank" }
         ]
-      },
-      ...(repositoryUrl ? [{ text: "GitHub", link: repositoryUrl }] : [])
+      }
     ],
     sidebar: siteGroups.map((group) => ({
       text: group.text,

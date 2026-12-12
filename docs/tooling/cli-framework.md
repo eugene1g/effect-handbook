@@ -34,18 +34,17 @@ const program = Command.run(app, { version: "1.0.0" }).pipe(
 
 `effect/cli/Command` — unstable
 
-A `Command<Name, Input, ContextInput, E, R>` is both a typed description of how to parse a command's flags and arguments and an Effect that yields its parsed input when run. Subcommands can `yield* parentCommand` inside their handlers to read the parent's typed config without prop-drilling.
+`Command.make(name, config, handler)` describes how to parse input and run a handler. In `Command<Name, Input, ContextInput, E, R>`, distinguish **running** the command from **reading** it:
 
-Mental model: a command declares what it needs from the CLI (config shape), what it returns (handler Effect), and how it composes with siblings (subcommands) and ancestors (shared flags). `Command.make(name, config, handler)` is the constructor; all other methods decorate it.
-
-Flags declared with `Command.withSharedFlags` are visible to every subcommand handler; a subcommand reads them via `const root = yield* comp`.
+- `Command.run` and `Command.runWith` parse the selected command's `Input` and run its handler, an Effect returning `void` with error `E` and requirements `R`. Selecting a child skips the parent's ordinary flags, positional arguments, and handler.
+- `yield* parentCommand` in a child handler reads the parent's `ContextInput` — **only its shared flags**. It does not run the parent. Declare `withSharedFlags` before wiring the children; these flags can appear on either side of the subcommand name.
 
 > **Note:** `effect/ui` also exports a module named `Command` — UI side effects issued by components, unrelated to this one. Import the CLI module from `effect/cli` (or `effect/cli/Command`), and alias one of them (`import { Command as CliCommand } from "effect/cli"`) in a file that needs both. See [UI](../systems/ui).
 
 ```ts
 import { NodeRuntime, NodeServices } from "@effect/platform-node"
 import { Console, Effect } from "effect"
-import { Argument, Command, Flag } from "effect/cli"
+import { Command, Flag } from "effect/cli"
 
 // Reusable flag — share it across commands
 const outputFormat = Flag.Literals("format", ["table", "json", "csv"]).pipe(
@@ -59,7 +58,7 @@ const comp = Command.make("comp").pipe(
   Command.withSharedFlags({
     format: outputFormat,
     verbose: Flag.Boolean("verbose").pipe(
-      Flag.withAlias("v"),
+      Flag.withAlias("V"), // keep -v for the built-in --version
       Flag.withDescription("Print diagnostic output"),
       Flag.withDefault(false) // an omitted boolean flag is otherwise a MissingOption error
     )
@@ -150,25 +149,30 @@ comp.pipe(
 | --- | --- |
 | `Command.make(name, config, handler)` | Constructor — name + typed config + optional inline handler |
 | `Command.withHandler(fn)` | Attach or replace the handler after construction; the command keeps its existing error type, so validation errors and a replaced handler's errors stay in `E` |
-| `Command.withSubcommands([...])` | Register child commands (union of their errors/requirements flows up) |
+| `Command.withSubcommands([...])` | Register children individually or in `{ group, commands }` groups for help; their errors and remaining requirements flow up |
 | `Command.withSharedFlags({...})` | Parent flags visible inside all subcommand handlers |
-| `Command.withGlobalFlags([...])` | Attach `GlobalFlag` instances (settings, not shared input) |
+| `Command.withGlobalFlags([...])` | Attach actions or settings to this command and its descendants |
 | `Command.withDescription(s)` | Long description shown in `--help` |
 | `Command.withShortDescription(s)` | One-liner shown in parent's subcommand list |
 | `Command.withAlias(s)` | Alternate invocation name (`review start` → `review s`) |
 | `Command.unlisted` | Keep a command invocable but omit it from normal listings/help |
+| `Command.annotate(key, value)` / `Command.annotateMerge(context)` | Attach metadata for `HelpDoc` and `CommandSpec` |
 | `Command.withExamples([...])` | Curated examples shown at the bottom of `--help`; pass `({ commandPath }) => [...]` to derive them from where the command is mounted |
 | `Command.validate(f)` | Check the parsed input before the handler runs (for example mutually exclusive flags). A `CliError` such as `CliError.ValidationError` is shown with help like a parse error; any other error is reported like a handler failure and added to the command's error type (see [below](#validating-input-across-flags)) |
 | `Command.provide(layer)` | Provide a Layer to the handler (static or derived from parsed input) |
-| `Command.provideEffect(effect)` | Run an effect before the handler and provide its result as a service |
+| `Command.provideSync(key, value)` / `Command.provideEffect(key, effect)` | Supply a service to the handler; the second argument can also be a function of parsed input |
+| `Command.provideEffectDiscard(effect)` | Run setup before the handler, discarding its result; accepts a function of parsed input too |
+| `Command.wizard(cmd, { prefix? })` | Prompt for an argument vector without executing it. The default prefix includes the command name; omit it when passing the result to `runWith` |
 | `Command.run({ version })` | Convert to a runnable `Effect` (reads argv from `Stdio`) |
 | `Command.runWith(cmd, cfg)(args)` | Run with an explicit `string[]` — great for testing |
+
+**Order matters.** `Command.provide` and its variants wrap the handler, not parsing or validation. Put them **after** `withSubcommands` to wrap child dispatch too. Likewise, set the parent's own `withHandler` **before** `withSubcommands`: a later `withHandler` replaces the dispatcher.
 
 > **Testing:** `Command.runWith(rootCmd, { version: "1.0.0" })(["grant", "--employee", "e-42", "--shares", "1000"])` runs against explicit `argv`. Its requirements always include `Command.Environment`, so provide `NodeServices.layer` or the in-memory environment shown below.
 
 ### Validating input across flags
 
-`Command.validate(f)` receives the same input as the handler, with defaults, prompts, and wizard answers already applied. Validations run in the order they were added, stop at the first failure, and survive a later `withHandler`. Added after `withSharedFlags`, a validation sees the shared flags; added after `withSubcommands`, it also runs when a subcommand is selected. The error decides how the failure is reported:
+`Command.validate(f)` checks parsed input, including defaults and fallback answers. Validations run in order, stop at the first failure, and survive a later `withHandler`. Add a validation after `withSharedFlags` to see the shared flags. A parent validation added **before** `withSubcommands` runs only for the parent itself; one added **after** also runs on child invocations, after the child parses, with the parent's shared input rather than the child's local options. Validation can use `Command.Environment`, not services supplied only to the handler. The error decides how the failure is reported:
 
 | Validation fails with | Reported as |
 | --- | --- |
@@ -281,7 +285,7 @@ export const CliTestEnvironment = Layer.mergeAll(
 | --- | --- |
 | parsing, defaults, fallbacks, handler wiring, and the typed failure for bad input | that the packaged binary starts, reads real `argv`, and exits with the right status — launch the built artifact once for that (see [Testing an Effect Application](../deep-dives/testing-an-effect-application#the-built-artifact-lane)) |
 
-Assert on the structured error, not on the rendered help text: help tables are aligned by terminal display width (wide, emoji, combining, and zero-width graphemes), so exact column spacing is a formatter detail. Pass `{ renderErrors: false }` when the embedding host owns error rendering; help documents are still printed. To suppress or redirect the built-in help, version, and invalid-invocation output itself, provide a [`CliOutput.Presenter`](#clioutput).
+Assert on the structured error, not on the rendered help text: help tables are aligned by terminal display width (wide, emoji, combining, and zero-width graphemes), so exact column spacing is a formatter detail. Pass `renderErrors: false` alongside `version` when the embedding host owns error rendering. You still get a `Help` event with reason `"Implicit"` instead of `InvalidInvocation`, and the same `ShowHelp.errors` failure. To suppress or redirect built-in help, version, and invalid-invocation output, provide a [`CliOutput.Presenter`](#clioutput).
 
 Use when you need a type-safe CLI application with subcommands, help generation, and shell completions.
 
@@ -316,11 +320,11 @@ const cycleKind = Flag.Literals("kind", ["rsu", "option", "bonus"]).pipe(
 )
 
 // Fall back to an env-var when the flag is absent
-const hrisToken = Flag.String("hris-token").pipe(
-  Flag.withFallbackConfig(Config.String("HRIS_API_TOKEN"))
+const hrisToken = Flag.Redacted("hris-token").pipe(
+  Flag.withFallbackConfig(Config.Redacted("HRIS_API_TOKEN"))
 )
 
-// Redacted string — value is masked in help and logs
+// Redacted after parsing; command-line arguments themselves are still visible to the OS.
 const apiSecret = Flag.Redacted("api-secret")
 
 // Optional — yields Option<string>, None when omitted
@@ -342,7 +346,7 @@ const employeeId = Flag.String("employee").pipe(
 
 ### Flag constructors at a glance
 
-Key APIs: Flag.String, Flag.Boolean, Flag.Int, Flag.Finite, Flag.Date, Flag.Literals, Flag.ChoiceWithValue, Flag.Path, Flag.File, Flag.Directory, Flag.Redacted, Flag.FileText, Flag.FileParse, Flag.FileSchema, Flag.KeyValuePair
+Use `Flag.String`, `Boolean`, `Int`, `Finite`, `Date`, or `Redacted` for single values; `Literals` to keep the selected key and `ChoiceWithValue` to map keys to arbitrary values. `Path`, `File`, and `Directory` return absolute paths; `FileText`, `FileParse`, and `FileSchema` read the file. `KeyValuePair` collects repeated assignments. `Flag.Never` is a placeholder that cannot parse a value. `Flag.withHidden` removes a flag from help and completions, not from parsing.
 
 ### Validation, alternatives, and awkward values
 
@@ -350,7 +354,7 @@ Key APIs: Flag.String, Flag.Boolean, Flag.Int, Flag.Finite, Flag.Date, Flag.Lite
 import { Schema } from "effect"
 import { Flag } from "effect/cli"
 
-// Validate or transform the parsed string with any Schema: bad input is a parse error,
+// Decode the parsed string with a compatible schema: bad input is a parse error,
 // so the handler only ever sees a valid value.
 const Email = Schema.String.check(
   Schema.isPattern(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, { message: "Expected an email address" })
@@ -358,17 +362,17 @@ const Email = Schema.String.check(
 const approver = Flag.String("approver").pipe(Flag.withSchema(Email))
 
 // Alternatives: try --plan-file, then --plan-url. The result is a union...
-const planSource = Flag.File("plan-file").pipe(
+const planSource = Flag.File("plan-file", { mustExist: true }).pipe(
   Flag.orElse(() => Flag.String("plan-url"))
 )
 
-// ...or a Result that records WHICH flag supplied the value.
-const planSourceTagged = Flag.File("plan-file").pipe(
+// ...or a Result: Success(file) or Failure(url). Either is a successful parse.
+const planSourceTagged = Flag.File("plan-file", { mustExist: true }).pipe(
   Flag.orElseResult(() => Flag.String("plan-url"))
 )
 
 // An alternative chain can be optional as a whole: None when neither flag is present.
-const optionalPlanSource = Flag.File("plan-file").pipe(
+const optionalPlanSource = Flag.File("plan-file", { mustExist: true }).pipe(
   Flag.orElse(() => Flag.String("plan-url")),
   Flag.optional
 )
@@ -378,15 +382,17 @@ const _ = [approver, planSource, planSourceTagged, optionalPlanSource]
 
 | Situation | Behavior |
 | --- | --- |
+| Both alternatives are valid | the primary wins, regardless of argument order. To reject the combination, parse two optional flags and use [`Command.validate`](#validating-input-across-flags) |
 | Neither flag of an `orElse` chain is given | the chain fails with `MissingOption` naming the *last* alternative; wrap it in `Flag.optional` or `Flag.withDefault` to make absence legal |
 | The primary flag of an `orElse`/`orElseResult` chain is given an invalid value and the alternative is absent | fails with the primary's `InvalidValue`, even under `Flag.withDefault`: a default covers absence, not a bad value. A valid alternative still wins; when both are invalid, the error names the last one |
 | `filter`, `filterMap`, `mapTryCatch`, or `withSchema` rejects the value an `orElse` chain selected | `CliError.ValidationError` with the validation message, not a defect |
 | A `KeyValuePair` value contains `=` | only the first `=` splits: `--label note=a=b` yields `{ note: "a=b" }` |
 | A value begins with `-` and parses as a number (`-3`, `-3.70`, `-2e5`) | parses as a value either way: `--delta -5` and `--delta=-5` both set `delta` to `-5` |
-| A value begins with `-` but is not numeric, such as a string flag value of `-x` | write it inline: `--label=-x`. The spaced form `--label -x` reads `-x` as another flag and fails with `UnrecognizedOption` |
+| A string flag's value begins with `-` but is not numeric | write it inline: `--note=-x`. The spaced form `--note -x` treats `-x` as another option, leaving `--note` without a value |
 | A boolean flag is omitted | `MissingOption`, unless the flag has a default, is optional, or has a fallback |
+| A positional value looks like a boolean literal | `--dry-run no` consumes `no` as `false`. Use `--dry-run -- no` to enable the flag and keep `no` positional. A negated flag such as `--no-dry-run` rejects an explicit boolean value |
 | A single-valued flag is given twice (`--shares 1 --shares 2`) | rejected with `InvalidValue` (expected "at most 1 value") instead of keeping the first; use `Flag.atLeast`, `Flag.atMost`, or `Flag.between` to accept repeats. `KeyValuePair` flags still merge their occurrences |
-| A short cluster with an inline value (`-vn=3`) | split into `-v -n=3`; a single dash before a multi-character name (`-num=3`) is split the same way, so write `--num=3` |
+| A short cluster with an inline value (`-Vn=3`) | split into `-V -n=3`; a single dash before a multi-character name (`-num=3`) is split the same way, so write `--num=3` |
 | `--=value` | passed through as a plain value, not an empty-named flag |
 
 ### GNU-style optional flag values
@@ -397,6 +403,7 @@ const _ = [approver, planSource, planSourceTagged, optionalPlanSource]
 import { Flag } from "effect/cli"
 
 const color = Flag.Literals("color", ["auto", "always", "never"]).pipe(
+  Flag.withAlias("c"),
   Flag.withOptionalValue("auto"),
   Flag.optional
 )
@@ -415,9 +422,9 @@ Use when you need named `--` options for type-safe command configuration.
 
 `effect/cli/Argument` — unstable
 
-Positional command-line arguments — values without a `--name` prefix. `Argument<A>` is structurally identical to `Flag<A>` with nearly the same constructor surface; the distinction is named vs positional.
+Positional arguments share most constructors with flags, but `Argument<A>` and `Flag<A>` have different `Param` kinds. Use `--` to keep a token such as `-x` positional.
 
-Arguments resolve in declaration order. `Argument.variadic` collects all remaining positionals into an array. Only one variadic argument is allowed per command, and it must be last.
+Arguments consume values in declaration order, without backtracking. Put an unbounded `Argument.variadic` last: it consumes everything left. A bounded `Argument.between(1, 2)` **can** precede another argument, but it takes two values if available, even if the next argument is required. Zero values with a positive minimum gives `MissingArgument`; a nonzero count below the minimum gives `InvalidValue`. Leftovers no parameter consumes give `UnexpectedArgument`.
 
 ```ts
 import { Argument } from "effect/cli"
@@ -447,7 +454,7 @@ const planFile = Argument.FileText("plan-path").pipe(
 const reviewAction = Argument.Literals("action", ["start", "close", "reopen"])
 ```
 
-> **Tip:** Options can appear before or after positional arguments: both `comp grant e-42 --shares 1000` and `comp grant --shares 1000 e-42` are accepted.
+> **Tip:** Options can appear before or after positional arguments. If `grant` declared `employeeArg` instead of the `--employee` flag above, both `comp grant e-42 --shares 1000` and `comp grant --shares 1000 e-42` would work.
 
 Variadic bounds and defaults interact. `Argument.variadic` accepts zero or more values, so omission already parses — to `[]` — and a `withDefault` placed after it never applies. Require at least one value, and the default becomes reachable:
 
@@ -478,7 +485,9 @@ Use when the natural invocation uses positional subjects (file paths, resource I
 
 `effect/cli/Param` — unstable
 
-The shared machinery powering both `Flag` and `Argument`. A `Param<Kind, A>` carries a `Kind` type tag (`"flag"` or `"argument"`) determining tokenisation. All combinators (`withDefault`, `optional`, `map`, `mapEffect`, `filter`, `withFallbackConfig`, `withFallbackPrompt`, `withSchema`) are implemented once in `Param` and re-exported by both `Flag` and `Argument` (`variadic` is on `Argument` only).
+The shared machinery powering both `Flag` and `Argument`. `Param<Kind, A>` distinguishes `"flag"` from `"argument"`. Both modules expose `withDefault`, `optional`, `map`, `mapEffect`, `filter`, `withFallbackConfig`, `withFallbackPrompt`, `withSchema`, and repetition bounds. Only `Argument` directly exports `variadic`; use `Flag.atLeast(0)` for zero or more occurrences of a flag.
+
+**Fallbacks handle missing input, not invalid input.** In `flag.pipe(Flag.withFallbackConfig(config), Flag.withFallbackPrompt(prompt), Flag.withDefault(value))` the order is CLI → configuration → interactive prompt → default. Missing config preserves the original missing-input error; malformed config becomes `InvalidValue` and stops the chain. An unavailable or cancelled prompt restores the missing-input error. Moving `withDefault` or `optional` to the front consumes absence before the other fallbacks can run. Put validation *after* the chain if it should check fallback values too.
 
 Rarely imported directly in application code — use `Flag` and `Argument` instead. Relevant when building custom param combinators or reading the parsing internals.
 
@@ -498,25 +507,25 @@ Use when building abstractions over the CLI library — custom combinators that 
 
 `effect/cli/Primitive` — unstable
 
-Leaf-level value parsers converting raw CLI strings into typed TypeScript values. Each `Flag.*` and `Argument.*` constructor wraps a `Primitive`. A `Primitive<A>` is essentially `(rawString: string) => Effect<A>` with a display name; the framework derives shell completion types from `_tag`.
+`Primitive<A>.parse(raw)` returns an `Effect<A, string, Command.Environment>`. It is the surrounding `Param` that turns a failure string into a structured `InvalidValue` with the parameter name and rejected token. The framework derives shell completion types from `_tag`.
 
 - **Primitive.String** — Identity: accepts any string.
 
-- **Primitive.Boolean** — Accepts `true/false/yes/no/on/off/1/0`. Recognises `--no-<flag>` canonical negation.
+- **Primitive.Boolean** — Accepts `true/false`, `yes/no`, `y/n`, `on/off`, and `1/0` (case-sensitive). The flag parser handles `--no-<flag>` negation.
 
-- **Primitive.Int / Primitive.Finite** — Schema-validated numeric parsers. Produces a structured `InvalidValue` error on bad input.
+- **Primitive.Int / Primitive.Finite** — Schema-validated integer and finite-number parsers.
 
-- **Primitive.Date** — Parses ISO-8601 date strings into `Date`.
+- **Primitive.Date** — Requires a valid JavaScript `Date`, not a strict ISO-8601 spelling. A runtime can accept other formats or normalize an impossible date. Use a string with explicit validation when the input format matters.
 
 - **Primitive.Choice** — Restricts value to a fixed string set; drives completion script's value list.
 
-- **Primitive.Path** — `Primitive.Path(pathType, mustExist?)` validates existence and type (`file | directory | either`) against the real filesystem at parse time.
+- **Primitive.Path** — `Primitive.Path(pathType, mustExist?)` resolves relative paths against `Path` and checks `FileSystem`. By default even `Flag.File` and `Argument.Directory` allow missing paths. Existing paths must match the requested kind (`"file"`, `"directory"`, or `"either"`). Pass `{ mustExist: true }` to the flag or argument constructor to require an existing path; `false` does not require absence.
 
-- **Primitive.Redacted** — Returns `Redacted<string>`; masked in help output and Effect logging.
+- **Primitive.Redacted** — Returns `Redacted<string>`; this does not erase the original token from shell history or process arguments. Prefer configuration or a password prompt for secrets.
 
 - **Primitive.FileText / FileParse / FileSchema** — Reads a file at the given path and returns its text, parsed INI/JSON/TOML/YAML, or Schema-decoded value. `FileParse()` infers from `.ini`, `.json`, `.toml`, `.yaml`, or `.yml`; `{ format }` overrides detection.
 
-- **Primitive.KeyValuePair** — Parses `KEY=VALUE` pairs; multiple appearances merge into `Record<string, string>`. Only the first `=` separates key from value, so values may themselves contain `=`.
+- **Primitive.KeyValuePair** — Splits one `KEY=VALUE` on the first `=`. Both sides must be nonempty. `Flag.KeyValuePair` and `Argument.KeyValuePair` require at least one pair and merge repeats into `Record<string, string>`; the last value for each key wins.
 
 Use when inspecting what type a flag or argument represents (e.g. documentation generation or custom completion logic) — `_tag` is the canonical discriminant.
 
@@ -524,11 +533,11 @@ Use when inspecting what type a flag or argument represents (e.g. documentation 
 
 `effect/cli/Prompt` — unstable
 
-Interactive terminal prompts. A `Prompt<A>` is an Effect that runs a TUI render loop and yields a typed value on confirmation. Prompts compose with `Effect.gen`, chain with `Prompt.flatMap`, and collect with `Prompt.all`.
+`Prompt<A>` is an `Effect<A, Terminal.QuitError, Prompt.Environment>`: yield it directly in `Effect.gen`, chain with `Prompt.flatMap`, or collect with `Prompt.all`. Its environment is `FileSystem`, `Path`, and `Terminal`.
 
-Each prompt has three phases: render (write ANSI), process (receive keypress, return next state or final value), clear (erase frame). The CLI connection is `Flag.withFallbackPrompt` (and `Argument.withFallbackPrompt`): when a required flag is absent, the prompt runs automatically — but only when [`TerminalCapabilities`](#terminalcapabilities) reports `canPrompt`. Otherwise the prompt is not built or shown and the parse fails with the original `MissingOption` / `MissingArgument`, so a CI job or piped invocation fails instead of hanging. Pass the `Prompt` or an `Effect` yielding one directly.
+**Who starts the prompt matters.** `Flag.withFallbackPrompt` and `Argument.withFallbackPrompt` accept a prompt or an Effect building one. Only missing input and [`TerminalCapabilities`](#terminalcapabilities)`.canPrompt` together trigger it. If prompting is disabled the builder never runs. If the user quits a fallback prompt, parsing restores the original `MissingOption` or `MissingArgument`. A direct prompt and `--wizard` don't check `canPrompt` for you. A `QuitError` escaping an ordinary handler becomes an interruption in the runner; quitting `--wizard` prints a cancellation message and succeeds.
 
-Prompts and the command wizard respect `NO_COLOR`, suppressing color/style escapes but retaining cursor and redraw controls: this is not a plain non-interactive transcript mode. Terminal input is acquired only when a prompt needs user input, so constant fallback prompts leave piped stdin untouched.
+By default prompts and the wizard use `Prompt.Theme.colors` (stdout is a TTY and no nonempty `NO_COLOR`), independently of `TerminalCapabilities.canColor`. Turning colors off leaves cursor and redraw controls intact. `Prompt.succeed(value)` needs no terminal input.
 
 ```ts
 import { Effect } from "effect"
@@ -585,7 +594,7 @@ const raiseWizard = Effect.gen(function*() {
   return { rating, approved, aboveBand: false }
 })
 
-// Fallback prompt on a flag: if --employee is omitted, the prompt fires.
+// Ask only if --employee is omitted and the terminal can prompt.
 // Pass the Prompt directly — no callback wrapper.
 const employeeFlag = Flag.String("employee").pipe(
   Flag.withFallbackPrompt(Prompt.String({ message: "Employee ID: " }))
@@ -594,9 +603,9 @@ const employeeFlag = Flag.String("employee").pipe(
 
 ### Built-in prompt types
 
-Key APIs: Prompt.String, Prompt.Password, Prompt.Hidden, Prompt.Confirm, Prompt.Select, Prompt.AutoComplete, Prompt.MultiSelect, Prompt.Toggle, Prompt.Int, Prompt.Number, Prompt.Date, Prompt.List, Prompt.File, Prompt.Custom
+Use `Prompt.String` for text, `Prompt.Password` for masked input, and `Prompt.Hidden` for no echo (both secret prompts return `Redacted`). Choose `Confirm` or `Toggle` for booleans; `Select`, `AutoComplete`, or `MultiSelect` for choices; `Int`, `Number`, `Date`, `List`, or `File` for specialized input.
 
-> **Example:** The `employeeFlag` above accepts `--employee e-42`; when the flag is omitted, it asks for the employee id interactively.
+`Prompt.Custom(handlers)` runs a render/process/clear loop. `Prompt.Custom(events, handlers)` also listens to a `Queue.Dequeue<A, never>`: `process` receives a tagged `Input` (keystroke) or `Event` (queued value). Use this to redraw choices as results arrive without waiting for a keypress.
 
 ### Theming prompts
 
@@ -638,9 +647,9 @@ const asciiTheme = Prompt.makeTheme({
 const themedWizard = wizard.pipe(Effect.provideService(Prompt.Theme, asciiTheme))
 ```
 
-Theme fields: `prefix`, `pointer`, `pointerSmall`, `ellipsis`, `tick`, `arrowUp`, `arrowDown`, `checkboxOn`, `checkboxOff`, `descriptionSeparator`, `passwordMask`, `toggleSeparator`, and the colors `primaryColor`, `mutedColor`, `successColor`, `errorColor`, `submittedColor`. Setting a symbol to the empty string removes both the symbol and its adjacent spacing.
+Theme fields: `prefix`, `pointer`, `pointerSmall`, `ellipsis`, `tick`, `arrowUp`, `arrowDown`, `checkboxOn`, `checkboxOff`, `descriptionSeparator`, `passwordMask`, `toggleSeparator`, the `colors` switch, and `primaryColor`, `mutedColor`, `successColor`, `errorColor`, `submittedColor`. Empty markers such as `prefix: ""` omit their adjacent padding; empty separators still leave labels spaced apart.
 
-Notable current prompt behavior: `Prompt.Select` and `Prompt.MultiSelect` without a `message` show only the choices and, on submit, a tick followed by the selected titles; `Prompt.Date` does not carry typed digits into the next field on Tab, including when navigation wraps; `Prompt.AutoComplete` and `Prompt.File` do not swallow `j` and `k` while a filter query is being typed; `Prompt.Int` and `Prompt.Number` keep a typed minus sign before a zero, so `-0.05` submits `-0.05`; and `Prompt.List` splits the line on its `delimiter` (default `","`), where an explicit empty string splits it into single characters.
+`Prompt.Select` and `Prompt.MultiSelect` without a `message` show only the choices and, on submit, a tick followed by the selected titles. `Prompt.Date` clears the digit buffer on Tab, including when navigation wraps. `Prompt.AutoComplete` and `Prompt.File` accept `j` and `k` in a filter query. `Prompt.Int` and `Prompt.Number` keep a minus sign before a zero while typing, so **`Prompt.Number`** can submit `-0.05`. `Prompt.List` splits on `delimiter` (default `","`); `""` splits into individual UTF-16 code units.
 
 Test prompts by scripting keystrokes with [`TestTerminal`](./testing-dev-tooling#testterminal): a prompt that still needs input when the script runs out fails with `Terminal.QuitError` rather than hanging. `Prompt.run` requires `FileSystem` and `Path` as well as `Terminal`.
 
@@ -652,7 +661,7 @@ Use when you want wizard-style interactive CLIs or need to prompt for a required
 
 The intermediate data structure for a command's help page. Captures description, usage line, flag/argument docs, inherited and global flag docs, subcommand listing, and examples — before any string formatting. Shared flags declared on ancestor commands arrive in `inheritedFlags` (rendered as an `INHERITED FLAGS` section), not in `flags`; `commandPath` and `globalFlagsScope` record where the command and its global flags are declared. Rendering is delegated to `CliOutput.Formatter`.
 
-`HelpDoc` is to `--help` output what `Schema` is to JSON serialization: a structured description renderable multiple ways (plain text, ANSI, Markdown, JSON). The CLI framework builds it automatically from the command tree; inspect or transform it for custom tooling.
+Use `HelpDoc` for presentation, not to infer parser requirements. Its flag aliases include dashes, and it marks boolean and global flags as not required even when omission would fail parsing. For example, a bare `Flag.Boolean` is required in [`CommandSpec`](#commandspec) and at runtime, not in `HelpDoc`.
 
 ```ts
 import { Context, Option as O } from "effect"
@@ -722,7 +731,7 @@ comp --completions fish > ~/.config/fish/completions/comp.fish
 
 For PowerShell, save `comp --completions powershell > comp-completion.ps1` and dot-source the script from your profile (`. ./comp-completion.ps1`). Regenerate scripts after changing the command tree.
 
-To generate completions programmatically (e.g. in a build script or test), `Completions.fromCommand(command)` converts an existing `Command` tree into a `CommandDescriptor` — the same one `--completions` uses, with shared flags, aliases, and negations, and without hidden flags or unlisted subcommands:
+`Completions.fromCommand(command)` converts a command tree into a `CommandDescriptor` with shared flags, declared globals, aliases and negations, excluding hidden flags and unlisted subcommands. **It omits built-ins by default.** To match `--completions`, pass `{ builtIns: GlobalFlag.BuiltIns }` or your configured list. The descriptor keeps only reachable spellings: if a local `--version` shadows the built-in, the global can survive as `name: "v", short: true`. Supply aliases **without** dashes; the generator adds them.
 
 ```ts
 import { Completions } from "effect/cli"
@@ -736,7 +745,7 @@ const descriptor: Completions.CommandDescriptor = {
   flags: [
     {
       name: "format",
-      aliases: ["-f"],
+      aliases: ["f"],
       description: "Output format",
       type: { _tag: "Choice", values: ["table", "json", "csv"] }
     }
@@ -749,13 +758,13 @@ const descriptor: Completions.CommandDescriptor = {
       flags: [
         {
           name: "employee",
-          aliases: ["-e"],
+          aliases: ["e"],
           description: "Employee ID",
           type: { _tag: "String" }
         },
         {
           name: "shares",
-          aliases: ["-s"],
+          aliases: ["s"],
           description: "Number of RSU shares",
           type: { _tag: "Int" }
         },
@@ -874,7 +883,9 @@ export const rows = Option.map(CommandSpec.resolve(cli, ["app", "push"], { built
 
 Built-in and user-defined flags that intercept parsing before the normal handler runs. A global flag is either an `Action` (runs a side-effect and exits) or a `Setting` (provides a context service to the handler). Built-ins: `Help`, `Version`, `Wizard`, `Completions`, `LogLevel`.
 
-Global flags have higher precedence than all other parsing. `Action` globals exit; `Setting` globals inject a context value (e.g. `LogLevel` sets the minimum log level for the handler's Effect runtime).
+1. **Resolve spellings and scope.** A local flag on the selected command or an inherited shared flag can shadow a global spelling. For example, a local `--version` still leaves `-v` for the built-in unless that alias is also taken. A global declared on one branch is not available on a sibling.
+2. **Run the first present action in registration order**, not argument order. Global token and scope errors can prevent dispatch, but `--help` can skip missing required options and invalid setting values. Presence, not truthiness, triggers an action: even `--help=false` requests help.
+3. **Otherwise parse and validate command input, then parse settings** and provide them to the handler. Every active setting is parsed, even if absent: give it a default or make it optional if omission is allowed. `--log-level` changes the handler's minimum log level, not the level used during parsing.
 
 Constructors: `GlobalFlag.Action({ flag, run })` for action flags; curried `GlobalFlag.Setting(id)({ flag })` for setting flags. A setting is a `Context.Service` the handler can `yield*` to read the parsed value.
 
@@ -926,20 +937,22 @@ const grantWithGlobals = grantCmd.pipe(
 | Flag | Type | Effect |
 | --- | --- | --- |
 | `--help / -h` | Action | Renders help doc and exits |
-| `--version / -v` | Action | Prints `name version` and exits |
+| `--version / -v` | Action | Prints the root name and version (e.g. `comp v1.0.0`) and exits |
 | `--wizard` | Action | Runs the interactive wizard for the selected command |
 | `--completions <bash\|zsh\|fish\|powershell\|sh\|pwsh>` | Action | Prints completion script and exits (`sh` aliases `bash`; `pwsh` aliases `powershell`) |
-| `--log-level <level>` | Setting | Sets runtime minimum log level |
+| `--log-level <level>` | Setting | `all`, `trace`, `debug`, `info`, `warn` or `warning`, `error`, `fatal`, `none`. Omitted: `yield* GlobalFlag.LogLevel` gives `Option.none()` and leaves the minimum unchanged |
 
 > **Note:** `GlobalFlag.BuiltIns` is ordered `Help`, `Version`, `Wizard`, `Completions`, `LogLevel`; the first present action wins. `Command.withGlobalFlags` attaches application-specific actions or settings to a command and its descendants.
 
-`--wizard` prompts for each parameter of the selected command, prints the equivalent command line, and asks whether to run it. Two details matter for what it prints:
+`--wizard` asks for shared flags at a branch, lets you select a visible child, then prompts for the leaf command's flags and arguments. It prints a preview and asks whether to run it. **Keep parameter transforms free of side effects**: the wizard parses each supplied answer and the runner parses the generated arguments again on confirmation. `Command.validate` runs on the confirmed invocation.
 
-- **Secrets are masked in the rendered command.** A `Flag.Redacted` parameter is collected with `Prompt.Password`, and the printed command shows `<redacted>` in place of the value while the real value is passed to the run.
+The wizard needs a single underlying parameter for each prompt. `Flag.orElse` and `orElseResult` combine multiple parameters and cause a defect here. If you need both alternatives and wizard mode, use two optional flags with `Command.validate` instead.
+
+- **Newly prompted secrets are masked.** A `Flag.Redacted` answer is collected with `Prompt.Password`, and the preview shows `<redacted>` while the real value is passed to the run. Do not put secrets in the preserved command prefix: it is echoed verbatim.
 - **Values that look like flags are written inline.** A collected value beginning with `-` is emitted as `--delta=-5` rather than `--delta -5`, so the lexer cannot mistake it for a flag or for the `--` delimiter.
 - **Already typed input is replaced, not repeated.** Flags and arguments typed for the selected command before `--wizard` are dropped from the printed command and asked for again; parent shared flags and subcommand names are kept. For a command without subcommands, positional answers follow a `--` separator, so they cannot be read as the value of a preceding boolean flag.
 
-Invalid values for a global flag show the command help like any other parse error. `--help` and `--version` print through `CliOutput.Presenter` (by default the `Console` service) and **succeed**; they are not failures. A parent command invoked without a subcommand fails with `ShowHelp` and an empty `errors` list, which maps to exit code `0`.
+`--help` and `--version` print through `CliOutput.Presenter` and **succeed**. Without an action or a selected child, the parent's own handler runs if its input parses. Only a command without a handler falls back to implicit help (`ShowHelp` with no errors, exit code `0`).
 
 Use when you need a flag that short-circuits command dispatch or provides context-level configuration to every handler in the tree.
 
@@ -947,11 +960,11 @@ Use when you need a flag that short-circuits command dispatch or provides contex
 
 `effect/cli/CliError` — unstable
 
-The typed error union for the CLI parser. `CliError.CliError` is what `Command.run` may fail with — a discriminated union covering every parser and runner failure mode. `NodeRuntime.runMain` handles these automatically (the runner has already printed them; the exit code comes from the error); match on `_tag` when embedding a CLI in a larger Effect application or writing integration tests.
+`Command.run` exposes `E | CliError.CliError`; `Command.runWith` explicitly excludes `Terminal.QuitError` from `E`. Both convert an escaping `QuitError` to interruption at runtime. Match on `_tag` when embedding the CLI; otherwise leave `ShowHelp` for `NodeRuntime.runMain` to use its exit code without logging the error again.
 
-**Parse and validation failures arrive wrapped.** The runner collects them, prints the help page plus the rendered errors, and fails with a single `ShowHelp` whose `errors` array holds the structured causes (`InvalidValue`, `MissingOption`, `UnknownSubcommand`, …). A `catchTag("InvalidValue", …)` placed on `Command.run` therefore never fires for bad input; inspect `ShowHelp.errors` instead. `UserError` and any error type of your own handlers, or of your own [`Command.validate`](#validating-input-across-flags) rules, reach the caller directly.
+**The stage decides what to catch.** A `CliError` during normal argument parsing or [`Command.validate`](#validating-input-across-flags), even `UserError`, is presented with help and arrives inside `ShowHelp.errors`. Routing can report several problems; parameter parsing and validation stop at the first failure. A non-CLI validation error reaches the caller directly. Handler failures are not wrapped: the very same `UserError` raised in a handler reaches `catchTag("UserError", …)` without help. A rejected answer during wizard collection can also fail directly with `InvalidValue`, before the normal invocation.
 
-**Give a domain error a user-facing message without wrapping it.** When a handler or validation fails with an object carrying a string `[CliError.userMessage]` — `UserError` does, and a tagged error can define the getter — `Command.run` renders that message with the installed formatter and rethrows the *original* error, so `catchTag` on your own tag still works and `runMain` does not log it twice. `CliError.getUserMessage(error)` reads it.
+**Give a domain error a user-facing message without wrapping it.** For a handler failure or non-CLI validation failure, define a string `[CliError.userMessage]` on your error. Unless `renderErrors: false`, `Command.run` renders it with the installed formatter and rethrows the *original* error, so `catchTag` on your own tag still works and `runMain` does not log it twice. `CliError.getUserMessage(error)` reads it.
 
 ```ts
 import { Effect, Schema } from "effect"
@@ -972,15 +985,15 @@ const _ = grant
 | Error class | When it fires |
 | --- | --- |
 | `UnrecognizedOption` | A `--flag` was passed that no command recognises. Includes Levenshtein suggestions. |
-| `DuplicateOption` | A subcommand declares a flag whose name its parent already declares (a command-definition error, not a user-input error). |
+| `DuplicateOption` | Thrown at construction if a child flag reuses a parent's **shared** flag name. A parent's ordinary local flag may reuse the name. |
 | `ValidationError` | A `Command.validate`, `Flag.mapEffect`, or `Argument.mapEffect` rule rejected the parsed input; carries `message`. A validation that fails with your own error instead is not wrapped in `ShowHelp`. |
 | `MissingOption` | A required flag was absent and had no default or fallback. |
 | `MissingArgument` | A required positional argument was absent. |
 | `UnexpectedArgument` | Extra positional arguments remained after parsing. |
 | `InvalidValue` | A value failed Primitive parsing (e.g. "abc" for an integer flag), or a single-valued flag was repeated. |
-| `UnknownSubcommand` | The first token didn't match any known subcommand. Includes suggestions. |
-| `UserError` | A handler or parameter transform explicitly wrapped a failure for safe CLI rendering; carries `cause` and an optional `userMessage`. Prefer the `CliError.userMessage` annotation on your own error. |
-| `ShowHelp` | The runner's failure for "help was shown": with `errors` attached for parse/validation failures (exit code 1), or with an empty `errors` list when a parent command is invoked without a subcommand (exit code 0). An explicit `--help` is not an error at all — it prints and succeeds. |
+| `UnknownSubcommand` | The first candidate doesn't match a child name or alias and the command takes no positional arguments. Suggestions omit unlisted commands. |
+| `UserError` | Wraps a `cause` with an optional `userMessage`. Supply a safe message: absent or empty, it can fall back to the cause's string or `Error.message`. |
+| `ShowHelp` | Nonempty `errors` for usage mistakes (exit code 1); empty `errors` for implicit help after parsing a handlerless command (exit code 0). Explicit `--help` succeeds. |
 
 ```ts
 import { Effect } from "effect"
@@ -1030,7 +1043,7 @@ Two services decide what built-in CLI output looks like and where it goes. `CliO
 
 `HelpDoc` is the data; the Formatter renders it; the Presenter decides whether and where to print it. Swap the formatter for colourless output, Markdown, or JSON; swap the presenter to keep stdout clean for machine-readable results, send usage errors to stderr, or silence help in an embedding host. Presenting never changes the result: implicit help and invalid invocations still fail with `CliError.ShowHelp`. `--completions` scripts, wizard output, and `CliError.userMessage` renderings bypass the presenter.
 
-`CliOutput.defaultPresenter` writes help and version to `Console.log`, and on an invalid invocation the help to `Console.log` and the errors to `Console.error`. Without an installed `Formatter`, it uses the default formatter colored according to [`TerminalCapabilities`](#terminalcapabilities)`.canColor`, so `NO_COLOR`, `FORCE_COLOR`, and `TERM=dumb` are honored.
+`CliOutput.defaultPresenter` writes help and version to `Console.log`, and on an invalid invocation the help to `Console.log` and the errors to `Console.error`. Without an installed `Formatter`, it uses the default formatter colored according to [`TerminalCapabilities`](#terminalcapabilities)`.canColor`, so `NO_COLOR`, `FORCE_COLOR`, and `TERM=dumb` are honored. By contrast, calling `defaultFormatter()` directly or reading the unprovided `Formatter` reference uses stdout TTY and `NO_COLOR` detection. Pass `colors` explicitly for deterministic output.
 
 `CliOutput.defaultFormatter({ colors?, inheritedFlags?, globalFlags? })` takes `"full"` (default), `"summary"`, or `"none"` for the `INHERITED FLAGS` and `GLOBAL FLAGS` sections of subcommand help. `"summary"` replaces the section with a pointer such as `Run 'comp --help' for inherited flags`; a command that declares global flags always lists them in full.
 
@@ -1085,9 +1098,9 @@ Use when you need colourless CI output, machine-readable help (JSON/Markdown), o
 
 `effect/cli/TerminalCapabilities` — unstable
 
-A `Context.Reference` of `{ canColor, canAnimate, canPrompt }` for the current process. Built-in `Command` help, version, and error output follows `canColor` (unless you install a `CliOutput.Formatter`), and fallback prompts from `Flag.withFallbackPrompt` / `Argument.withFallbackPrompt` run only when `canPrompt` is `true`. `canAnimate` is for your own output: it says whether stdout is being watched.
+A `Context.Reference` of `{ canColor, canAnimate, canPrompt }` for the current process. Built-in `Command` help, version, and error output follows `canColor` (unless you install a `CliOutput.Formatter`), and fallback prompts from `Flag.withFallbackPrompt` / `Argument.withFallbackPrompt` run only when `canPrompt` is `true`. Use `canAnimate` to decide whether to redraw a progress indicator. To disable interactive mode completely, also remove `GlobalFlag.Wizard` through `CliConfig` and guard direct prompts.
 
-**Detection.** `TERM=dumb` clears all three. Otherwise a non-empty `NO_COLOR` disables color and wins over `FORCE_COLOR`; `FORCE_COLOR` forces color even off a TTY, except `0` and `false`; empty variables count as unset. `canAnimate` needs stdout to be a terminal, and `canPrompt` needs both stdin and stdout to be terminals. The default value is detected from `process` the first time it is read (all `false` without a `process` global); `TerminalCapabilities.layer` detects through the current `ConfigProvider` and the `Stdio` service instead, and never fails.
+**Detection.** `TERM=dumb` clears all three. Otherwise a non-empty `NO_COLOR` disables color and wins over `FORCE_COLOR`. Nonempty `FORCE_COLOR` forces color even off a TTY, except `0` and `false` (case-insensitive), which leave normal TTY detection in place. `canAnimate` needs stdout to be a terminal, and `canPrompt` needs both stdin and stdout to be terminals. The default is detected from `process` on first read (all `false` without a `process` global). `TerminalCapabilities.layer` detects through `ConfigProvider` and `Stdio` instead; provider faults become defects, not typed failures.
 
 ```ts
 import { Effect } from "effect"
@@ -1099,7 +1112,7 @@ const grant = Command.make(
   ({ employee }) => Effect.log(`granting to ${employee}`)
 )
 
-// Force non-interactive behavior: no colors, and a missing --employee fails with MissingOption.
+// Disable colors and fallback prompts: missing --employee yields ShowHelp containing MissingOption.
 const nonInteractive = Command.run(grant, { version: "1.0.0" }).pipe(
   Effect.provideService(TerminalCapabilities.TerminalCapabilities, {
     canColor: false,

@@ -48,11 +48,11 @@ export const viewer = Effect.gen(function*() {
 
 `make(group)` acquires the protocol and middleware implementations and produces one typed method per operation. Queries and mutations return Effects; subscriptions return Streams. Per-call headers and context let callers supply request-local data without capturing it at client construction.
 
-By default, a response carrying GraphQL `errors` fails even when it also carries `data`. `{ partial: true }` returns a `PartialResult` with decoded data when available and the errors alongside it; it does not make malformed data valid, and it never applies to a non-2xx HTTP response, which always fails (see [GraphQLClientError](#graphqlclienterror)). GraphQL non-null propagation still applies: a failed non-null field can null its nearest nullable ancestor, or all of `data`.
+By default, a non-empty GraphQL `errors` array fails the call even alongside usable `data`. For a query or mutation, pass `{ partial: true }` as the **second** argument, e.g. `client.Viewer(undefined, { partial: true })` without variables. This returns `{ data, errors }` **only** if `data` is present, non-null and decodes. For example, `{ viewer: null }` can decode with a nullable `viewer` schema but not with the one above. If a non-null field failure propagates all the way to `data: null`, even partial mode fails with `ResponseError` when errors are present. A non-2xx HTTP response always fails.
 
 `pages(method, { variables, connection })` lazily fetches forward cursor pages; `items` flattens their `nodes`. The method must declare a nullable string `after` variable, omitted from the supplied initial variables, and the selected connection must include `pageInfo`. `items` additionally needs `nodes`. A cap on pages limits requests, while a cap on items may fetch a whole last page. Retrying the entire Stream starts again from the beginning, not the last failed page.
 
-Subscriptions reconnect after retryable failures using `defaultSubscriptionRetry` (or `subscriptionRetry`); the default respects `retryAfter`. Reconnection does not replay missed events. Ordinary queries and mutations do not acquire safe retry semantics just because their errors expose `isRetryable`: a mutation may already have committed.
+Subscriptions reconnect after retryable failures. `defaultSubscriptionRetry` starts at 500 ms, multiplies by 1.5 and caps the backoff at 5 seconds, **then** takes the longer of that delay and `retryAfter`. There is no default attempt limit. Pass a bounded `subscriptionRetry` schedule to `make` if the consumer should eventually see the failure. A retry starts a new subscription; it does not replay missed events. Queries and mutations do not inherit this policy, and a failed mutation may already have committed.
 
 `makeTest` and `layerTest` accept typed operation handlers for application tests without a transport. They bypass encoding, decoding, and middleware; they do not prove server validation, HTTP behavior, authentication, or subscription reconnection. Test those boundaries with a real protocol and controlled HTTP/socket responses instead.
 
@@ -67,12 +67,12 @@ Catch the outer `GraphQLClientError`, then inspect `reason._tag`:
 | Reason | Boundary that failed |
 | --- | --- |
 | `EncodeError` | Variables could not be encoded; nothing sent. |
-| `DecodeError` | A result did not match its Schema. |
+| `DecodeError` | A result did not match its Schema, or `data` was null or absent without errors on a successful exchange (even `{}` on HTTP 200). |
 | `ResponseError` | GraphQL errors, retaining raw data and error paths — including on a non-2xx response, even with `data` and `{ partial: true }`. |
-| `TransportError` | HTTP/socket/protocol failure, including responses that are not GraphQL envelopes and non-2xx GraphQL responses without `errors` (such as `{ data: null }`). |
+| `TransportError` | HTTP/socket/protocol failure, including unreadable responses and non-2xx responses without GraphQL errors. |
 | `PaginationError` | Invalid or non-progressing cursor pagination. |
 
-The wrapper exposes `isRetryable`, `retryAfter`, response `headers`, and `status` when available. `GraphQLError` preserves extra JSON fields, including provider-specific error types. A call never succeeds on a non-2xx HTTP status. A GraphQL body with `errors` on such a status is a `ResponseError`; a GraphQL body without `errors`, or a non-GraphQL body, is a `TransportError` carrying the `status`, `headers`, and parsed `Retry-After`, so a retry policy built on `isRetryable` treats a `503 { "data": null }` as retryable rather than as data. A `data: null` result without `errors` on a 2xx (or over WebSocket, which has no status) remains a `DecodeError`. Read provider rate-limit headers as well as `isRetryable`: a provider can report an exhausted budget in a GraphQL error with HTTP 200. Never retry mutations solely on this flag.
+The wrapper exposes `isRetryable`, `retryAfter`, response `headers`, and `status` when available. `GraphQLError` preserves extra JSON fields, including provider-specific error types. For example, `503 { "data": null }` is a retryable `TransportError`, while a `503` with GraphQL errors is a `ResponseError`. Let the protocol inspect non-2xx bodies: applying `HttpClient.filterStatusOk` underneath it can hide those errors. A provider can also report an exhausted budget in a GraphQL error with HTTP 200; inspect its rate-limit headers. Never retry mutations solely on `isRetryable`.
 
 **Reach for it when** distinguishing schema defects, transport failures, provider errors, and rate limits.
 
@@ -88,7 +88,9 @@ Define a `Service` and provide its implementation as a Layer. Implementations ha
 
 `effect/graphql/GraphQLProtocol` — experimental
 
-`layerHttp({ url })` uses an `HttpClient` for queries/mutations and HTTP SSE subscriptions; `layerWebSocket` supplies the WebSocket transport. Supply a Socket constructor/host layer appropriate to the runtime. The WebSocket protocol is `graphql-transport-ws`, not the older `subscriptions-transport-ws` protocol.
+`layerHttp({ url })` uses an `HttpClient` and defaults to JSON POST for queries and mutations. `queryMethod: "GET"` puts the query and variables in the URL; a long URL is **not** retried as POST. Mutations and aliased batches still use POST. HTTP subscriptions POST with `Accept: text/event-stream`; `next` carries results and `complete` ends the stream. EOF without `complete` is a retryable `TransportError`.
+
+`layerWebSocket` uses `graphql-transport-ws`, not `subscriptions-transport-ws`. Provide a host `Socket.WebSocketConstructor`. A lazy connection multiplexes operations and ignores per-call HTTP headers and URL params. `connectionParams` runs per **connection**, not per operation: use separate connections for different identities, not one shared socket with a different bearer header on each call.
 
 The HTTP `url` may also be a function evaluated per request with the call's services, or an `Effect<string>`. This supports per-tenant endpoints without constructing one global client per tenant. That overload uses HTTP/SSE only: combining HTTP with `subscriptions.webSocket` requires a static string URL. Resolver batching partitions by the resolved URL; it must not combine calls to different endpoints. A URL partition is not an authorization partition: still key batching by every request-local identity the middleware reads.
 
@@ -98,7 +100,12 @@ The HTTP `url` may also be a function evaluated per request with the call's serv
 
 `effect/graphql/GraphQLResolver` — experimental
 
-`ordered` maps a list result to input keys by position; `findById` matches returned objects by a key. `request(resolver)` turns either into a lookup function participating in Effect request batching. `path` selects the result list and `typename` narrows abstract results. Missing/null/wrong-type entries fail their own lookup with `NoSuchElementError`; errors with an entry-specific GraphQL path can fail just that entry, while transport, decoding, or unscoped GraphQL errors fail the batch. Bound batch size to the server's actual list/page limit; a truncated result must not silently become “not found.” Batch limits apply independently per resolved protocol URL and `batchKey`, so interleaved lookups for different tenants do not fragment each other's batches, and each lookup's URL is resolved in its calling fiber.
+`request(resolver)` turns a resolver into a lookup function participating in Effect request batching. `path` selects the result list and `typename` narrows abstract results. Choose by the server's ordering contract:
+
+- `ordered` requires one slot per key in input order. A GraphQL error at `nodes[2].name` can fail just lookup 2 if the rest of the list decodes. An unmatched error path fails the batch, as does a length mismatch (`DecodeError`).
+- `findById` matches by key using `Equal` and `Hash`, regardless of order. Any GraphQL error fails the batch because a result index cannot be reliably mapped to an input key.
+
+Missing keys, null entries and typename mismatches can fail individual lookups with `NoSuchElementError`. For both resolvers a sibling `pageInfo.hasNextPage: true` fails the batch with `DecodeError` rather than reporting unreturned items as missing. Select `pageInfo` and keep `RequestResolver.batchN` within the page size. Limits apply independently per resolved URL and `batchKey`; the URL is resolved in the calling fiber.
 
 `aliased` combines generated document templates into one request, renaming variables and root fields, then decodes each slice with its operation Schema. Equal encoded variables share a slice; the default cap is ten slices. Handwritten document strings lack the generator's rename metadata. Pathless errors fail all slices; non-null propagation can also destroy shared data. Middleware sees the batched `request.query`, so persisted-document allowlists or signatures must account for the rewritten document.
 
@@ -127,7 +134,7 @@ export default defineConfig({
 
 Run `graphqlgen`, `graphqlgen --watch`, or `graphqlgen --check` (CI, no writes); `--config` selects a different config. One config targets one SDL or introspection schema. The CLI imports TypeScript configuration directly, so on Node (22.19+, the `@effect/platform-node` peer's minimum) keep the config to erasable syntax, or use Bun/Deno. Document globs are relative to the config and reject absolute patterns.
 
-For programmatic tooling, `@effect/graphql-generator/Generator.generate(config, { cwd })` returns generated files, stale-file deletions, and diagnostics **in memory**, requiring `FileSystem` and `Path`; it does not write files itself. Error diagnostics leave the returned file/deletion lists empty. This is the public generator entry point; do not import its parser/emitter internals.
+For programmatic tooling, import `generate` from `@effect/graphql-generator/Generator`. `generate(config, { cwd })` needs `FileSystem` and `Path` and returns generated files, stale-file deletions and diagnostics **in memory**. Handle both channels: `ConfigError` or `PlatformError` can fail the Effect; error diagnostics in a successful result leave its file and deletion lists empty. The caller owns all writes.
 
 The generator validates documents and writes sibling `.graphql.ts` / `.gql.ts` modules plus a shared schema module. Generated exports include operations, a group, fragment schemas, and named decoded interfaces. Object selections, ordinary input objects, and object fragments use a `Schema.Struct` const with a same-named interface, rather than the earlier Opaque class shape; abstract unions and one-of inputs retain their specialized forms. Recursive input objects (filters with `and` / `or`) are generated rather than reported as unsupported. Use exported interfaces in explicit annotations when structural editor hovers become large.
 

@@ -1,26 +1,26 @@
 # Streaming & Channels
 
-`Stream<A, E, R>` is a pull-based source: the consumer requests the next chunk, the stream computes it (possibly failing with `E`, needing services `R`), emits the chunk, and waits. This pull loop provides automatic back-pressure. `Sink<A, In, L, E, R>` folds chunks into a final answer. `Channel` is the bidirectional primitive both are built from. In practice: live in `Stream` 95% of the time; reach for `Channel` only when authoring a new operator.
+Use `Stream` to produce and transform a sequence, `Sink` to package a reusable consumer, and `Channel` when you need to control the input, output, failure and completion protocols separately. For a one-off consumer, start with a `Stream.run*` function.
 
 > **Official examples:** Effect's release-matched [`ai-docs` Stream examples](https://github.com/Effect-TS/effect/tree/effect%404.2.1/ai-docs/src/03_stream) cover creation, transformation, consumption, and NDJSON encoding.
 >
 > **Official guides:** [Introduction to Streams](https://effect.website/docs/v4/stream/introduction), [Sink introduction](https://effect.website/docs/v4/sink/introduction); section-specific guides are linked where they apply. These track Effect's `main` branch rather than this edition's audited release, so where they differ, this page and the tagged source win.
 
-![Diagram: pull sources produce on demand; push sources feed a buffer with a capacity and overflow strategy; operators sit between sources and the sink, which pulls each element](/diagrams/stream-backpressure.svg)
+![Diagram: pull sources produce on demand; push sources feed a buffer with a capacity and overflow strategy; operators sit between sources and the sink](/diagrams/stream-backpressure.svg)
 
-_A stream runs on demand: the sink pulls, and each operator pulls from its source. A push source needs a buffer between itself and that demand, with an explicit capacity and overflow strategy._
+_A consumer drives demand, but a pull can deliver a whole chunk. A push source needs a buffer between itself and that demand, with an explicit capacity and overflow strategy._
 
 ## Stream
 
 `effect/Stream` — stable
 
-`Stream<A, E, R>` is a lazy, pull-based, possibly-infinite sequence of `A`s that can fail with `E` and needs services `R`. Pulling provides automatic back-pressure and supports constant-memory pipelines when each stage keeps bounded state. Collecting, unbounded grouping/buffering, or letting producers outrun consumers can still consume memory proportional to the data. Combinators cover three operations — create, transform, run — and the later subsections cover combining streams, failure handling, resource ownership, and where buffering hides.
+`Stream<A, E, R>` is a lazy, possibly infinite sequence of `A`s that can fail with `E` and needs services `R`. A pull yields a **chunk** (`NonEmptyReadonlyArray<A>`), fails, or signals normal completion. `map` sees one **element** at a time; `mapArray` sees the whole chunk. `Stream.chunks` exposes those arrays as elements for inspection. For `Stream<Uint8Array>`, a pull can therefore deliver **several** byte arrays. Back-pressure limits how far cooperative producers run ahead, not how large each pull is.
 
 ### 1. Creating streams
 
 | Source type | Constructor |
 |---|---|
-| In-memory data | `fromIterable` / `fromArray` / `make`; `fromArrays` emits one chunk per array |
+| In-memory data | `fromIterable` / `fromArray` / `make`; `fromArrays` emits one chunk per non-empty array |
 | One effect, one constant, one failure | `fromEffect` / `succeed` / `fail` (also `failCause`, `die`, `empty`, `never`) |
 | Effect that returns a collection | `fromIterableEffect` — "call the repository, then stream the rows" |
 | Effect that returns a stream | `unwrap` — also the way to [own a resource](#6-owning-resources-inside-a-stream) |
@@ -29,7 +29,7 @@ _A stream runs on demand: the sink pulls, and each operator pulls from its sourc
 | Cursor-based API pagination | `paginate` |
 | Async iterator | `fromAsyncIterable` |
 | DOM event / callback | `fromEventListener` / `callback` |
-| Concurrency primitives | `fromQueue` / `fromPubSub` |
+| Concurrency primitives | `fromQueue` / `fromPubSub` (subscribe on run) / `fromSubscription` (already subscribed) |
 | Web `ReadableStream` | `fromReadableStream` |
 | Node.js `Readable` | `NodeStream.fromReadable` from `@effect/platform-node` |
 | Schedule outputs | `fromSchedule` |
@@ -43,7 +43,7 @@ import { Array, Cause, Clock, Effect, Option, Queue, Schedule, Schema, Stream } 
 
 // In-memory headcount snapshot — the simplest constructor.
 const levels = Stream.fromIterable<string>(["IC3", "IC4", "IC5", "M1", "M2"])
-const bandLiterals = Stream.make("IC3", "IC4", "IC5") // varargs -> Stream<string>
+const bandLiterals = Stream.make("IC3", "IC4", "IC5") // Stream<"IC3" | "IC4" | "IC5">
 
 // Poll the HRIS health endpoint on a schedule.
 // (v4 name: fromEffectSchedule, NOT repeatEffectWith.)
@@ -82,9 +82,12 @@ const decodePayrollEvent = Schema.decodeUnknownOption(Schema.fromJsonString(Payr
 // Bridge a WebSocket that streams live payroll-run events into a typed Stream.
 const payrollEvents = Stream.callback<typeof PayrollEvent.Type, HrisUnavailable>(
   Effect.fn(function*(queue) {
-    const ws = new WebSocket("wss://hris.example.com/payroll-events")
+    const ws = yield* Effect.acquireRelease(
+      Effect.sync(() => new WebSocket("wss://hris.example.com/payroll-events")),
+      (socket) => Effect.sync(() => socket.close())
+    )
     const onMessage = (e: MessageEvent) => {
-      // Decode at the boundary instead of casting JSON.parse output.
+      // This dashboard ignores malformed events as well as tolerating eviction.
       const event = decodePayrollEvent(e.data)
       // A listener cannot wait, so it cannot use the suspending Queue.offer.
       if (Option.isSome(event)) Queue.offerUnsafe(queue, event.value)
@@ -105,25 +108,24 @@ const payrollEvents = Stream.callback<typeof PayrollEvent.Type, HrisUnavailable>
           ws.removeEventListener("message", onMessage)
           ws.removeEventListener("close", onClose)
           ws.removeEventListener("error", onError)
-          ws.close()
         })
     )
   }),
-  // Without bufferSize the buffer is UNBOUNDED. Status events supersede each
-  // other, so keep the newest 256 and evict the oldest under pressure.
+  // Lossy dashboard only: keep the newest 256 events across all runs.
+  // A run's last update can be evicted too; refresh from a snapshot if needed.
   { bufferSize: 256, strategy: "sliding" }
 )
 ```
 
 > **Warning:** `Stream.callback` (and `Stream.fromEventListener`, which is built on it) buffers **without bound** unless you pass `bufferSize`: a fast emitter plus a slow consumer grows the heap silently. The strategy defaults to `"suspend"`, but suspension only helps a producer that can `yield* Queue.offer(...)`. A synchronous listener calls `Queue.offerUnsafe`, which never waits and returns a `boolean` instead.
 
-| `strategy` | `offerUnsafe` on a full buffer | What is lost |
+| `strategy` | `offerUnsafe` on a full, open buffer of positive capacity | What is lost |
 |---|---|---|
 | `"suspend"` (default) | returns `false`; the value is not enqueued | the **newest** value — silently, unless the listener checks the `boolean` |
 | `"dropping"` | returns `false`; the value is not enqueued | the newest value — the stated policy |
 | `"sliding"` | returns `true`; evicts the oldest buffered value | the **oldest** value |
 
-For a push source the real choices are a stated loss policy (`"dropping"` or `"sliding"`, ideally with a counter on every `false`), pausing the source externally, or restructuring so the producer is an Effect that awaits a bounded `Queue` and the stream is `Stream.fromQueue`. "No loss" together with "the producer cannot slow down" needs durable storage, not a bigger buffer. `fromEventListener` accepts `bufferSize` but no strategy, so a full buffer drops the newest events; with `{ once: true }` it ends the stream after the first event. Queue and PubSub overload semantics are covered in [Concurrency & Coordination](./concurrency-coordination#queue).
+Counting `false` detects rejected offers, **not** sliding evictions. For lossless delivery, pause the source or have the producer await `Queue.offer` on a bounded queue. Forking a new waiting fiber per event simply moves the backlog. `fromEventListener` accepts `bufferSize` but no strategy, so a full buffer drops new events; `{ once: true }` ends the stream after the first event. See [Concurrency & Coordination](./concurrency-coordination#queue).
 
 **`unfold` vs `paginate`.** The `unfold` step is always effectful and returns `[element, nextState]`, or `undefined` to stop — exactly one element per step. `paginate` returns a whole page plus `Option<nextState>` and still emits the last page when the next state is `None`, which is why it fits page-shaped APIs. There is no `unfoldEffect` or `paginateEffect`.
 
@@ -132,7 +134,7 @@ For a push source the real choices are a stated loss policy (`"dropping"` or `"s
 ```ts
 import { Cause, Effect, Stream } from "effect"
 
-// Drain any iterator lazily: one `next()` per pull, normal end on `done`.
+// Single-use iterator with no cleanup needs: one next() per pull.
 const drainIterator = <A>(iterator: Iterator<A>): Stream.Stream<A> =>
   Stream.fromEffectRepeat(
     Effect.suspend(() => {
@@ -150,14 +152,15 @@ Official guide: [Creating Streams](https://effect.website/docs/v4/stream/creatin
 |---|---|---|
 | Per element, pure | `map` / `as` / `filter` / `filterMap` | `as(value)` replaces every element with a constant. `filterMap` takes a `Filter` (returns a `Result`), not an `Option`-returning function. |
 | Per element, effectful | `mapEffect` / `tap` | `mapEffect` accepts `{ concurrency, unordered }`; ordered output is the default. |
-| Fan out per element | `flatMap` / `switchMap` / `flattenIterable` | `flatMap` runs every inner stream to completion. `switchMap` interrupts the previous inner stream when the outer emits again — stale work is cancelled, not queued. `flattenIterable` is the inverse of `grouped`. |
-| Carry state | `scan` / `mapAccum` (`scanEffect`, `mapAccumEffect`) | `scan(() => initial, f)` emits the seed and every intermediate value — for an empty stream, just the seed is emitted. Its seed (and `scanEffect`'s) is a thunk, like `mapAccum`'s. `mapAccum(() => initial, (state, a) => [next, outputs])` returns an *array* of outputs, so one input can emit zero, one, or many; `{ onHalt }` flushes leftover state at the end. Both keep one caller-supplied accumulator; memory is bounded only if that accumulator is bounded. |
-| Stop early | `take` / `takeWhile` / `takeUntil` / `takeRight` / `haltWhen` / `interruptWhen` | `takeWhile` stops *before* the first failing element; `takeUntil` *includes* the element that matched unless `{ excludeLast: true }`. `takeRight(n)` must see the end, so it buffers `n` and never emits on an infinite source. `haltWhen(effect)` stops before the next pull; `interruptWhen(effect)` also interrupts the pull in progress. |
-| Batch | `grouped(n)` / `groupedWithin(n, duration)` / `rechunk(n)` | `grouped` flushes only when `n` elements arrived or the stream ended. `groupedWithin` flushes on size **or** elapsed time, whichever is first — the right shape for live feeds. Its window starts with the first element of a batch: idle time before that element is excluded, but silence after a partial batch starts still advances its timer. For schedule-driven aggregation, schedule exhaustion can drain already-pulled leftovers into further batches without more upstream pulls. `rechunk` resizes the internal chunks without changing the element type. |
-| Rate control | `throttle` / `debounce(duration)` / `schedule(schedule)` | `throttle` is a token bucket charged per *chunk* via `cost(chunk)`: `"shape"` delays, `"enforce"` drops the whole over-budget chunk (`rechunk(1)` first for per-element dropping), `burst` raises the bucket to `units + burst`. `debounce` emits only the last value after a quiet period. `schedule` spaces every element by a `Schedule`. |
-| Keyed sub-streams | `groupByKey(f)` / `groupBy` | Emits `[key, Stream]` pairs; consume them with `flatMap(..., { concurrency: "unbounded" })` or a finite bound. Each key owns a queue (`bufferSize`, default 4096 elements); `idleTimeToLive` retires quiet keys — never while values for that key are still being queued — which matters when the key space is large. If a substream consumer stops early, the underlying queue is shut down so the source is not left hanging; when the upstream ends or fails, every open group ends too. |
+| Per chunk | `mapArray` / `mapArrayEffect` | Transform a non-empty input array into a non-empty output array. For explicit batch sizes, `rechunk` first. |
+| Fan out per element | `flatMap` / `switchMap` / `flattenIterable` | `flatMap` consumes inner streams sequentially by default. `switchMap` interrupts the previous inner stream by default; with concurrency `n`, a new stream replaces the oldest active one when all slots are taken. `flattenIterable` flattens groups back into elements. |
+| Carry state | `scan` / `mapAccum` (`scanEffect`, `mapAccumEffect`) | `scan(() => initial, f)` emits the seed even for empty input, then each new state. `mapAccum(() => initial, (state, a) => [next, outputs])` emits zero or more values per input; `{ onHalt }` can emit pending state on upstream completion **or failure**. Bound the state and the outputs per chunk. |
+| Limit output | `take` / `takeWhile` / `takeUntil` / `takeRight` / `haltWhen` / `interruptWhen` | `takeWhile` excludes the first element that fails the predicate. `takeUntil` includes the match unless `{ excludeLast: true }`. `takeRight(n)` needs the end, so buffers the last `n` and never emits on an infinite source. `haltWhen(effect)` stops before the next pull; `interruptWhen(effect)` also interrupts a pending pull. |
+| Batch | `grouped(n)` / `groupedWithin(n, duration)` / `rechunk(n)` | `rechunk` resizes internal chunks; `grouped` makes each resized chunk an element. Both emit a partial chunk at the end **and before propagating an upstream failure**. `groupedWithin` flushes on size, elapsed time or normal completion, not on failure. |
+| Rate control | `throttle` / `debounce(duration)` / `schedule(schedule)` | `throttle` charges `cost(chunk)` per **chunk**. `"shape"` (default) delays; `"enforce"` drops the whole over-budget chunk. The bucket starts with `units` and can refill to `units + burst`. `debounce` emits the latest value after a quiet period or on completion. `schedule` steps a `Schedule` per element. |
+| Keyed sub-streams | `groupByKey(f)` / `groupBy` | Emit `[key, Stream]` pairs. Each key owns a queue (`bufferSize`, default 4096 elements). `idleTimeToLive` retires idle groups, not groups with pending offers. An early-stopping consumer shuts down its queue. Upstream failure ends open groups and fails the outer stream. |
 | Dedupe | `changes` | Drops consecutive elements that are `Equal.equals`. |
-| Runs of equal keys | `groupAdjacentBy(f)` | Emits `[key, NonEmptyArray]` for each run of consecutive elements whose keys are `Equal.equals`; a later run with the same key is a separate group. It holds only the current run, and when upstream fails the run in progress is emitted before the error. |
+| Runs of equal keys | `groupAdjacentBy(f)` | Emits `[key, NonEmptyArray]` per consecutive run using `Equal.equals`. A later run with the same key is separate. The open run can grow without bound; it is emitted before an upstream error. |
 | Text framing | `decodeText` / `splitLines` / `encodeText` | `decodeText` decodes incrementally, so a multi-byte character may straddle chunks; on normal completion an incomplete trailing character becomes U+FFFD (`Channel.decodeText(encoding, { fatal: true })` turns it into a defect instead). `splitLines` accepts `\n`, `\r\n`, and a lone `\r`, and carries an incomplete line to the next pull. |
 | Shape the output | `drain` / `intersperse` | `drain` keeps a stream's effects but emits nothing, so it can be `merge`d in as a background side-stream. `intersperse` inserts a separator between elements. |
 
@@ -180,15 +183,17 @@ interface CompBand {
 
 declare const lookupCompBand: (level: string) => Effect.Effect<CompBand>
 
-// Process a payroll batch: filter active employees, enrich with comp bands,
-// throttle to avoid hammering the CompService, then batch for bulk writes.
+// Pace requests BEFORE starting the lookup, then batch the enriched rows.
 const payrollBatch = (employees: Stream.Stream<Employee>) =>
   employees.pipe(
-    // pure filter: active headcount only
     Stream.filter((e) => e.active),
-    // pure transform: tag employees outside their band
-    Stream.map((e) => ({ ...e, flagged: false as boolean })),
-    // effectful enrichment with bounded concurrency (v4 sweet spot: one operator, one option)
+    Stream.rechunk(1), // one employee per token, not one whole source chunk
+    Stream.throttle({
+      cost: () => 1,
+      units: 100, // initial burst of 100, then refill at 100 per second
+      duration: "1 second",
+      strategy: "shape"
+    }),
     Stream.mapEffect(
       Effect.fn("enrichWithBand")(function*(e) {
         const band = yield* lookupCompBand(e.level)
@@ -197,23 +202,18 @@ const payrollBatch = (employees: Stream.Stream<Employee>) =>
       }),
       { concurrency: 8 }
     ),
-    // rate-limit: charge 1 unit per element, cap at 100/second, shape (don't drop)
-    Stream.throttle({
-      cost: (chunk) => chunk.length,
-      units: 100,
-      duration: "1 second",
-      strategy: "shape"
-    }),
     // batch into arrays of up to 200 for a bulk DB upsert
     Stream.grouped(200)
   )
 ```
 
-> **Tip:** `mapEffect`, `flatMap`, and `mergeAll` all accept `{ concurrency: n }` or `{ concurrency: "unbounded" }`, but only `mapEffect` has `unordered`: its output keeps input order unless `{ unordered: true }` is passed. `flatMap` and `mergeAll` take `{ concurrency, bufferSize }`; above a concurrency of 1 their inner streams interleave as elements arrive, and there is no flag to restore a cross-stream order. In-flight fibers are interrupted when downstream stops pulling.
+> **Tip:** `mapEffect`, `flatMap`, and `mergeAll` all accept numeric or `"unbounded"` concurrency, but only `mapEffect` has `unordered`. Concurrent `flatMap` and `mergeAll` interleave **chunks** from their inner streams; `bufferSize` controls the output queue, not ordering. Closing the run interrupts in-flight fibers. Neither interruption nor `switchMap` retracts already emitted values or committed writes.
 
-**Ordered does not mean serialized.** Ordered `mapEffect` with `concurrency: 8` still runs eight effects at once and only *emits* in input order, so a slow head element holds back finished successors. Choose `unordered: true` when downstream does not care, and serialize only the stage whose order is contractual.
+**Ordered does not mean serialized.** Ordered `mapEffect` with `concurrency: 8` can run up to eight effects at once and only *emits* in input order. A slow head element holds back finished successors. Choose `unordered: true` when downstream does not care; use sequential execution when writes themselves must be ordered.
 
-**Batch by size or time on live sources.** A partial `grouped(n)` batch waits for more input indefinitely, so on a queue- or socket-backed stream latency becomes unbounded. `groupedWithin(n, duration)` is `aggregateWithin(Sink.take(n), Schedule.spaced(duration))` underneath; reach for `Stream.aggregateWithin` directly when the batch boundary is a custom `Sink`.
+**Drain live groups concurrently.** With two long-lived keys, a sequential `flatMap` can wait for the first group to end while the second queue fills and blocks the source. Allow a consumer per active key and bound the key space itself. A finite concurrency limit below the number of active groups can stall the same way.
+
+**Batch by size or time on live sources.** A partial `grouped(n)` batch can wait indefinitely. `groupedWithin(n, duration)` uses `aggregateWithin(Sink.take(n), Schedule.spaced(duration))`: the clock starts with a batch's first input, not while idle between batches. For a custom `Sink` and schedule use `Stream.aggregateWithin`; an exhausted schedule can still drain already-pulled leftovers without further upstream reads.
 
 ```ts
 import { Stream } from "effect"
@@ -224,7 +224,7 @@ declare const auditEvents: Stream.Stream<{ readonly id: string }>
 const auditBatches = auditEvents.pipe(Stream.groupedWithin(200, "2 seconds"))
 ```
 
-Official guide: [Stream operations](https://effect.website/docs/v4/stream/operations) (its "mergeWith" heading and the `switch` option it mentions for `flatMap` are not current APIs — use `Stream.merge` over mapped inputs and `Stream.switchMap`).
+Official guide: [Stream operations](https://effect.website/docs/v4/stream/operations). For `mergeWith`-style logic use `Stream.merge` over mapped inputs. For switching use `Stream.switchMap`, not a `switch` option on `Stream.flatMap`.
 
 ### 3. Running streams
 
@@ -233,9 +233,9 @@ Official guide: [Stream operations](https://effect.website/docs/v4/stream/operat
 | `runCollect` | Gathers all elements into an array (bounded streams only). |
 | `runDrain` | Executes for effects, discards output. |
 | `runForEach` | Runs an effect per element. `runForEachArray` runs it once per pulled chunk. |
-| `runForEachWhile` | Runs an `Effect<boolean>` per element and stops pulling on the first `false`. v4 has no early-exit fold, so this plus local state is the replacement. |
+| `runForEachWhile` | Runs an `Effect<boolean>` per element and stops on the first `false`. For an early-exit fold use `Stream.run(Sink.reduceWhile(...))` or `Stream.run(Sink.fold(...))`. |
 | `runFold` | Reduces to one value; the initial state is a thunk. `runFoldEffect` for an effectful step. |
-| `runHead` / `runLast` / `runCount` / `runSum` | One-value shortcuts. `runHead` stops after the first element; the other three consume the whole stream. |
+| `runHead` / `runLast` / `runCount` / `runSum` | Head and last return an `Option` (`None` for empty input). Only `runHead` stops early. |
 | `mkString` / `mkUint8Array` / `mkArrayBuffer` | Concatenate a text or byte stream into one value — a full materialization, like `runCollect`. |
 | `run(sink)` | Hands the stream to an arbitrary `Sink`. |
 
@@ -248,9 +248,9 @@ interface RaiseRecommendation {
   readonly approved: boolean
 }
 
-declare const recommendations: Stream.Stream<RaiseRecommendation>
-declare const persistRaise: (r: RaiseRecommendation) => Effect.Effect<void>
+declare const recommendations: Stream.Stream<RaiseRecommendation> // small, replayable snapshot
 
+// Four independent runs, not four views of one pass.
 const program = Effect.gen(function*() {
   // collect — bounded only; use for small review batches
   const allRaises = yield* Stream.runCollect(recommendations)
@@ -261,8 +261,8 @@ const program = Effect.gen(function*() {
     Stream.runDrain
   )
 
-  // fold — reduce approved raises to a total payroll delta
-  const totalDelta = yield* recommendations.pipe(
+  // Fold approved new salaries, not the difference from previous salaries.
+  const totalNewSalary = yield* recommendations.pipe(
     Stream.filter((r) => r.approved),
     Stream.runFold(() => 0, (acc, r) => acc + r.newSalary)
   )
@@ -273,11 +273,11 @@ const program = Effect.gen(function*() {
     Stream.run(Sink.count)
   )
 
-  return { totalRaises: allRaises.length, totalDelta, approvedCount }
+  return { totalRaises: allRaises.length, totalNewSalary, approvedCount }
 })
 ```
 
-**Limit demand, not the result.** `Stream.take(n)` placed *before* the runner stops pulling after `n` elements and finalizes the source. `runCollect` followed by `slice(0, n)` has already drained the source — and never returns for a live one. Against a six-row counting source, `take(2)` before `runCollect` performs 2 reads; `runCollect` followed by `slice(0, 2)` performs all 7 (six rows plus the read that discovers the end). The finalizer runs once either way, so only a read counter tells the two apart.
+**Limit demand, not the result.** On a six-row cursor that reads one row per pull, `take(2)` before `runCollect` performs 2 reads. Collecting and then calling `slice(0, 2)` performs all 7 (six rows plus the read that discovers the end), and would never finish on an infinite stream. The cursor closes once either way, so test the read count too.
 
 ```ts
 import { Effect, Stream } from "effect"
@@ -292,9 +292,8 @@ const firstTen = employeeIds.pipe(
   Stream.runCollect
 )
 
-// Same ten results, but take sits AFTER the concurrent stage: its window stays
-// full, so extra lookups have already started when the tenth result arrives.
-// They are interrupted, but the HRIS has already seen the requests.
+// Extra lookups may already have started when result ten arrives.
+// Interrupting their fibers cannot retract requests the HRIS has seen.
 const overshoots = employeeIds.pipe(
   Stream.mapEffect(loadProfile, { concurrency: 4 }),
   Stream.take(10),
@@ -302,9 +301,11 @@ const overshoots = employeeIds.pipe(
 )
 ```
 
-Three details keep this honest. **Demand is per chunk, not per element**: `Stream.fromIterable` reads up to `chunkSize` items (default 4096) from a lazy iterable per pull, so `take(2)` over it still advances the iterator by a whole chunk — pass `{ chunkSize }` or use `unfold`/`paginate` when each read is expensive. **The deciding element has already been processed**: `takeUntil`, `takeWhile`, and `runForEachWhile` see an element before they can stop, so "stop before the budget is exceeded" must test the *projected* total. **`take` treats `NaN` and non-positive counts as zero** and returns an empty stream.
+**Demand is per chunk.** Without `chunkSize`, `Stream.fromIterable` emits an entire non-empty array in one pull. For other iterables it reads up to 4096 items per pull. Even `take(2)` can advance an iterator by a whole chunk. Pass `{ chunkSize }` or use `unfold` when each read is expensive. `take` treats `NaN` and non-positive counts as zero. `takeUntil`, `takeWhile` and `runForEachWhile` must inspect the deciding element, so check a projected total *before* doing a budgeted write.
 
-For byte streams, `Stream.limitBytes(limit, onLimitReached)` emits chunks until the next one would cross `limit` (any `ByteSize.Input`), drops that crossing chunk, and switches to the fallback stream — pass a fallback that is `Stream.fail(...)` to make an oversized body a typed error, or `() => Stream.empty` to truncate silently. `Stream.mkArrayBuffer` collects an `ArrayBuffer` without losing the concrete backing-buffer type. Web Streams are first-class: `Stream.fromReadableStream` bridges a browser/WHATWG source, while the Channel layer below also supports writable and transform streams. In Node, `NodeStream.fromReadable({ evaluate, onError, closeOnDone? })` lazily evaluates a `node:stream` `Readable`, maps its errors into the typed channel, and closes it when done by default; see [Platform & Runtime Hosts](../interfaces/platform-runtime-hosts).
+**Limit bytes, not array count.** `Stream.limitBytes(limit, onLimitReached)` (unstable) counts cumulative bytes (`ByteSize.Input`). It drops the entire `Uint8Array` that would exceed the limit and switches to `onLimitReached()`. For arrays of 3 and 4 bytes and a limit of 5, only the first 3 bytes pass. Use `() => Stream.fail(...)` for a typed failure or `() => Stream.empty` for silent truncation.
+
+**Host interop.** `Stream.fromReadableStream` / `toReadableStream` bridge WHATWG streams; `toAsyncIterable` supports `for await`. In Node, `NodeStream.fromReadable({ evaluate, onError, closeOnDone? })` opens lazily and destroys the readable by default. `chunkSize` limits values returned per pull (default 4096), not bytes per read; `readSize` goes to Node's `read(size)`. See [Platform & Runtime Hosts](../interfaces/platform-runtime-hosts).
 
 Official guide: [Consuming Streams](https://effect.website/docs/v4/stream/consuming-streams).
 
@@ -313,14 +314,15 @@ Official guide: [Consuming Streams](https://effect.website/docs/v4/stream/consum
 | Goal | Operator | Termination and ordering |
 |---|---|---|
 | One after the other | `concat` / `flatten` (stream of streams) | The right side does not start until the left ends. |
-| Both at once | `merge(that, { haltStrategy })` / `mergeAll({ concurrency, bufferSize })` | Both sides start as soon as the merged stream runs — neither waits for the other's first element. Arrival order; each side keeps its own order. **Default `haltStrategy` is `"both"`**: merging a finite stream with an infinite ticker never ends unless you pass `"left"`, `"right"`, or `"either"`. |
+| Keep the first source to emit | `race` / `raceAll` | The first **value** wins, not an early end or failure while a competitor can still emit. The winner's later failures propagate. |
+| Both at once | `merge(that, { haltStrategy })` / `mergeAll({ concurrency, bufferSize })` | `merge` interleaves chunks while preserving each side's order. Failure on either side fails the merge. Normal completion waits for `"both"` by default. With an infinite ticker, select the **finite** side (`"left"` or `"right"`) or stop on `"either"`. |
 | Pair positionally | `zip` / `zipWith` | Ends with the shorter side, so the faster side is back-pressured to the slower one. |
-| Pair with the latest | `zipLatest` / `zipLatestWith` | Emits when *either* side produces, after both have produced once. "Latest" is tracked per pulled chunk, so only the last element of each chunk is paired. |
+| Pair with the latest | `zipLatest` / `zipLatestWith` / `zipLatestAll` | Wait for one value from each input, then emit on every new **element**, even within a chunk. An empty input ends the combination. A completed non-empty input contributes its last value while others continue. |
 | Pair with neighbors | `zipWithIndex` / `zipWithPrevious` / `zipWithNext` | The neighbor is an `Option`; no manual counter or `mapAccum` needed. |
 | Alternate deterministically | `interleave` | Unlike `merge`, the order does not depend on timing. |
 | Every combination | `cross` | Re-runs the right stream once per left element — expensive if the right side does I/O. |
 | Two branches by a rule | `partition(filter)` / `partitionEffect(filter)` | Returns a scoped `Effect` of two queue-backed streams. Both yield `[passes, fails]` (the passing branch first) and take a `capacity` option: default 16 for `partition`, 4096 for `partitionEffect`. Swapped names still type-check when both branches share a type, so double-check the destructuring order against the tuple position, not the variable name. A consumer that stops early shuts down its queue so the other branch and the source are not left hanging. |
-| Same elements to several consumers | `broadcastN({ n, capacity })` / `broadcast` / `share` | Running one `Stream` value twice runs its source twice. These run it once behind a `PubSub`: with the default `"suspend"` strategy the source advances at most `capacity` chunks ahead of the **slowest** consumer. `share` is the ref-counted variant: upstream starts with the first subscriber and is finalized after the last by default; configured `idleTimeToLive` retains it until expiry or owner-scope closure. |
+| Same elements to several consumers | `broadcastN({ n, capacity })` / `broadcast` / `share` | These scoped effects share a source via `PubSub`. `broadcastN` subscribes all `n` branches **before** starting. `broadcast` starts the producer immediately; late subscribers can miss a prefix (`replay` retains recent chunks). `share` starts on first use and releases on last unsubscribe by default; `idleTimeToLive` can delay release within the owning scope. |
 
 ```ts
 import { Effect, Filter, Stream } from "effect"
@@ -357,7 +359,7 @@ const triage = Effect.scoped(
 )
 ```
 
-**Use when** one pipeline must feed two policies (`partition`), two independent consumers (`broadcastN`), or must be joined with a clock, a config feed, or a fallback (`merge`, `zipLatest`, `concat`). For fan-out across fibers that outlive one pipeline, use a [`PubSub`](./concurrency-coordination#pubsub) directly.
+**Use when** one pipeline must feed two policies (`partition`) or two subscribers (`broadcastN`). With bounded, suspending delivery, drain **all** branches concurrently: one unread subscription can stall the others. For fan-out across fibers that outlive one pipeline, use a [`PubSub`](./concurrency-coordination#pubsub) directly.
 
 ### 5. Handling stream failures
 
@@ -367,14 +369,16 @@ A stream failure is **terminal for the failed region**. Recovery never resumes t
 |---|---|---|
 | `catch` | every typed failure | Removes `E`; the handler returns the fallback stream. |
 | `catchTag` / `catchTags` | tagged failures by `_tag` | Other failures stay in `E`. `catchTags` rejects keys that are not tags of `E`, as `Effect.catchTags` does. |
+| `catchReason` / `catchReasons` | a tagged error's nested tagged `reason` | Handlers receive both the reason and the narrowed outer error. Use `unwrapReason` instead when you want to discard the wrapper. |
 | `catchIf` / `catchFilter` | failures selected by a predicate, refinement, or `Filter` | Optional trailing `orElse` for the rest, as on `Effect.catchIf`. |
 | `catchCause` / `catchCauseFilter` | the full `Cause`, defects included | Use when defects must be handled too. |
-| `catchDefect` | defects only | Typed failures and interruption pass through untouched — the narrow tool for "a parser threw". |
+| `catchDefect` | a cause containing a defect | A typed failure or interruption alone does not trigger it. |
 | `orElseSucceed` / `orElseIfEmpty` | any typed failure / an empty stream | Append one element computed from the error, or switch streams when nothing was emitted. |
 | `mapError` / `mapBoth` / `orDie` | — | Translate the error (`mapBoth({ onElement, onError })` maps elements too), or turn it into a defect. |
-| `onError` / `tapError` / `tapErrorTag` / `tapCause` / `tapDefect` | — | Observation only: run an effect, then re-raise. `tapErrorTag` and `tapDefect` mirror their `Effect` namesakes. |
+| `onError` / `tapError` / `tapErrorTag` / `tapCause` / `tapDefect` | — | `onError` takes a cleanup effect with no typed failure. A tap that succeeds preserves the failure; a failing tap can replace it. |
+| `result` | typed failures | Wraps successes in `Result` and emits a terminal `Result` failure instead of failing. It does **not** resume the failed source. |
 | `unwrapReason(tag)` | — | Replaces a tagged error with its nested `reason`, so `catchTag` can target each reason, as `Effect.unwrapReason` does. |
-| `retry(schedule)` | typed failures the schedule accepts | Re-runs the **entire upstream region**, re-acquiring its resources. The schedule resets as soon as the restarted stream emits one element, so `upTo({ times: 5 })` means five *consecutive* failed attempts, not five over the feed's lifetime. |
+| `retry(schedule)` | typed failures the schedule accepts | Re-runs the **entire upstream region**. With no output, `upTo({ times: 5 })` allows five retries (six attempts including the initial run). The first output of a restarted stream resets the schedule: a source that emits then fails each time can retry forever. |
 | `timeout(duration)` | — | **Ends the stream with no error** when one pull waits longer than `duration`. |
 | `timeoutOrElse({ duration, orElse })` | — | Switches to `orElse()` instead: `Stream.fail(...)` makes silence a typed failure; any other stream is a fallback source. |
 
@@ -413,19 +417,21 @@ const resilientApprovals = liveApprovals.pipe(
 
 > **Warning:** `Stream.timeout` does not behave like `Effect.timeout`. It is `timeoutOrElse` with `Stream.empty` as the fallback, so downstream cannot tell "the source finished" from "the source went quiet". The deadline is an **idle timeout per pull**, not a total budget — a feed that emits every 30 ms runs forever under `timeout("50 millis")` — and the fallback stream itself is not timed.
 
-Two placement rules follow from "retry re-runs the upstream region". **Place `retry` directly after the source it should reconnect**, upstream of any non-idempotent write — everything above it in the pipe runs again on each attempt (see the [streaming deep dive](../deep-dives/streaming-ingestion-without-accidental-buffering)). **Put per-element recovery inside the element's effect** — `Stream.mapEffect((row) => write(row).pipe(Effect.catchTag(...)))` keeps the stream alive, whereas a `Stream.catch*` after it can only replace the rest of the stream. Retry classification and backoff policy are ordinary [`Schedule`](./scheduling-time#schedule) material.
+**Retry a restartable unit.** Reopen a byte source **and its decoder** together; otherwise the decoder can join a partial line from one connection to the first bytes of the next. Retry only transient failures. Keep writes outside that region, but still deduplicate replays or resume from a committed offset. See the [streaming deep dive](../deep-dives/streaming-ingestion-without-accidental-buffering#delivery-and-transaction-semantics) and [`Schedule`](./scheduling-time#schedule).
+
+**Recover per element inside its effect.** `Stream.mapEffect((row) => Effect.result(write(row)))` continues past typed write errors. `Stream.result` *after* `mapEffect` cannot. Typed recovery (including `retry`) also leaves a mixed cause containing a defect unhandled.
 
 Official guide: [Error handling in streams](https://effect.website/docs/v4/stream/error-handling) (its "timeoutFail", "timeoutFailCause", and "timeoutTo" headings are stale names; the code under them uses `Stream.timeoutOrElse`).
 
 ### 6. Owning resources inside a stream
 
-A file handle, database cursor, or subscription behind a stream must stay open until the *consumer* stops pulling — and must close on completion, failure, interruption, **and early stop**. **Acquire inside the stream, never before it**: a handle opened outside and closed "when the consumer is done" leaks on the first `take(n)` or decode failure. There is no `Stream.acquireRelease`; compose `Effect.acquireRelease` with one of these:
+A file handle, database cursor or subscription must remain open through the last use and close on completion, failure, interruption **and early stop**. If the stream owns it, acquire it inside the run rather than manually closing it after a successful read. If the caller owns it, the caller's scope must cover consumption. There is no `Stream.acquireRelease`; compose `Effect.acquireRelease` with one of these:
 
 | Tool | Shape | Scope lifetime |
 |---|---|---|
-| `Stream.unwrap(effect)` | an `Effect` that returns a `Stream` | The effect's `Scope` is removed from `R` and lives as long as the returned stream. The default choice. |
-| `Stream.scoped(stream)` | a stream whose stages need `Scope` | Opens a scope for the wrapped stream and closes it when *that* stream ends. |
-| `Stream.ensuring(finalizer)` / `Stream.onExit(f)` | no resource, just cleanup | Runs after the stream's own finalizers on every exit path. An early stop such as `take` reports a `Success` exit. |
+| `Stream.unwrap(effect)` | an `Effect` that returns a `Stream` | Supplies the acquisition effect's `Scope` from the stream run. The returned stream's own requirements remain. |
+| `Stream.scoped(stream)` | a stream whose stages need `Scope` | Supplies a child `Scope` service until the wrapped stream ends or its run closes. Does not relocate finalizers already registered on the run itself. |
+| `Stream.ensuring(finalizer)` / `Stream.onExit(f)` | no resource, just cleanup | Run on exit, including early stop. A successful `take` can report `Success` without exhausting the source. Do **not** assume the acquired resource is already closed; put work that must follow `close` in the release effect itself. |
 
 ```ts
 import { Cause, Effect, Option, Schema, Stream } from "effect"
@@ -471,7 +477,7 @@ const scopedRows = Stream.scoped(
 )
 ```
 
-> **Warning:** Scope placement is the whole contract. `Stream.scoped(Stream.fromEffect(acquire)).pipe(Stream.flatMap(readAll))` wraps only the one-element stream, so the handle closes as soon as *that* stream is exhausted. With a sequential `flatMap` the pull order happens to hide it; with `{ concurrency: 2 }` the release runs before the first row is read.
+> **Warning:** `Stream.scoped(Stream.fromEffect(acquire)).pipe(Stream.flatMap(readAll))` wraps only the one-element stream. A sequential `flatMap` can hide the problem. With `{ concurrency: 2 }`, the outer stream can finish and close the handle while the inner stream still needs it.
 
 Two more rules. **The reader must itself be lazy**: a "stream" over an array produced by reading the whole file only disguises the all-at-once read. **Treat explicit completion as end-of-stream**, not one successful pull, and never reuse a possible element (or `undefined`) as an internal "done" sentinel — end with `Cause.done()`, `Option.none()`, or the constructor's own protocol. To prove the contract, assert the release flag rather than the values; the [streaming deep dive](../deep-dives/streaming-ingestion-without-accidental-buffering) has the three tests.
 
@@ -479,7 +485,7 @@ Official guide: [Resourceful streams](https://effect.website/docs/v4/stream/reso
 
 ### 7. Where buffering hides
 
-Pull-based back-pressure bounds a pipeline only if **every stage** is bounded. Each row is a place where elements wait; peak memory is roughly the sum of `capacity × largest item` over all of them, and one unbounded row voids the claim.
+Budget for **each stage's** capacity times the largest retained unit, **plus** current chunks, active work, blocked offers and host buffers. A queue slot can hold a 10-byte number string or a 10 MiB byte array. A count limit alone is not a byte limit.
 
 | Stage | What it retains | Default | How to bound it |
 |---|---|---|---|
@@ -487,20 +493,20 @@ Pull-based back-pressure bounds a pipeline only if **every stage** is bounded. E
 | `Stream.fromQueue`, `Stream.fromPubSub` | whatever the queue or subscription holds | the capacity it was built with | construct it `bounded` / `dropping` / `sliding`; see [Queue](./concurrency-coordination#queue) |
 | `Stream.buffer({ capacity })` | up to `capacity` **elements**, plus what is in flight on either side | required; `"unbounded"` must be spelled out | finite `capacity`; `"suspend"` (default) back-pressures, `"dropping"` / `"sliding"` lose data |
 | `Stream.bufferArray({ capacity })` | up to `capacity` **chunks** | required | bound is `capacity × max chunk size` |
-| `mapEffect(f, { concurrency })` | up to `concurrency` inputs and results in flight | sequential | finite `concurrency`; `"unbounded"` is unbounded memory |
-| `flatMap` / `mergeAll` with `concurrency` above 1 | the running inner streams plus one output queue | `bufferSize: 16`; sequential `flatMap` has no queue | finite `concurrency` and `bufferSize` |
-| `grouped(n)`, `groupedWithin(n, d)` | the batch under construction | `n` | choose `n` from the destination's bulk limit |
-| `groupByKey` / `groupBy` | one queue per live key | 4096 per key, keys never retired | `bufferSize`, `idleTimeToLive` |
+| `mapEffect(f, { concurrency })` | concurrent calls, their results and the current input chunk | sequential | limit concurrent calls and the size of each input and result |
+| `flatMap` / `mergeAll` with `concurrency` above 1 | running inner streams plus an output queue | `bufferSize: 16` **chunks**; sequential `flatMap` has no merge queue | finite `concurrency`, `bufferSize` and chunk size |
+| `grouped(n)`, `groupedWithin(n, d)` | up to `n` elements per batch; a pull can supply many batches | size required | choose `n` from the destination's bulk limit |
+| `groupByKey` / `groupBy` | one queue per key **and an unbounded queue of new groups** | 4096 elements per key, no idle expiry | bound keys, drain groups, set `bufferSize` and `idleTimeToLive` |
 | `partition` / `partitionEffect` | two queues | 16 / 4096 | `capacity` |
-| `broadcast`, `broadcastN`, `share` | a `PubSub` | `capacity` is required | finite `capacity`; the slowest consumer sets the pace |
-| `takeRight(n)`, `debounce`, `zipLatest` | the last `n` / the latest value | — | inherently bounded |
+| `broadcast`, `broadcastN`, `share` | a `PubSub` of **chunks**, plus optional replay | `capacity` required | finite capacity with `"suspend"` back-pressures against the slowest subscriber |
+| `takeRight(n)`, `debounce`, `zipLatest` | last `n` elements / latest chunk / latest value per input | — | bound element and chunk sizes |
 | `runCollect`, `Sink.collect()`, `mkString`, `mkUint8Array` | everything | — | only on sources you know are small; otherwise fold, `take`, or a bounded `Sink` |
-| Framing decoders (`splitLines`, `Ndjson`, `Sse`, `SchemaBinary`) | one incomplete line, event, or frame | `Ndjson` and `splitLines`: no limit; `Sse`: 10 MiB; `SchemaBinary`: unset | `maxEventSize`, `maxFrameSize`, or `Stream.limitBytes` upstream |
-| Source chunk size | one pulled chunk | `fromIterable`: 4096 elements; `FileSystem.stream`: 64 KiB | the source's `chunkSize` option |
+| Framing decoders | incomplete lines, events or frames plus complete values from the current pull | `splitLines`, `Ndjson`, `SchemaBinary`: no limit; `Sse`: 10 × 2²⁰ pending code units | `maxLineBytes` (NDJSON bytes), `maxEventSize`, `maxFrameSize`; cap total input separately |
+| Source chunk size | one pulled chunk | `fromIterable`: entire array, otherwise 4096 elements; `FileSystem.stream`: 64 KiB | the source's `chunkSize` option |
 
-**Buffer capacity is not batch size.** `Stream.buffer({ capacity: 3 })` sets flow-control depth: the arrays a downstream `Sink.forEachArray` or `runForEachArray` receives are whatever happened to be queued — one element at a time behind a slow producer, up to the capacity behind a fast one. Effectful stages reshape chunks too: everything after `mapEffect` arrives in chunks of one. When the destination needs batches of `n`, put `Stream.grouped(n)` (arrays as elements) or `Stream.rechunk(n)` (chunk size) immediately before the consumer.
+**Buffer capacity is not batch size.** `Stream.buffer({ capacity: 3 })` sets queue depth. A downstream `Sink.forEachArray` or `runForEachArray` gets whatever was queued, not necessarily three elements. `mapEffect` itself emits singleton chunks. When the destination needs batches of `n`, put `Stream.grouped(n)` (arrays as elements) or `Stream.rechunk(n)` (chunk size) immediately before the consumer.
 
-**`buffer` also runs ahead of demand.** `source.pipe(Stream.buffer({ capacity: 64 }), Stream.take(1))` still reads dozens of elements from `source`; `take(1)` before the buffer reads one. Place `take` upstream of buffers and concurrent stages when each read costs something.
+**`buffer` also runs ahead of demand.** `source.pipe(Stream.buffer({ capacity: 64 }), Stream.take(1))` may read many elements before cancellation. `take(1)` before the buffer limits demand to the first non-empty chunk. Neither arrangement shrinks a chunk already allocated by the source.
 
 The end-to-end version of this inventory, with a memory equation and tests, is [Streaming Ingestion Without Accidental Buffering](../deep-dives/streaming-ingestion-without-accidental-buffering).
 
@@ -510,14 +516,15 @@ The end-to-end version of this inventory, with a memory equation and tests, is [
 
 `effect/Sink` — stable
 
-`Sink<A, In, L, E, R>` consumes elements of type `In`, may fail with `E`, needs `R`, and produces a result `A` plus unconsumed leftover `L`. The leftover slot enables early termination without discarding unused elements — two sinks can be sequenced so the second picks up exactly where the first stopped.
+`Sink<A, In, L, E, R>` consumes elements of type `In`, may fail with `E`, needs `R`, and produces a result `A` plus an optional non-empty array of leftover elements of type `L`. The leftover slot lets a second sink pick up where the first stopped.
 
 Key APIs: `Sink.sum`, `Sink.count`, `Sink.head()`, `Sink.last()`, `Sink.take(n)`, `Sink.fold`, `Sink.reduce`, `Sink.forEach`, `Sink.drain`. The collect-all sink is `Sink.collect()` (function call, not `Sink.collectAll`).
 
 | Group | Sinks | Notes |
 |---|---|---|
 | Consume everything | `collect()`, `count`, `sum`, `last()`, `drain`, `reduce`, `reduceArray`, `forEach`, `forEachArray`, `timed` | `forEachArray` runs once per *pulled chunk*, whatever size that is. `timed` drains and returns the elapsed `Duration`. |
-| Stop early (bounded) | `head()`, `take(n)`, `takeWhile`, `takeUntil`, `find`, `every`, `some`, `fold`, `foldUntil`, `reduceWhile`, `forEachWhile` | All but `forEachWhile` report leftovers (`L = In`). `fold(initial, continueWhile, step)` has a lazy seed and an *effectful* step; `reduceWhile` is the pure form and also covers size-capped set/map collection; `foldUntil(initial, max, step)` stops after `max` inputs. |
+| Stop early | `head()`, `take(n)`, `takeWhile`, `takeUntil`, `find`, `every`, `some`, `forEachWhile` | All but `forEachWhile` report leftovers (`L = In`). `takeWhile` and `takeUntil` can collect without bound if their stopping condition never occurs. |
+| Stop a fold | `fold`, `foldUntil`, `reduceWhile`, `reduceWhileEffect` | `fold(initial, continueWhile, step)` checks *after* each effectful step. `reduceWhile` (pure) and `reduceWhileEffect` also check the initial state, so they can stop without pulling. `foldUntil(initial, max, step)` limits the input count. |
 | No input needed | `succeed`, `fail`, `die`, `never` | Finish (or not) without pulling. |
 | Adapt | `map` / `mapEffect` (result), `mapInput` / `mapInputEffect` / `mapInputArray` (input), `mapError`, `mapEnd`, `ignoreLeftover`, `flatMap`, `orElse` | `mapInput` is what makes a generic sink reusable across element types. |
 
@@ -580,7 +587,9 @@ const _audit = Stream.make(
 
 **Leftovers are the rest of the chunk already pulled — not the rest of the stream.** A sink finishes with an `End` tuple `[result, leftover?]`. `Sink.mapEnd` can read and rewrite both halves, `Sink.ignoreLeftover` narrows `L` to `never`, and `Sink.flatMap` hands the first sink's leftovers to the second, so "parse a header, then fold the body" composes. Because leftovers depend on chunking, `Sink.take(3)` over `Stream.make(1, 2, 3, 4, 5)` (one chunk) leaves `[4, 5]`, but over chunks `[1, 2]`, `[3, 4]`, `[5]` it leaves `[4]`. Ignoring leftovers never pulls more input.
 
-`Sink.takeUntil(predicate)` and `takeUntilEffect` include the matching element, stop there immediately, and return the rest of that chunk as leftovers. They do not consume and drop an extra element after the match; this matters when composing parsers or repeatedly transducing a delimiter-based sink.
+`Stream.run` returns only the result. `Stream.pipeThrough(sink)` emits **only** the leftovers. `Stream.peel(sink)` returns a scoped effect yielding the result and a stream of **both** the leftovers and the unread input: `[4, 5]` in either example. Consume the remainder in that scope.
+
+`Sink.takeUntil(predicate)` and `takeUntilEffect` include the matching element. `Sink.takeWhile(predicate)` consumes but excludes the first element that fails the test. In both cases leftovers start **after** that element.
 
 **`Stream.transduce(sink)` re-applies a sink as an operator.** `Stream.run(sink)` applies it once; `transduce` runs it repeatedly, feeds each run's leftovers into the next, and emits every result — this is why `L` exists. `transduce(Sink.take(n))` is fixed-size batching; a `Sink.fold` whose predicate looks at accumulated cost gives **weighted** batching (there is no `Sink.foldWeighted`). Two edges: the element that crosses the limit is already in the batch, and an empty trailing result can be emitted when the input ends on a batch boundary, so filter empties.
 
@@ -600,28 +609,32 @@ const headerThenRowCount = Sink.take<string>(1).pipe(
   Sink.flatMap(([header]) => Sink.count.pipe(Sink.map((rows) => ({ header, rows }))))
 )
 
-// Flush once roughly 1 MiB of UTF-8 row payload has accumulated.
-// The last row can overshoot the threshold; framing bytes are not counted.
+// Flush at 1 MiB of UTF-8 row payload or 1,000 rows (even empty rows).
+// The last row can overshoot; framing bytes are not counted.
 const encoder = new TextEncoder()
-const upToOneMiB = Sink.fold<{ readonly rows: ReadonlyArray<string>; readonly bytes: number }, string>(
-  () => ({ rows: [], bytes: 0 }),
-  (state) => state.bytes < 1_048_576,
-  (state, row) => Effect.succeed({ rows: [...state.rows, row], bytes: state.bytes + encoder.encode(row).byteLength })
+const weighted = Sink.fold<{ rows: Array<string>; bytes: number }, string>(
+  () => ({ rows: [], bytes: 0 }), // fresh mutable state for each batch
+  (state) => state.bytes < 1_048_576 && state.rows.length < 1_000,
+  (state, row) => Effect.sync(() => {
+    state.rows.push(row)
+    state.bytes += encoder.encode(row).byteLength
+    return state
+  })
 ).pipe(Sink.map((state) => state.rows))
 
 declare const exportRows: Stream.Stream<string>
 
 const byteWeightedBatches = exportRows.pipe(
-  Stream.transduce(upToOneMiB),
+  Stream.transduce(weighted),
   Stream.filter((batch) => batch.length > 0)
 )
 ```
 
 **`Sink.forEachArray` does not create batches.** It receives whatever arrays the stream happens to pull, and neither it nor `Stream.buffer({ capacity })` sets a batch size — see [Where buffering hides](#7-where-buffering-hides). Put `Stream.rechunk(n)` (or `Stream.grouped(n)` with `runForEach`) directly before it when the destination needs batches of `n`.
 
-`Sink.fromWritableStream({ evaluate, onError })` adapts a WHATWG `WritableStream` into a back-pressured Sink. Construction is scoped and cancellation/close follows the Sink lifecycle, so use it for browser responses, compression streams, or other host-native writable targets.
+`Sink.fromWritableStream({ evaluate, onError })` waits for a WHATWG writer to be ready before each write. Normal completion closes the writer unless `closeOnDone: false`; failure or interruption attempts to abort it. The writer lock is released either way.
 
-Official guides: [Creating sinks](https://effect.website/docs/v4/sink/creating) (its HashSet/HashMap and "foldWeighted" headings are stale; the code folds with `Sink.reduce`, `Sink.reduceWhile`, and `Sink.fold`), [Sink operations](https://effect.website/docs/v4/sink/operations), [Leftovers](https://effect.website/docs/v4/sink/leftovers) (its `[4, 5]` leftover appears only because the input is a single chunk).
+Official guides: [Creating sinks](https://effect.website/docs/v4/sink/creating), [Sink operations](https://effect.website/docs/v4/sink/operations), [Leftovers](https://effect.website/docs/v4/sink/leftovers) (its `[4, 5]` leftover depends on the input chunking).
 
 **Use when** the consumption logic is itself a reusable, composable unit — domain aggregations or writers that should be swappable independently of the stream feeding them.
 
@@ -629,7 +642,7 @@ Official guides: [Creating sinks](https://effect.website/docs/v4/sink/creating) 
 
 `effect/Channel` — stable
 
-The primitive underlying `Stream` and `Sink`. `Channel<OutElem, OutErr, OutDone, InElem, InErr, InDone, Env>` — emits `OutElem`, may fail `OutErr`, finishes with `OutDone`; accepts upstream `InElem` that may fail `InErr` and finish `InDone`; needs `Env`. `Stream` is a channel that only outputs; `Sink` is a channel that consumes and produces a single done value.
+`Channel<OutElem, OutErr, OutDone, InElem, InErr, InDone, Env>` emits `OutElem`, may fail with `OutErr`, finishes with `OutDone`, and needs services `Env`. Its upstream supplies `InElem`, may fail with `InErr` and finishes with `InDone`. A `Stream` wraps a channel emitting **non-empty arrays**; `Sink.toChannel` consumes such arrays and finishes with the sink's result and leftovers.
 
 Channels **pipe** (output of one becomes input of the next), **sequence**, and **concatenate**.
 
@@ -651,8 +664,7 @@ type GrantCodec = Channel.Channel<
   never                                     // Env     — required services
 >
 
-// You consume a channel by running it or, far more often, by wrapping it back
-// into a Stream — which is exactly what the encoding codecs hand you.
+// Run a source channel directly when you don't need Stream operators.
 const drained = Channel.runDrain(Channel.fromArray([{ id: "e1", level: "IC4" }]))
 
 // Efficiently concatenate a channel of byte chunks into one Uint8Array.
@@ -665,11 +677,11 @@ const bytes = Channel.mkUint8Array(
 )
 ```
 
-Two details for code that runs channels directly. **`Channel.runDrain` returns the channel's done value** (`Effect<OutDone, OutErr, Env>`); there is no separate `Channel.runDone` — use `runDrain` when only the terminal value matters. **`Channel.catchDefect`** (and `Stream.catchDefect` above it) recovers from defects only — typed failures and interruption pass through — which keeps a throwing codec step from taking down a long-lived channel without hiding real cancellation.
+**`Channel.runDrain` returns the channel's done value** (`Effect<OutDone, OutErr, Env>`); there is no separate `Channel.runDone`. `Channel.catchDefect` replaces a defective channel, not just the element that threw. A typed failure or interruption alone does not trigger it.
 
-The Web Streams interop set is complete at this level: `fromReadableStream`, `fromWritableStream`, and `fromTransformStream` adapt host streams, while `pullIntoWritableStream` exposes a channel that writes into an existing target. Each constructor takes an explicit host-error mapper so failures stay typed and interruption cancels outstanding I/O.
+`Channel.fromReadableStream`, `fromWritableStream` and `fromTransformStream` adapt Web Streams with an `onError` mapper for I/O failures. The readable adapter cancels the reader and releases the lock on finalization; `releaseLockOnEnd: true` only releases the lock. A rejected cancel hook is a defect.
 
-> **Note:** The common reason to touch `Channel` directly is `Stream.pipeThroughChannel`. The `Sse`, `Ndjson`, and `SchemaBinary` modules are channels spliced into stream pipelines via that combinator.
+> **Note:** `Stream.pipeThroughChannel(codec)` gives the codec the upstream error channel as well as the chunks. Use `Stream.pipeThroughChannelOrFail` to bypass the codec's error handling for upstream failures and preserve them alongside codec failures.
 
 **Use when** authoring a new stream/sink operator, writing a stateful byte codec, or implementing a genuinely bidirectional protocol. For normal data flow, stay in `Stream`.
 
@@ -679,7 +691,7 @@ The Web Streams interop set is complete at this level: `fromReadableStream`, `fr
 
 Adapter layer that attaches a `Schema` to a channel boundary. `ChannelSchema.encode(schema)()` converts typed values to the schema's encoded form; `ChannelSchema.decode(schema, parseOptions?)()` validates the inverse, and takes optional `SchemaAST.ParseOptions` such as `{ onExcessProperty: "error" }` (as does `decodeUnknown`). `duplex` wraps a bidirectional channel so callers see typed I/O while the inner channel speaks the wire format.
 
-Schema failures surface as `SchemaError` in the error channel. Encoding/decoding service requirements propagate as channel requirements. The `Ndjson.decodeSchema` and `Sse.decodeDataSchema` helpers stack `ChannelSchema.decode` internally — typically consumed transitively. `SchemaBinary` is different: it compiles its own binary layout from the schema instead of validating an already-parsed value.
+Schema services become channel requirements. `decode` expects the schema's encoded type; `decodeUnknown` accepts `unknown`. Both validate a **whole non-empty array**: one invalid value fails that chunk with `SchemaError`, without emitting its valid siblings. `Ndjson.decodeSchema` uses `decodeUnknown`; `Sse.decodeDataSchema` uses `decode`. `SchemaBinary` instead compiles a binary layout from the schema.
 
 ```ts
 import { ChannelSchema, Schema, Stream } from "effect"
@@ -735,13 +747,15 @@ const _ = Effect.runSync(step)
 
 **Wire codecs: streaming bytes ↔ typed values.**
 
-The streaming codecs below live under `effect/encoding` and are **unstable** or **experimental** (API may change; each label line says which). Each is a channel spliced via `Stream.pipeThroughChannel`. Decode: bytes/text in, typed objects out. Encode: objects in, bytes/text out. The record formats (`Ndjson`, `Sse`, `Csv`, `JsonArray`) have a plain variant and a `*Schema*` variant that validates against a `Schema` at the boundary; `Xml` streams events, and the archive formats (`Tar`, `Zip`) stream entries.
+Use `Stream.pipeThroughChannel` with the streaming codecs from `effect/encoding`. Choose by framing: `Ndjson` for one JSON value per line, `JsonArray` for a single document, `Sse` for text events, `Csv` for rows. Each has plain and schema-aware variants. `Xml` streams events, `SchemaBinary` uses binary frames, and `Tar` / `Zip` stream entries. The protobuf and configuration modules below are synchronous, **not** channels.
 
 ## Ndjson
 
 `effect/encoding/Ndjson` — unstable
 
-Newline-delimited JSON codecs as channels. `Ndjson.decodeString()` splits on newlines and `JSON.parse`s each line. `Ndjson.decode()` takes `Uint8Array` input: it splits on raw bytes, decodes each line as strict UTF-8, and skips a leading BOM. Both accept `\n`, `\r\n`, and a bare `\r` as line endings. Failures are a tagged `NdjsonError` with `kind: "Pack"` (encoding) or `"Unpack"` (decoding); decoders also set `reason` (`"InvalidJson"`, `"InvalidUtf8"`, or `"LineTooLarge"`) and `unterminated` when the bad line is the final line without a terminator. The lines before a bad line are emitted before the channel fails. `decodeSchemaString(Schema)()` fuses split → parse → validate in one channel.
+`Ndjson.decodeString()` splits text into lines and parses each as JSON. `Ndjson.decode()` splits raw bytes, decodes each line as strict UTF-8 and skips a leading BOM. Both accept `\n`, `\r\n`, bare `\r` and a final line without a terminator. The encoders append `\n` after every record, combining the records of a chunk into one output string or byte array.
+
+**Framing and validation fail differently.** The plain decoder emits parsed lines before a bad line, then fails with `NdjsonError` (`kind: "Unpack"`, `reason: "InvalidJson"`, `"InvalidUtf8"` or `"LineTooLarge"`). `unterminated` flags an error parsing or decoding the final unterminated line, not a size violation. JSON serialization failures have `kind: "Pack"`. `decodeSchema` and `decodeSchemaString` then validate parsed chunks: a `SchemaError` rejects the **whole** chunk. To handle schema errors per row, `mapEffect` over the plain decoder's output instead. See [the row 251 example](../deep-dives/streaming-ingestion-without-accidental-buffering#treat-failure-policy-as-part-of-the-import-contract).
 
 ```ts
 import { DateTime, Schema, Stream } from "effect"
@@ -764,8 +778,8 @@ const decodeGrants = Stream.make(
   Stream.runCollect
 )
 
-// Round-trip: decode NDJSON export → filter recently granted → re-encode to NDJSON.
-const recentGrants = Stream.make(
+// Decode, keep grants of at least 750 shares, then re-encode to NDJSON.
+const largeGrants = Stream.make(
   `{"employeeId":"e1","grantDate":"2023-01-15T00:00:00Z","shares":1000,"strikePrice":42.50}\n` +
     `{"employeeId":"e2","grantDate":"2024-03-01T00:00:00Z","shares":500,"strikePrice":61.00}\n`
 ).pipe(
@@ -788,7 +802,7 @@ const sampleGrant = new EquityGrant({
 
 Both text lines and UTF-8 code points may straddle incoming chunks: the decoder buffers either boundary correctly. You do not need to align network chunks to newlines or character boundaries.
 
-> **Warning:** Lines are unbounded by default: a decoder retains an incomplete line until its terminator arrives, so one newline-free upload is one unbounded allocation. For untrusted bytes, pass `maxLineBytes` to `decode`, `decodeSchema`, `duplex`, or `duplexSchema`; a longer line fails with `reason: "LineTooLarge"` as soon as the limit is passed, without reading the rest of the line. The string decoders have no such option, so cap their input first, for example with `Stream.limitBytes(limit, () => Stream.fail(...))` on the byte stream before decoding text.
+> **Warning:** Lines are unbounded by default. Pass `maxLineBytes` to `decode`, `decodeSchema`, `duplex` or `duplexSchema` for untrusted bytes. It counts bytes **excluding** the line terminator and fails as soon as the limit is crossed. The string decoders have no such option. `Stream.limitBytes` upstream of text decoding limits the **total** byte stream, not individual lines.
 
 **Use when** consuming or producing a streaming JSON HTTP body, tailing a JSON log file, or processing bulk exports line by line.
 
@@ -796,7 +810,9 @@ Both text lines and UTF-8 code points may straddle incoming chunks: the decoder 
 
 `effect/encoding/Sse` — unstable
 
-Server-Sent Events codec. `Sse.decode()` parses SSE text chunks into `Event` values with `id`, `event`, and `data` fields. An SSE `retry:` directive surfaces as a `Retry` failure in the error channel, making reconnect logic straightforward error handling. `Sse.encode()` renders `Event`s as SSE wire text. `Sse.decodeDataSchema(schema)` JSON-decodes the `data` payload while preserving `event` name and `id`. `Sse.decodeSchema(schema, options?, parseOptions?)` validates the whole `{ event, data, id? }` envelope; the third argument passes Schema parse options.
+`Sse.decode()` parses Server-Sent Events **text** into `Event` values. `Sse.decodeDataSchema(schema)` JSON-decodes `data` while preserving the event name and ID. `Sse.decodeSchema(schema, options?, parseOptions?)` validates the whole `{ event, data, id? }` envelope instead. These return channels directly, without a second `()`.
+
+A `retry:` value consisting of decimal digits signals a `Retry` failure with a `duration` and `lastEventId`. Buffered events are emitted first. The decoder does not reconnect for you. In the other direction, `Sse.encode()` renders events as wire text and converts an upstream `Retry` into a retry directive followed by normal completion.
 
 ```ts
 import { Schema, Stream } from "effect"
@@ -808,7 +824,7 @@ const approvalEvents = Stream.make(
   "event: rejected\ndata: {\"employeeId\":\"e2\",\"newSalary\":105000}\n\n"
 ).pipe(
   Stream.pipeThroughChannel(Sse.decode()),
-  // A `retry:` directive arrives as a Retry failure — perfect hook for reconnect.
+  // This finite example ends rather than reconnecting on Retry.
   Stream.catchTag("Retry", () => Stream.empty),
   Stream.runCollect
 )
@@ -854,9 +870,9 @@ const runEvents = payrollRunFeed.pipe(
 )
 ```
 
-Decoding limits the pending event to 10 MiB of **string code units** by default, not UTF-8 bytes; set `{ maxEventSize }` on `decode` / `decodeDataSchema` when the protocol needs a different bound, and handle an oversized event as `SseError` with an `EventTooLarge` reason. Line endings may be `\n`, `\r\n`, or `\r`, mixed freely within one stream. Encoding also splits all three forms into separate `data:` lines, so a lone carriage return cannot discard the rest of the payload, and it removes CR and LF from `event` and `id` values (and NUL from `id`), so a caller-supplied event name or ID cannot inject extra fields or events into the stream. Generated [`HttpApiClient`](../interfaces/http-api#httpapiclient) methods accept the same decode options per call as `sseOptions`.
+**`maxEventSize` limits pending text, not every completed event.** After feeding each input string the parser checks the incomplete line plus accumulated data against `maxEventSize` (default `10 * 1024 * 1024` UTF-16 code units). A large event completed in one string can pass this check; bound inputs and validate payload sizes separately. Overflow fails with `SseError` (`EventTooLarge`) after already completed events. Generated [`HttpApiClient`](../interfaces/http-api#httpapiclient) methods accept the decode options per call as `sseOptions`.
 
-By default, a named event with **no `data:` line** is dropped, as in the WHATWG algorithm. Opt into `Sse.decode({ dispatchEmptyNamedEvents: true })` for protocols such as graphql-sse that use `event: complete\n\n`; it emits `{ event: "complete", data: "" }` (plus any inherited ID). This is distinct from an explicit empty `data:` line, which already dispatches an empty payload. When an event exceeds `maxEventSize`, events completed earlier — even in the same input chunk — are still emitted before the `SseError`. Long unterminated lines split across chunks are accumulated and joined at the line ending rather than repeatedly rescanned; keep the size limit even with that parsing improvement.
+Line endings may be `\n`, `\r\n` or `\r`. Encoding splits all three into separate `data:` lines, strips CR and LF from `event` and `id`, and strips NUL from `id`. A blank line dispatches the event; EOF alone does not. A named event with **no `data:` line** is dropped unless `dispatchEmptyNamedEvents: true` (for example, graphql-sse's `event: complete\n\n`). An explicit empty `data:` line already dispatches an empty payload.
 
 **Use when** consuming an SSE endpoint for live typed events with built-in reconnect signalling.
 
@@ -864,7 +880,9 @@ By default, a named event with **no `data:` line** is dropped, as in the WHATWG 
 
 `effect/encoding/Csv` — unstable
 
-Streaming RFC 4180 CSV over text (`decodeString` / `encodeString`) or UTF-8 bytes (`decode` / `encode`). Cells are strings kept exactly as written; quoted fields may contain delimiters, line breaks, and doubled quotes. Decoders accept LF, CRLF, and CR and strip a leading BOM. With `{ headers: true }` the first record supplies unique field names and every later record becomes an object of the same width; a duplicate header or a row of a different width fails with `CsvError` (`kind: "Header"`, plus one-based `record` and `line`); malformed quoting is `kind: "Syntax"` with a `column`. Records completed before the failing one, including those in the same input chunk, are emitted before the `CsvError`. `delimiter` is one character (default `","`), `maxRecordSize` bounds one record in UTF-16 code units (default 1 MiB, exceeding it is `kind: "RecordSize"`; `Infinity` disables it), and `ignoreEmptyLines` skips blank records instead of reading them as one empty cell. Invalid options throw when the channel is created.
+Streaming CSV over text (`decodeString` / `encodeString`) or UTF-8 bytes (`decode` / `encode`). Cells are strings, not inferred numbers. Quotes allow delimiters, line breaks and doubled quotes. Decoders accept LF, CRLF and CR and strip a leading BOM. The byte decoder replaces invalid UTF-8 with U+FFFD. `ignoreEmptyLines` skips zero-length records, not whitespace-only rows.
+
+With `{ headers: true }`, the first record names the fields. Duplicate names and width mismatches fail with `CsvError` (`kind: "Header"`, one-based `record` and `line`); malformed quoting is `"Syntax"` with a `column`. Completed records, even from that same chunk, precede the error. `maxRecordSize` limits a record to `1024 * 1024` UTF-16 code units by default (`"RecordSize"` on overflow; `Infinity` disables it). The delimiter defaults to `","` and must be one code unit other than a quote, CR or LF. Invalid options throw at channel creation.
 
 `decodeSchemaString(schema)(options?, parseOptions?)` and `encodeSchemaString(schema)(options?)` wrap the schema in `Schema.toCodecStringTree` by default, so columns can be `Schema.Number`, `Schema.Boolean`, or `Schema.Date`; with header records, an empty cell for an optional property decodes as a missing key — for a union schema, according to the optional fields of the member being tried. Pass `disableCodecs: true` to use the schema exactly as given. The encoder writes `"\r\n"` after every record unless `newline: "\n"`, takes `columns` from a struct's encoded keys, and writes them as the first record with `headers: true`.
 
@@ -897,7 +915,7 @@ const csv = Stream.make({ employeeId: "e3", salary: 120000, active: true }).pipe
 const program = Effect.all([rows, csv])
 ```
 
-A schema failure is a `Schema.SchemaError` whose path starts at the one-based record number, so `[2]["salary"]` names the first data row after the header.
+The schema decoder validates a whole chunk of parsed records together. A `Schema.SchemaError` path starts at the one-based record number, so `[2]["salary"]` names the first data row after the header. Unsupported cell schemas such as nested structs can throw when constructing the channel.
 
 **Use when** importing or exporting spreadsheets and bulk HR/payroll files without buffering the whole file.
 
@@ -914,7 +932,7 @@ import { JsonArray } from "effect/encoding"
 const Employee = Schema.Struct({ id: Schema.String })
 
 // Chunks may split an element anywhere; `pointer` selects the nested array.
-const employees = Stream.make(`{"total":2,"items":[{"id":"e1"},{"i`, `d":"e2"}]}`).pipe(
+const employees = Stream.fromArrays([`{"total":2,"items":[{"id":"e1"},{"i`], [`d":"e2"}]}`]).pipe(
   Stream.pipeThroughChannel(JsonArray.decodeSchemaString(Employee)({ pointer: "/items" })),
   Stream.runCollect
 )
@@ -927,7 +945,9 @@ const body = Stream.make({ id: "e1" }, { id: "e2" }).pipe(
 // '[{"id":"e1"},{"id":"e2"}]'
 ```
 
-Failures are a `JsonArrayError` with `kind` `"Syntax"`, `"Limit"`, `"Pointer"` (missing target, non-array target, or a non-array root without a pointer into it), or `"Encode"`; decoding errors carry an `offset` in UTF-16 code units. `maxDepth` (default 1000) and `maxElementSize` (default 16 MiB of UTF-16 code units) bound every value, including the ones outside the selected array.
+`JsonArrayError` has `kind: "Syntax"`, `"Limit"`, `"Pointer"` (missing or non-array target) or `"Encode"`. Decode offsets count UTF-16 code units. The byte decoder replaces invalid UTF-8 with U+FFFD. `maxDepth` (default 1000) and `maxElementSize` (default `16 * 1024 * 1024` code units) also apply to skipped values, which are buffered for validation. Invalid options throw at channel creation.
+
+Unlike the NDJSON line parser, the array scanner can lose earlier elements of a **failing pull**: `Stream.make("[1,", "bad]")` supplies both strings together, so the syntax error prevents delivery of `1`. Already emitted chunks are not rolled back. Reading only a prefix does not validate the rest of the document.
 
 **Use when** a large HTTP response or file is one JSON document and its items should be processed one at a time.
 
@@ -952,7 +972,9 @@ const entries = Stream.make(feed).pipe(
 // [{ name: "entry", attributes: { id: "1" }, children: [{ name: "title", attributes: {}, children: ["Q1 & Q2"] }] }, ...]
 ```
 
-The decoder never reads external resources and never expands entities declared in a DOCTYPE — a reference to one fails with an `Unsupported` `XmlError` — so XXE and entity-expansion attacks do not apply. It does not validate against a DTD or schema, and reports names as written unless asked to resolve namespaces. Failures are an `XmlError` with `kind` `"Syntax"`, `"Unsupported"`, `"Limit"`, or `"InvalidEvent"`, and decoder errors carry a one-based `line` and `column`. Pass `{ positions: true }` to `decode` / `decodeString` to put the same `line` and `column` of each tag's `<` on its `StartElement` event, for diagnostics that point into the source document; the fields are absent by default and the encoders ignore them. `maxTokenSize` (default 10 MiB), `maxDepth` (default 1024), and `elements`' `maxElementSize` (default 16 MiB) bound memory; lower them for untrusted input.
+The decoder never reads external resources, expands entities declared in a DOCTYPE or validates against a DTD. Such an entity reference fails with `XmlError` (`kind: "Unsupported"`); invalid UTF-8 fails with `"Syntax"`. Other kinds are `"Limit"` and `"InvalidEvent"`. Decoder errors carry one-based `line` and `column`. `{ positions: true }` adds the location of each opening `<` to `StartElement` events; encoders ignore these fields.
+
+`maxDepth` defaults to 1024. `maxTokenSize` (default `10 * 1024 * 1024`) and `elements`' `maxElementSize` (default `16 * 1024 * 1024`) count UTF-16 code units, not heap bytes. The latter counts names, attributes and text, not namespace metadata or tree overhead. Match individual records rather than the whole root.
 
 **Namespaces.** Pass `{ namespaces: "strict" }` to `decode` / `decodeString` to check the document against Namespaces in XML 1.0 (a violation is a `Syntax` error) and add the resolved `namespace` URI and `localName` to every `StartElement` / `EndElement`. With those events, an `Xml.elements` path segment may use Clark notation: `{uri}local` matches that namespace and local name, `{*}local` the local name in any namespace or none, and `{}local` no namespace. Plain segments still match names as written, prefixes included, and a Clark segment without strict decoding fails with `InvalidEvent`. Collected elements keep `namespace` and `localName`. `Xml.toEvents(element)` turns a collected (or hand-built) `Element` back into events for `encode` / `encodeString`; a collected subtree does not carry `xmlns` declarations inherited from its ancestors, so restate the bindings when writing it elsewhere.
 
@@ -961,17 +983,23 @@ The decoder never reads external resources and never expands entities declared i
 import { Stream } from "effect"
 import { Xml } from "effect/encoding"
 
-const atom = `<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Q3 review</title></entry></feed>`
+const ns = "http://www.w3.org/2005/Atom"
+const atom = `<feed xmlns="${ns}"><entry><title>Q3 review</title></entry><entry>Q4</entry></feed>`
 
-// Match Atom entries by namespace, whatever prefix the producer chose, and re-serialize each one.
+// Match by URI. This feed uses a single inherited default namespace.
 const entries = Stream.make(atom).pipe(
   Stream.pipeThroughChannel(Xml.decodeString({ namespaces: "strict" })),
-  Stream.pipeThroughChannel(Xml.elements(["{http://www.w3.org/2005/Atom}feed", "{http://www.w3.org/2005/Atom}entry"])),
-  Stream.flatMap((entry) => Stream.fromIterable(Xml.toEvents(entry))),
-  Stream.pipeThroughChannel(Xml.encodeString()),
-  Stream.mkString
+  Stream.pipeThroughChannel(Xml.elements([`{${ns}}feed`, `{${ns}}entry`])),
+  // One encoder per document: a single encoder would reject the second root.
+  Stream.mapEffect((entry) =>
+    Stream.fromIterable(Xml.toEvents({ ...entry, attributes: { ...entry.attributes, xmlns: ns } })).pipe(
+      Stream.pipeThroughChannel(Xml.encodeString()),
+      Stream.mkString
+    )
+  ),
+  Stream.runCollect
 )
-// "<entry><title>Q3 review</title></entry>"
+// Two documents, beginning with '<entry xmlns="http://www.w3.org/2005/Atom"><title>Q3 review</title></entry>'
 ```
 
 **Use when** consuming RSS/Atom feeds, sitemaps, SOAP-era exports, or other XML too large to parse in one piece.
@@ -980,12 +1008,12 @@ const entries = Stream.make(atom).pipe(
 
 `effect/encoding/SchemaBinary` — unstable
 
-A compact binary codec **derived from a Schema** rather than from the runtime shape of a value. It replaced the MessagePack codec (`Msgpack`, `RpcSerialization.layerMsgPack`, and the `msgpackr` dependency have been removed), and it is now what EventLog persistence, EventLog remote messages, and TCP cluster transports put on the wire.
+A compact binary codec **derived from a Schema**. It replaced MessagePack (`Msgpack`, `RpcSerialization.layerMsgPack` and the `msgpackr` dependency were removed). EventLog uses it for persistence and remote messages; cluster socket layers default to it unless NDJSON is selected.
 
-The layout is compiled once from the *encoded* side of the schema, so field names are not repeated per value: an array of structs is written as a row run that declares its shape once and back-references repeated strings. There are two wire modes:
+`SchemaBinary.toCodec` compiles the *encoded* side of the schema and caches the codec by schema identity and wire mode. One encode/decode handles one frame. There are two wire modes:
 
 - **Default** — tolerant of compatible schema evolution. Struct fields are identified by a hashed field id, so peers may add optional fields independently. Pin an id with `SchemaBinary.fieldId(n)` to survive a property rename or to resolve a hash collision.
-- **`{ fingerprint: true }`** — positional layout plus an 8-byte layout hash. Frames are smaller, but both peers must use the *same* schema definition; a mismatch is rejected instead of being misread.
+- **`{ fingerprint: true }`** — positional layout plus an 8-byte layout hash. Peers need identical **encoded layouts**, not identical TypeScript definitions. A fingerprint mismatch fails decoding. The hash itself costs space, so small frames need not shrink.
 
 ```ts
 import { Schema, Stream } from "effect"
@@ -1022,9 +1050,9 @@ const packed = Stream.make(
 // Decode incoming bytes back into typed records. Frames may be split across
 // chunks or concatenated within one; bound the buffered frame for untrusted peers.
 declare const binaryFrames: Stream.Stream<Uint8Array<ArrayBuffer>>
-const payrollFrames = binaryFrames.pipe(
+const payrollFrameCount = binaryFrames.pipe(
   Stream.pipeThroughChannel(SchemaBinary.decode(PayrollFrame, { maxFrameSize: 1024 * 1024 })()),
-  Stream.runCollect
+  Stream.runCount // count frames without collecting the entire connection
 )
 ```
 
@@ -1044,15 +1072,15 @@ const auditCodec = SchemaBinary.toCodec(AuditRecord)
 const frame = Schema.encodeUnknownSync(auditCodec)({ contentHash: 0xdeadbeef, sequence: 42n, employeeId: "e1" })
 ```
 
-Every failure is a `Schema.SchemaError` — there is no separate codec error type, and a value that does not match the schema (a string inside a number array, an out-of-range fixed-width integer) fails encoding rather than being coerced. The decoder keeps one frame parser for the life of the channel: values completed before a bad frame are still emitted, and an incomplete trailing frame fails when upstream ends instead of being dropped silently. `maxFrameSize` is **unset by default**, so set it whenever the peer is not trusted. `SchemaBinary.duplex({ inputSchema, outputSchema })` wraps a bidirectional byte channel the same way `Ndjson.duplexSchema` does.
+**Decode limits and errors.** The channels report invalid values and malformed frames as `Schema.SchemaError`, in addition to upstream errors. Invalid layout configuration such as `fieldId(0)` can throw at construction. The decoder emits values completed before a bad frame and rejects an incomplete frame at EOF. `maxFrameSize` limits the declared frame payload on **decode only** and is unset by default. It does not limit how many frames arrive together. `SchemaBinary.duplex({ inputSchema, outputSchema })` wraps a bidirectional byte channel.
 
-Two ownership details matter in practice. Encoded results are arena-backed views that may share a larger buffer, so call `bytes.slice()` before retaining a frame beyond the current step. And for one long-lived connection, `SchemaBinary.encoder(schema, { dictionary: true })` with the matching `SchemaBinary.parser(...)` shares a string dictionary across frames: repeated strings cost one reference after first use, but frames no longer stand alone and must be decoded in order by the parser that saw the earlier ones.
+**Ownership.** Encoded frames can be views into a larger shared buffer. Use `bytes.slice()` for independent ownership, for example before transferring an `ArrayBuffer`. Keep input byte arrays unchanged until encoding finishes. `SchemaBinary.encoder(schema, { dictionary: true })` and a matching `SchemaBinary.parser` can share a string dictionary across frames. Both ends must opt in, the binary layer must be able to validate the schema on its own (otherwise construction throws), and frames now depend on earlier frames in order.
 
 > **Warning:** Because the layout comes from the schema, the schema *is* the wire contract. In the default mode, evolve it compatibly (add optional fields, pin ids before renaming). In fingerprint mode, deploy both peers together. Data persisted by a pre-SchemaBinary EventLog journal is MessagePack and is not readable by the SchemaBinary codec.
 
 **Use when** you need a compact, schema-validated binary frame format over a socket, worker, or file where human readability is not required and both ends share Effect schemas. Prefer `Ndjson` when the other side is not an Effect program or when frames must be inspectable.
 
-**Protocol Buffers.** The `effect/protobuf` family reads and writes the protobuf wire format without generated code and without depending on `Schema`. `ProtobufReader` and `ProtobufWriter` are the low-level field-by-field layer; `ProtobufDescriptor` resolves `.proto` descriptors into a registry, and `ProtobufMessage` encodes and decodes whole messages from those descriptors, preserving unknown fields. Everything is synchronous: readers and writers throw, while descriptor and message functions return a `Result`. The whole family is experimental and may change in a patch release.
+**Protocol Buffers.** `effect/protobuf` reads and writes protobuf without generated code or `Schema`. The low-level reader and writer can throw. Registry construction and descriptor-based message encoding and decoding return a `Result`. All are synchronous and experimental.
 
 ## ProtobufWriter
 
@@ -1060,11 +1088,15 @@ Two ownership details matter in practice. Encoded results are arena-backed views
 
 A chainable writer of the wire format. `ProtobufWriter.make()` returns a writer whose methods each return it: `tag(fieldNumber, wireType)` followed by a value writer — `int32`, `uint32`, `sint32`, the 64-bit variants (taking a `bigint`, an integer `number`, or a decimal string), `bool`, `fixed32`/`fixed64`, `float`, `double`, `string`, `bytes`, or `raw` for pre-encoded bytes. `fork()` / `join()` bracket a nested length-delimited message. `finish()` returns the bytes and resets the writer for the next message. `tag` throws a `RangeError` for a field number outside 1–536870911 or a wire type outside 0–5; `ProtobufWriter.WireType` names the six wire types.
 
+Tags are checked, **values are not**. For example, `int32(1.5)` writes `1`, and out-of-range integers can wrap. Use `ProtobufMessage.encode` to reject invalid field values.
+
 ## ProtobufReader
 
 `effect/protobuf/ProtobufReader` — experimental
 
 The matching reader. `ProtobufReader.make(bytes)` borrows the bytes without copying (mutating them changes later reads). Loop `while (!reader.isDone())`, read a `tag()`, split it with `ProtobufReader.fieldNumber(tag)` / `wireType(tag)`, then read the value or `skip(tag)` a field you do not handle. `delimited()` reads a length prefix and returns a child reader bounded to that payload while advancing the parent past it — the way to read a nested message. `string()` rejects invalid UTF-8 unless `{ validateUtf8: false }`. Malformed input throws a `ProtobufReaderError` carrying the byte `offset`.
+
+`bytes()` copies a length-delimited payload. `bytesView()` shares the input buffer. Check **both** field number and wire type before interpreting a payload.
 
 ```ts
 // @effect-diagnostics experimentalApiUsage:off
@@ -1082,10 +1114,14 @@ const readRaise = (input: Uint8Array) => {
   let percent = 0
   while (!reader.isDone()) {
     const tag = reader.tag()
-    switch (ProtobufReader.fieldNumber(tag)) {
-      case 1: employeeId = reader.string(); break
-      case 2: percent = reader.int32(); break
-      default: reader.skip(tag) // unknown field from a newer producer
+    const field = ProtobufReader.fieldNumber(tag)
+    const wire = ProtobufReader.wireType(tag)
+    if (field === 1 && wire === ProtobufReader.WireType.Len) {
+      employeeId = reader.string()
+    } else if (field === 2 && wire === ProtobufReader.WireType.Varint) {
+      percent = reader.int32()
+    } else {
+      reader.skip(tag)
     }
   }
   return { employeeId, percent }
@@ -1104,13 +1140,17 @@ Resolves `FileDescriptorProto` values into a `Registry` that looks up messages, 
 
 `effect/protobuf/ProtobufDescriptorProto` — experimental
 
-The TypeScript types for Google's `descriptor.proto` — `FileDescriptorProto`, `DescriptorProto`, `FieldDescriptorProto`, and the rest, with snake_case field names as on the wire — plus their resolved descriptors (`ProtobufDescriptorProto.FileDescriptorSet`, `descriptorFile`) for decoding descriptor bytes with `ProtobufMessage`. `ProtobufDescriptor` re-exports these types, so most code never imports this module directly.
+The TypeScript types for Google's `descriptor.proto` — `FileDescriptorProto`, `DescriptorProto`, `FieldDescriptorProto`, and the rest, with snake_case names as in the schema — plus their resolved descriptors (`ProtobufDescriptorProto.FileDescriptorSet`, `descriptorFile`) for decoding descriptor bytes with `ProtobufMessage`. The wire itself uses field numbers. `ProtobufDescriptor` re-exports these types, so most code never imports this module directly.
 
 ## ProtobufMessage
 
 `effect/protobuf/ProtobufMessage` — experimental
 
-Encodes and decodes whole messages from a resolved `MessageDescriptor`. `ProtobufMessage.decode(descriptor, options?)` returns `(bytes) => Result<Message, ProtobufMessageError>`, a plain object keyed by each field's `name`; `encode(descriptor, options?)` returns `(message) => Result<Uint8Array, ProtobufMessageError>`, writing fields in number order. Both check types, numeric ranges, closed enums, oneofs, and required fields, and a failure's `path` names the offending field, list index, or map key. Fields the descriptor does not declare are kept under the `ProtobufMessage.unknownFields` symbol and written back on encode, so a service can pass a newer producer's message through unchanged; turn that off with `readUnknownFields: false` / `writeUnknownFields: false`. `maxDepth` (default 100) bounds nesting. `getExtension` / `setExtension` read and write extensions stored among the unknown fields.
+`ProtobufMessage.decode(descriptor, options?)` returns `(bytes) => Result<Message, ProtobufMessageError>`. Fields use their original names. Implicit-presence fields get zero values when absent; absent explicit-presence fields are omitted. A set oneof holds `{ _tag, value }`, tagged by the selected field name. Repeated fields become arrays, maps become string-keyed records and bytes are copied. For 64-bit integers prefer `bigint` to `JS_NUMBER` beyond the safe integer range.
+
+`encode(descriptor, options?)` returns `(message) => Result<Uint8Array, ProtobufMessageError>`. It checks types, numeric ranges, closed enums, oneofs and required fields. Errors have a `path`; `maxDepth` defaults to 100. Decoding **preserves** unknown closed-enum numbers as unknown fields, but encoding rejects them as field values.
+
+`ProtobufMessage.unknownFields` stores unrecognized wire fields and extensions. `getExtension` / `setExtension` access extensions. Known fields are written in number order, then unknown bytes: this is **not** a byte-for-byte round trip. Set `readUnknownFields: false` or `writeUnknownFields: false` to discard or omit them.
 
 ```ts
 // @effect-diagnostics experimentalApiUsage:off
@@ -1142,11 +1182,11 @@ const rejected = Result.isFailure(encodeRaise({ employee_id: "e-42", percent: 1.
 
 The decoded `Message` is untyped (`{ readonly [key: string]: unknown }`); validate it with `Schema` before it reaches domain code. **Use when** you exchange protobuf messages with non-Effect services or read `.proto`-described data and have descriptors at runtime; prefer `SchemaBinary` when both ends are Effect programs that share schemas.
 
-> **Tip:** Every codec is a channel composed the same way: `stream.pipe(Stream.pipeThroughChannel(Codec.decode…(MySchema)()))`. Bytes in, typed objects out — or reverse with the encoder. `Ndjson`, `Sse`, `Csv`, `JsonArray`, and `SchemaBinary` are the same shape with different wires.
-
 **Archive formats.** `Tar` and `Zip` are channels from bytes to entries (`{ header, body }`, where `body` is a `Stream<Uint8Array>`) and back. Neither touches the file system, and both share the same consumption rules.
 
-> **Warning:** Read each entry's `body` while the entry stream is running — typically inside `Stream.mapEffect` — and before pulling the next entry. Pulling the next entry skips the rest of the current body, a body read afterwards fails with a `BodyConsumed` error, and every body fails that way once the entry stream has ended (after `Stream.runCollect`, `Stream.take`, or `Stream.runHead`). Operators that pull ahead, such as `Stream.buffer`, therefore cannot sit between `decode` and the body reads. Paths come back exactly as archived — they can be absolute or contain `..` — so validate them before writing anything to disk.
+> **Warning:** Read each decoded body in a **sequential** `Stream.mapEffect` before pulling the next entry. Running the same body again continues where you stopped; it does not rewind. Advancing skips the remaining bytes and invalidates the old body (`kind: "BodyConsumed"`). Closing the entry stream invalidates all bodies, so don't collect entries first or insert `buffer` or concurrent work before the reads.
+
+Validate paths and link targets before writing to disk: they can be absolute or contain `..`, and an earlier symlink can redirect a later write. Both decoders drain and discard trailing input after the archive marker to preserve upstream completion. Bound the input separately from the expanded bodies.
 
 ## Tar
 
@@ -1167,8 +1207,9 @@ const archive = Stream.make(
 const listing = archive.pipe(
   Stream.pipeThroughChannel(Tar.decode()),
   Stream.mapEffect((entry) =>
-    Stream.mkString(Stream.decodeText(entry.body)).pipe(
-      Effect.map((text) => ({ path: entry.header.path, type: entry.header.type, bytes: text.length }))
+    entry.body.pipe(
+      Stream.runFold(() => 0, (total, part) => total + part.byteLength),
+      Effect.map((bytes) => ({ path: entry.header.path, type: entry.header.type, bytes }))
     )
   ),
   Stream.runCollect
@@ -1197,16 +1238,19 @@ const archive = Stream.make(
 const listing = archive.pipe(
   Stream.pipeThroughChannel(Zip.decode()),
   Stream.mapEffect((entry) =>
-    Stream.mkString(Stream.decodeText(entry.body)).pipe(
-      Effect.map((text) => `${entry.header.path} (${entry.header.method}): ${text.length} chars`)
+    entry.body.pipe(
+      Stream.runFold(() => 0, (total, part) => total + part.byteLength),
+      Effect.map((bytes) => `${entry.header.path} (${entry.header.method}): ${bytes} bytes`)
     )
   ),
   Stream.runCollect
 )
-// ["reports/ (Store): 0 chars", "reports/q1.csv (Deflate): 28 chars"]
+// ["reports/ (Store): 0 bytes", "reports/q1.csv (Deflate): 28 bytes"]
 ```
 
-A stored `fileStream` requires `size`; for deflated streams it is optional and checked. Deflated data can expand roughly a thousandfold and pulling the next entry inflates the rest of the current one, so for untrusted archives check `header.size`, count the bytes of bodies without one, and end the stream at an oversized entry rather than skipping it. Every `ZipError` (`InvalidHeader`, `InvalidData`, `Truncated`, `Checksum`, `SizeMismatch`, `Unsupported`, `BodyConsumed`) ends the archive.
+A stored `fileStream` requires `size`; for deflated streams it is optional and checked. When encoding, a deflated body with declared size up to 64 KiB is collected for compression. Central-directory metadata grows with the number of entries. A missing or failing compressor is a defect, not a `ZipError`; `Store` does not require it.
+
+For untrusted archives, check `header.size` when present and limit actual decompressed bytes per entry and across the archive. Stop at an oversized entry rather than advancing: skipping still inflates the remainder. `ZipError` kinds are `InvalidHeader`, `InvalidData`, `Truncated`, `Checksum`, `SizeMismatch`, `Unsupported` and `BodyConsumed`. A full decode checks local entries, **not** whether the central directory agrees.
 
 **Configuration formats.** The remaining parsers (`Ini`, `Toml`, `Yaml`, `Json5`, `Jsonc`) are synchronous, non-streaming functions that decode human-authored configuration text into unknown data. `Toml`, `Yaml`, `Json5`, and `Jsonc` return a `Result` with an `EncodingError`; `Ini` returns the value directly. Schema-decode their results before trusting them at an application boundary.
 
@@ -1312,7 +1356,7 @@ Yaml.stringify({ name: "merit", version: "1", when: "yes" })
 
 > **Migration:** `Yaml.parse` used to return `unknown` and throw `SyntaxError`; it now returns a `Result`, so lift it with `Effect.fromResult` or branch on it. Scalar resolution follows the YAML 1.2 core schema, so values a YAML 1.1 reader typed — `yes`/`no`/`on`/`off`, `1_000` — now stay strings; quote values and keys whose literal text must be preserved. Unsupported tags, key properties, ambiguous collection syntax, other directives, and multi-document input now fail instead of being misread; use `Yaml.parseAll` for document streams. Only spaces and tabs count as YAML white space, so a no-break space (U+00A0) is kept as content: `a:\u00a01` is the string `"a:\u00a01"`, not a mapping.
 
-This is a configuration-focused parser, not a promise of every YAML feature. Treat parsed values as untrusted and schema-decode them before application use.
+Numbers use JavaScript `number` semantics. Unlike `Toml.parse`, this parser can silently round integers outside the safe range. Quote long identifiers and decode them as strings; schema validation after parsing cannot recover lost digits.
 
 ## Json5
 

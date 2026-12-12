@@ -4,7 +4,7 @@
 
 The Model Context Protocol (MCP) lets an agent host discover what your application can do and call it: tools to act, resources to read, prompts to start a task. `effect/ai/McpServer` turns a `Toolkit` and a few Layers into a server. It handles JSON-RPC framing, protocol negotiation, JSON Schema generation, argument decoding, and result encoding. Everything that makes the server safe to expose is still yours: who the caller is, which tenant they act for, what they are allowed to change, and what happens when a call arrives twice.
 
-This guide builds that server for a compensation platform. It assumes you already know Effect services and Layers, `HttpRouter`, and `Tool`/`Toolkit`. For API inventories it links to the concise [AI & Language Models](../systems/mcp#mcpserver) reference instead of repeating them.
+This guide builds that server for a compensation platform. It assumes you already know Effect services and Layers, `HttpRouter`, and `Tool`/`Toolkit`. See the [MCP reference](../systems/mcp#mcpserver) for exact wire outcomes. The snippets compile independently. When assembling them, use the full `Principal` from the OAuth section, combine the `Proposals` operations into one service, and supply your repositories and identity verifier.
 
 **What you will build.** An `acme-comp` MCP server that:
 
@@ -27,8 +27,8 @@ The same `Toolkit` value serves both surfaces. Define each tool once with `Tool.
 
 **What Effect does not ship.** Say this plainly in design reviews so nobody waits for it:
 
-- **Only a minimal MCP client.** [`McpClient`](../systems/mcp#mcpclient) (experimental) discovers and calls a remote server's tools, prompts, resources, and Agent Skills on `2025-03-26` through `2026-07-28`, and `McpClient.toolkit` hands the remote tools (or an approved snapshot of them) to a model. On `2026-07-28` it surfaces a paused tool call as `InputRequiredError` so your code can answer it and call again. It has no OAuth, retries, server-to-client requests (session-era sampling, elicitation, roots), or subscriptions, and remote tools still follow the rules for [dynamic and MCP-sourced tools](building-a-production-ai-capability#adjacent-capabilities-same-discipline).
-- **No OAuth helpers.** Nothing verifies tokens, serves protected-resource metadata, or issues challenges. You write a middleware and a route; this guide shows both.
+- **No full agent host.** [`McpClient`](../systems/mcp#mcpclient) (experimental) discovers and calls a remote server's tools, prompts, resources, and Agent Skills on `2025-03-26` through `2026-07-28`, and `McpClient.toolkit` hands remote tools to a model. On `2026-07-28` it surfaces a paused tool call as `InputRequiredError` so your code can answer it and call again. It has no OAuth flow, automatic tool retries, session-era sampling, elicitation, roots, or subscriptions. Apply the same policy as for [dynamic and MCP-sourced tools](building-a-production-ai-capability#adjacent-capabilities-same-discipline).
+- **No built-in MCP authorization.** Your middleware verifies tokens and issues challenges; your public route serves protected-resource metadata. Effect provides [JWT verification](../interfaces/cryptography#jwt), not the policy for admitting a caller.
 - **No Tasks extension helpers.** Long-running work has no built-in task handle. Return a job id from a tool and expose its status as a tool or resource. The server's `extensions` option advertises extension capabilities, but implementing an extension is your code.
 - **No full legacy HTTP transport.** `layerHttp` implements the single-endpoint Streamable HTTP topology only: no standalone GET event stream, no event resumption, and no time-based session expiry. Sessions are bounded by count instead: `maxSessions` (default `10_000`) evicts the least recently used idle sessions when a new client initializes, and an evicted session id gets `404`, so session clients must handle re-initialization. Client-initiated session termination is available as an opt-in: pass `allowSessionTermination: true` and DELETE on the session path interrupts active requests and returns `404` for subsequent ones.
 
@@ -38,16 +38,16 @@ The same `Toolkit` value serves both surfaces. Define each tool once with `Tool.
 
 Pick the transport by who launches the process.
 
-- **stdio** (`McpServer.layerStdio`) — the client starts your server as a subprocess and speaks newline-delimited JSON-RPC over stdin/stdout. Use it for desktop assistants and IDEs on the user's machine. The process runs as the user, so authentication is the operating system's job. Stdout carries protocol frames only: route logs to stderr, or the first log line corrupts the stream. When the client closes stdin, accepted requests finish, open subscriptions end, and the process exits with code `0`; a handler that never completes keeps it alive, so pass `onStdinEnd: "interrupt"` when a vanished client should stop in-flight work (handlers are interrupted and their finalizers run, with no further responses).
+- **stdio** (`McpServer.layerStdio`) — the client starts your server as a subprocess and speaks newline-delimited JSON-RPC over stdin/stdout. Use it for desktop assistants and IDEs. Bind the trusted local login to an application principal; the OS account alone doesn't grant a tenant or scopes. Route logs to stderr: stdout carries protocol frames only. On EOF, the default `onStdinEnd: "drain"` ends subscriptions, lets accepted requests finish, and exits with code `0` under the default teardown. An unfinished handler can keep it alive. Use `"interrupt"` to flush queued output, close stdout, then interrupt handlers and wait for their finalizers without sending further responses.
 - **Streamable HTTP** (`McpServer.layerHttp`) — your server listens and remote clients POST JSON-RPC to one path. Use it for shared, multi-tenant deployments. You must authenticate every request.
 
-`layerHttp` provides `McpServer`, can fail to build with `Cause.IllegalArgumentError`, and requires `HttpRouter.HttpRouter` plus whatever its `registrations` still need per request (next section): it registers a POST route at `path` on whatever router is in context, and answers GET, PUT, PATCH, and OPTIONS on that path with `405`. DELETE also returns `405` unless session termination is explicitly enabled. Its boundary checks are strict:
+`layerHttp` provides `McpServer` and requires `HttpRouter.HttpRouter`, startup services for `registrations`, and whatever those registrations still need per request. Construction can fail with `Cause.IllegalArgumentError` or the registrations' errors. It registers POST at `path` and answers GET, PUT, PATCH, and OPTIONS there with `405`. DELETE also returns `405` unless a session adapter is configured and termination explicitly enabled. Its boundary checks are strict:
 
 - a request that carries an `Origin` header gets `403` unless that exact origin is in `allowedOrigins`; requests without `Origin` (command-line agents, server-to-server calls) pass;
-- POST requires `Content-Type: application/json` (`415` otherwise) and an `Accept` header listing both `application/json` and `text/event-stream` (`406` otherwise);
+- POST requires `Content-Type: application/json` (`415` otherwise) and an `Accept` header listing both `application/json` and `text/event-stream` with positive quality (`406` otherwise);
 - a POST that carries only notifications is answered with `202`.
 
-Each rejection (and a `404` for an unknown or evicted `MCP-Session-Id`) carries a JSON-RPC error body explaining it, so a client log shows the reason rather than a bare status.
+Origin and media-type rejections and a `404` for an unknown or evicted session id carry JSON-RPC errors. A `405` has an `Allow` header and an empty body. Even with the `2024-11-05` adapter, this is a single endpoint, not the historical two-endpoint HTTP+SSE transport.
 
 Because OPTIONS returns `405`, the endpoint does not answer browser CORS preflights. Most MCP clients are not browsers; if one is, make that decision deliberately in front of the route.
 
@@ -57,27 +57,27 @@ For a serverless host such as Cloudflare Workers, choose `McpServer.layerHttpReq
 
 `protocols` is a non-empty list of adapters. Effect ships five: `McpProtocol.v2024_11_05`, `v2025_03_26`, `v2025_06_18`, and `v2025_11_25`, which are session-based (the client sends `initialize`, the server issues a session), and `v2026_07_28`, which is stateless. One endpoint can serve several eras at once, so old and new clients share a deployment. Two rules apply:
 
-- **At most one stateless adapter.** Listing two fails the server layer with `IllegalArgumentError` when it builds.
+- **Distinct versions, at most one stateless adapter.** Repeating a version or listing two stateless adapters fails the server Layer with `IllegalArgumentError` when it builds.
 - **The list is the contract.** A session client that offers an unlisted version on `initialize` is answered with the first session adapter in your list, and the client decides whether to continue. Do not list revisions you have not tested.
 
 ### What the stateless era changes
 
-`2026-07-28` removes `initialize` and protocol sessions. Every request carries its protocol version, client capabilities, and client identity in `params._meta`, and HTTP requests repeat the method (and, for calls, the tool name) in `Mcp-Method` / `Mcp-Name` headers. A client can call `server/discover` to read the server's identity, capabilities, and `instructions`, and receives list-changed notifications through `subscriptions/listen` when the transport can push. Design for these consequences:
+`2026-07-28` removes `initialize` and protocol sessions. Every request carries its protocol version, client capabilities, and optional client identity in `params._meta`. HTTP requires matching `Mcp-Protocol-Version` and `Mcp-Method` headers, plus `Mcp-Name` for tool calls, prompt retrieval, and resource reads (the URI). A client can call `server/discover` to read the server's identity, capabilities, and `instructions`, and receives list-changed notifications through `subscriptions/listen` when the transport can push. Design for these consequences:
 
-- **Context is per request.** `McpSchema.McpRequestContext` is rebuilt for every call. There is no session to stash state in, and no `McpSchema.McpServerClient`, so the server cannot send requests back to the client mid-call. Anything that must survive between two calls travels in the `requestState` string you hand to the client — see [Human in the loop](#human-in-the-loop).
+- **Context is per request.** `McpSchema.McpRequestContext` is rebuilt for every call. There is no session or `McpSchema.McpServerClient`, so the server cannot send requests back to the client mid-call. Store pending state in a shared database and return an opaque reference, or seal the state in a `requestState` string — see [Human in the loop](#human-in-the-loop).
 - **Any replica can answer.** Session-era sessions live in an in-memory map in the process that issued them, so session clients need sticky routing; stateless requests do not.
-- **Delivery is at most once per attempt.** A client that loses a response retries with a new JSON-RPC id. The server cannot tell a retry from a new intent, so writes need idempotency keys derived from the intent, never from the request id.
+- **A lost response leaves an unknown outcome.** A client may retry with a new JSON-RPC id. The server cannot tell a retry from a new intent, so writes need idempotency keys derived from the intent, never from that id.
 - **Cancellation is a closed stream.** On stateless HTTP, `notifications/cancelled` is accepted and ignored; the client cancels by closing the response stream, which interrupts your handler's fiber. Interruption can land anywhere before your commit, so make writes atomic and idempotent.
 - **Logging and progress follow the request.** A per-request log level in `_meta` sets `References.CurrentLogLevel` for the handler, and progress notifications reach the client only for the `progressToken` its request carried, and only until that request completes, is cancelled, or disconnects.
 - **Traces follow the client.** A W3C `traceparent` in `params._meta` parents the server's `tools/call <name>` span, so one trace spans the agent and your handlers (see [Tracing](../systems/mcp#tracing)).
 
 ### Registrations and request-level services
 
-Capabilities are registration Layers that require `McpServer`; hand them to the transport as its `registrations` option, so they are registered before the first request is read. Every service a handler reads is a [request-level dependency](../systems/mcp#request-level-dependencies-middleware-and-visibility): it stays in the Layer's type as `McpServer.McpRequest<"Requires", S>` until MCP middleware or the transport discharges it, and `Layer.provide(Layer.succeed(S, ...))` does not. `layerHttp` turns the markers it cannot discharge into `HttpRouter` requirements, so the same bearer-token route middleware that answers `401` also supplies the caller to handlers; on stdio an MCP middleware has to. A composition that forgets either one does not compile.
+Pass the capability Layers as `registrations` so they build before the transport reads the first request. Capture shared services such as repositories when building the handlers. Declare the caller as a [request-level dependency](../systems/mcp#request-level-dependencies-middleware-and-visibility): a tool names it in `dependencies`, a resource or prompt handler requires it in its Effect. The Layer carries `McpServer.McpRequest<"Requires", Principal>` until middleware or the transport discharges it. A startup `Layer.succeed(Principal, ...)` cannot. `layerHttp` turns this marker into an `HttpRouter` requirement, so the same bearer-token route middleware that answers `401` supplies the caller. On stdio use MCP middleware. Omitting the provider leaves an unmet requirement.
 
 > **Migration:** 4.0 code provided the transport to the capabilities (`CompCapabilities.pipe(Layer.provide(McpServer.layerHttp(...)))`) and read the caller with `Effect.serviceOption` to keep it out of the toolkit Layer's requirements. Pass `registrations` instead, and declare the caller as a tool `dependency`.
 
-**Runnable.** One set of capabilities, two transports. `CompCapabilities` is the Layer the next section builds; both transports share the same identity and protocol list.
+**Entrypoint sketch.** One set of capabilities, two transports. Supply `CompCapabilities` with its startup services already provided, `BearerAuth` with a verifier, and an authorized local principal with the baseline read scope. Both transports share the same identity and protocol list.
 
 ```ts
 import { NodeHttpServer, NodeRuntime, NodeStdio } from "@effect/platform-node"
@@ -89,6 +89,7 @@ import { createServer } from "node:http"
 class Principal extends Context.Service<Principal, {
   readonly tenantId: string
   readonly subject: string
+  readonly clientId: string
   readonly scopes: ReadonlySet<string>
 }>()("acme/Principal") {}
 
@@ -108,7 +109,7 @@ declare const BearerAuth: HttpRouter.Middleware<{
   layerError: never
   layerRequires: never
 }>
-// The OS user who launched the stdio process.
+// The authenticated local user and a stable client id for this stdio integration.
 declare const localPrincipal: Principal["Service"]
 
 const identity = {
@@ -172,7 +173,7 @@ Choose the primitive by who decides to use it.
 | Resource | The host or the user, as context | Addressable, read-only documents | `comp://bands/{jobFamily}/{level}` |
 | Prompt | The user, from a menu | A reusable task template that steers the model through your tools | `review-merit-proposals` |
 
-When in doubt, make it a tool: every client supports tools, and support for resources and prompts varies by host. Never make a write a resource or a prompt.
+For a model-initiated operation, make it a tool. Check the target host's support before relying on resource or prompt discovery. Never make a write a resource or a prompt.
 
 To teach agents a workflow across several tools — "read the band before drafting, never submit without confirmation" — publish an Agent Skill with [`McpServer.skill`](../systems/mcp#skills): a `SKILL.md` plus supporting files that hosts with the Skills extension discover and load. A skill is guidance, like a description; it never grants permissions, and handlers keep enforcing every rule it states.
 
@@ -183,7 +184,7 @@ The model reads names, descriptions, and parameter descriptions to decide what t
 - **One verb per tool, a stable prefix.** `comp_search_employees`, not `employees` or `manage_comp`. The prefix keeps names unique when a host loads several servers.
 - **Say what it returns, what it does not do, and what to call next.** "Does not return salary amounts", "nothing is submitted by this call".
 - **Describe parameters, bound them, and give an example value.** `Schema.Int.check(Schema.isBetween(...))` both validates and appears in the JSON Schema.
-- **Never accept the tenant, the actor, or a role as an argument.** Those come from the verified token. If the parameter schema has no `tenantId`, the model cannot pass one.
+- **Never accept the tenant, the actor, or a role as an argument.** Those come from the verified token. A caller can still send undocumented keys; derive the tenant from `Principal`, never from the raw arguments.
 
 Annotations become MCP tool hints: `Tool.Title` → `title`, `Tool.Readonly` → `readOnlyHint`, `Tool.Destructive` → `destructiveHint`, `Tool.Idempotent` → `idempotentHint`, `Tool.OpenWorld` → `openWorldHint`. The protocol defaults are pessimistic — a tool is assumed destructive and open-world unless you say otherwise — so annotate safe tools explicitly. `Tool.Readonly` alone already lists the tool with `destructiveHint: false`; set `Tool.Destructive` only when a write tool is not destructive. Hints are advisory: a host may use them to decide when to ask the user, but clients are told not to trust them from untrusted servers, and your handler must enforce what the hint claims.
 
@@ -203,6 +204,11 @@ class Principal extends Context.Service<Principal, {
 }>()("acme/Principal") {}
 
 class BandNotFound extends Schema.TaggedError<BandNotFound>()("BandNotFound", {
+  message: Schema.String
+}) {}
+
+class InsufficientScope extends Schema.TaggedError<InsufficientScope>()("InsufficientScope", {
+  scope: Schema.String,
   message: Schema.String
 }) {}
 
@@ -287,6 +293,7 @@ const DraftProposal = Tool.make("comp_draft_proposal", {
     increasePct: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 25 }))
   }),
   success: DraftedProposal,
+  failure: InsufficientScope,
   dependencies: [Principal]
 })
   .annotate(Tool.Destructive, false) // replaces only the caller's own draft
@@ -294,7 +301,8 @@ const DraftProposal = Tool.make("comp_draft_proposal", {
   .annotate(Tool.OpenWorld, false)
   .annotate(Tool.Strict, true) // reject undeclared argument keys
   // Drafting leads to a confirmation step; clients that cannot show a form never see it.
-  .annotate(McpSchema.EnabledWhen, ({ capabilities }) => capabilities.elicitation !== undefined)
+  .annotate(McpSchema.EnabledWhen, ({ capabilities: { elicitation } }) =>
+    elicitation !== undefined && (elicitation.form !== undefined || elicitation.url === undefined))
 
 // Declaration order is registration order, and `tools/list` preserves it.
 export const CompToolkit = Toolkit.make(GetSalaryBand, SearchEmployees, DraftProposal)
@@ -317,6 +325,9 @@ export const CompToolkitHandlers = CompToolkit.toLayer(Effect.gen(function*() {
     }),
     comp_draft_proposal: Effect.fn("comp_draft_proposal")(function*(input) {
       const principal = yield* Principal
+      if (!principal.scopes.has("comp:write")) {
+        return yield* new InsufficientScope({ scope: "comp:write", message: "Drafting needs comp:write; ask the user to re-authorize." })
+      }
       return yield* data.draftProposal(principal.tenantId, principal.subject, input)
     })
   })
@@ -328,13 +339,13 @@ export const CompToolkitHandlers = CompToolkit.toLayer(Effect.gen(function*() {
 export const CompTools = McpServer.toolkit(CompToolkit).pipe(Layer.provide(CompToolkitHandlers))
 ```
 
-What a client receives for each handler outcome — success, invalid arguments, declared failure, internal fault — differs by protocol era and is listed in the [tool outcome table](../systems/mcp#mcpserver). The short version: declared failures are part of the contract and reach the client as written; everything else becomes a fixed internal-error message.
+For `comp_get_salary_band`, a missing band is a declared failure: both target revisions deliver its message in an `isError` result. Missing `level` is invalid input, and a defect in `data.band` is an internal fault. These are three different [tool outcomes](../systems/mcp#mcpserver), even when all three have `isError: true`.
 
 ### Hide tools per client with EnabledWhen
 
 `McpSchema.EnabledWhen` is an annotation holding a predicate over `{ protocolVersion, capabilities, clientInfo }`. The server evaluates it for each client: a tool whose predicate is false is left out of that client's `tools/list`, and a direct `tools/call` for it fails as "tool not found". Resources, resource templates, and prompts registered with annotations obey it too (`McpServer.prompt` takes an `annotations` option; for resources use `McpServer.registerResource`, since the `resource` Layer constructor has no `annotations` option).
 
-Use it to keep the catalog honest per client: hide write tools from clients that cannot confirm, hide a tool that returns InputRequired from session-era clients, hide tools whose output only renders on a newer revision. Do not use it for authorization. `protocolVersion`, `capabilities`, and `clientInfo` are what the client says about itself; any caller can claim any client name. Scopes are checked in handlers.
+The draft tool accepts an empty `elicitation: {}` or explicit `form` support but hides itself from URL-only clients. This is a usability check, not authorization: clients declare their own capabilities. For a per-caller catalog, use [`McpServer.visibility`](../systems/mcp#request-level-dependencies-middleware-and-visibility) with the authenticated `Principal`; still check scopes inside the handlers. If a tenant needs an entirely different set of descriptors, consider `McpServer.toolSource` instead of a fixed toolkit.
 
 ### Resources and prompts
 
@@ -411,9 +422,9 @@ A remote MCP server is an OAuth 2.1 protected resource. The authorization server
 2. **A bearer-token middleware** on the MCP route. No token or a bad token gets `401` with a `WWW-Authenticate: Bearer` challenge that points at the metadata URL; a token without the baseline scope gets `403` with `error="insufficient_scope"` and the needed scope. A valid token becomes a `Principal` service for the rest of the request.
 3. **Per-tool scope checks** in handlers, because the HTTP layer sees one endpoint, not which tool the JSON-RPC body calls.
 
-Token verification itself — signature against the issuer's keys, issuer, audience equal to your canonical resource URI, expiry, not-before — is not part of Effect 4. Use a JOSE library behind a service, so tests can substitute it.
+Put token verification behind a service so tests can substitute it. For signed JWT access tokens, [`Jwt.verifyWithKeySet`](../interfaces/cryptography#jwt) verifies the signature with the issuer's configured `Jwks`, then checks claims and decodes your schema. Specify allowed `algorithms`, `issuer`, `audience: RESOURCE`, and `requiredClaims: ["exp"]`: expiry and not-before are checked when present, but expiry is not required by default. Validate tenant, subject, client and scope claims before building `Principal`.
 
-**Runnable shape.** `TokenVerifierLive` and `CompCapabilities` are declared; everything else is the code you deploy.
+**HTTP composition.** `TokenVerifierLive` and `CompCapabilities` stand in for your application Layers.
 
 ```ts
 import { NodeHttpServer, NodeRuntime } from "@effect/platform-node"
@@ -448,11 +459,12 @@ declare const CompCapabilities: Layer.Layer<
   McpServer.McpServer | McpServer.McpRequest<"Requires", Principal>
 >
 
-const challenge = (status: 401 | 403, error: "invalid_token" | "insufficient_scope", scope?: string) =>
+const challenge = (status: 401 | 403, error?: "invalid_token" | "insufficient_scope", scope?: string) =>
   HttpServerResponse.empty({
     status,
     headers: {
-      "www-authenticate": `Bearer realm="mcp", error="${error}"` +
+      "www-authenticate": `Bearer realm="mcp"` +
+        (error === undefined ? "" : `, error="${error}"`) +
         (scope === undefined ? "" : `, scope="${scope}"`) +
         `, resource_metadata="${METADATA_URL}"`
     }
@@ -476,7 +488,7 @@ export const BearerAuth = HttpRouter.middleware<{ provides: Principal }>()(
       Effect.gen(function*() {
         const request = yield* HttpServerRequest.HttpServerRequest
         const header = request.headers["authorization"]
-        if (header === undefined || !/^bearer /i.test(header)) return challenge(401, "invalid_token")
+        if (header === undefined || !/^bearer /i.test(header)) return challenge(401)
         const principal = yield* Effect.option(verifier.verify(header.slice(7)))
         if (Option.isNone(principal)) return challenge(401, "invalid_token")
         // Baseline scope at the edge; per-tool scopes are checked in handlers.
@@ -509,7 +521,7 @@ HttpRouter.serve(Layer.mergeAll(ProtectedResourceMetadata, McpRoutes)).pipe(
 )
 ```
 
-The middleware applies to the MCP endpoint because `router.add` reads route middleware from the context in which the route is registered, and `layerHttp` registers its routes while it builds inside `McpRoutes`. Remove `Layer.provide(BearerAuth.layer)` and `McpRoutes` no longer compiles, because nothing provides the handlers' `Principal`.
+The middleware applies to the MCP endpoint because `router.add` reads route middleware from the context in which the route is registered, and `layerHttp` registers its routes while it builds inside `McpRoutes`. Remove `Layer.provide(BearerAuth.layer)` and `McpRoutes` still describes a Layer, but the final launch no longer type-checks: the handlers' `Principal` requirement remains unsatisfied.
 
 ### Read the principal inside handlers
 
@@ -517,7 +529,7 @@ The `Principal` provided by the middleware reaches tool, resource, and prompt ha
 
 - **Declare it as a tool dependency.** `Tool.make(..., { dependencies: [Principal] })` lets the handler `yield* Principal`, and makes it a request-level requirement of the `McpServer.toolkit` Layer rather than a startup one. Resource and prompt handlers declare it by reading it.
 - **A Principal in the Layer graph is not a substitute.** Providing one with `Layer.provide` does not discharge the request-level requirement, and if a registration did capture one, the request's own services take precedence on every call. Only middleware supplies the caller.
-- **Low-level `addTool` handlers are the exception.** They may require only `McpRequestContext`, so the dual-era gate below reads the principal with `Effect.serviceOption` and dies when it is missing: that means the server was mounted without the middleware, a deployment fault, so the call returns the fixed internal-error result and the cause is logged and reported.
+- **Low-level `addTool` handlers are the exception.** They may require only `McpRequestContext`, so the dual-era gate below reads the principal with `Effect.serviceOption` and dies when it is missing. That deployment fault produces a generic JSON-RPC `-32603` error, not an `isError` tool result. The cause is logged and reported.
 
 **Contextual.** `Proposals` is the tenant-scoped port; the toolkit is merged into `CompCapabilities` like the read tools.
 
@@ -559,6 +571,7 @@ const WithdrawProposal = Tool.make("comp_withdraw_proposal", {
   .annotate(Tool.Destructive, true)
   .annotate(Tool.Idempotent, true)
   .annotate(Tool.OpenWorld, false)
+  .annotate(Tool.Strict, true)
 
 const WriteToolkit = Toolkit.make(WithdrawProposal)
 
@@ -585,39 +598,39 @@ export const WriteTools = McpServer.toolkit(WriteToolkit).pipe(
 
 ## Human in the loop
 
-Some writes need a person to confirm what will happen: submitting a cycle's proposals notifies HR and locks them. The model must not be able to confirm on the user's behalf, so the confirmation has to come back through the client, from the user. The two protocol eras do this differently.
+Submitting a cycle's proposals notifies HR and locks them. Ask for confirmation through a trusted host, not a model-supplied `confirm` tool argument. Both protocols deliver **a client response**, not proof a human clicked. The example assumes a host that shows the user the server's question and returns their answer. For untrusted hosts, require a separately verified approval in your own application before committing.
 
 ### Session eras: elicit
 
 On session-based revisions (form elicitation needs `2025-06-18` or later), the server can send requests to the client in the middle of a call. `McpServer.elicit({ message, schema })` sends `elicitation/create` with a JSON Schema derived from `schema`, waits, and decodes the accepted content with the same schema. It needs `McpSchema.McpServerClient`, which exists only for initialized session clients.
 
-- **Accept** returns the decoded value.
-- **Decline** fails with `McpSchema.ElicitationDeclined`. A client that did not advertise the elicitation capability, or a revision without elicitation, also ends in `ElicitationDeclined`, with the reason in its `cause`.
+- **Accept** returns the decoded value. Invalid accepted content or a generated schema outside the supported form subset is a defect, not a decline.
+- **Decline** fails with `McpSchema.ElicitationDeclined`. A reverse-request failure, including a client or revision without form elicitation, also ends in `ElicitationDeclined`, with the reason in its `cause`.
 - **Cancel** interrupts the handler: the user abandoned the whole operation.
 
 On Streamable HTTP the elicitation request travels on the tool call's event stream and the client answers with a separate POST, so the call stays open while the user decides.
 
 ### Stateless era: the InputRequired round trip
 
-`2026-07-28` has no server-to-client requests. Instead, a handler returns `new McpSchema.InputRequired({ inputRequests, requestState })`. The client shows the requests to the user (`elicitation/create`, `sampling/createMessage`, or `roots/list`), then calls the same tool again with the same arguments, the answers in `inputResponses` keyed as you named them, and your `requestState` string echoed back unchanged. The second call is a new request: it may land on another replica, minutes later. The handler reads `inputResponses` and `requestState` from `McpSchema.McpRequestContext`.
+`2026-07-28` has no server-to-client requests. Instead, a low-level handler returns `new McpSchema.InputRequired({ inputRequests, requestState })`, or a toolkit handler fails with that declared value. The client handles the requests (`elicitation/create`, `sampling/createMessage`, or `roots/list`), then calls the same tool again with the same arguments, the answers in `inputResponses` keyed as you named them, and your `requestState` string echoed back unchanged. The second call is a new request: it may land on another replica, minutes later. The handler reads `inputResponses` and `requestState` from `McpSchema.McpRequestContext`.
 
 Rules the server enforces for you:
 
 - At least one of `inputRequests` or `requestState` is required.
 - If an input request needs a capability the client did not advertise, the call fails with protocol error `-32021` and `data.requiredCapabilities`, and your handler's result is not sent. An empty `elicitation: {}` capability counts as form support.
-- A session-era client that receives `InputRequired` gets a protocol error, so hide such tools from session clients or branch on `protocolVersion`, as the gate below does.
+- A session-era client that receives `InputRequired` gets protocol error `-32602`, so hide such tools from session clients or branch on `protocolVersion`, as the gate below does.
 - If the handler fails with `McpSchema.InvalidParams` while continuation fields are present, the client receives JSON-RPC `-32602`; on a first-round call the same failure is reported as an `isError` result.
 
 ### Seal requestState
 
-`requestState` is the only memory between rounds, and it comes back from the client. Treat it as attacker-controlled: a client can replay it, alter it, or hand it to someone else. Seal it.
+In this design the server keeps no pending record between rounds. A client can replay, alter, or share `requestState`. An HMAC authenticates the original payload, **not** the answer submitted alongside it. It also leaves the payload readable: keep sensitive data server-side and return an opaque reference instead if the client should not see it.
 
 - **Integrity.** HMAC-SHA256 over the encoded payload with a server secret, compared in constant time. The block below uses `node:crypto`; on runtimes without it, `effect/crypto/Mac` (`Mac.hmacSha256`, `Mac.timingSafeEqual`) and `SecureRandom` provide the same primitives as services.
 - **Expiry and freshness.** An expiry timestamp and a random nonce inside the sealed payload.
-- **Binding.** The tenant, the subject, and a digest of the exact arguments, checked against the current principal and arguments in round 2.
-- **Only what round 1 proved.** Store the proposal ids and the total the user is shown, not a flag that says "approved".
+- **Binding.** The tenant, subject, OAuth client id, and a digest of the tool name and decoded arguments, checked again in round 2.
+- **Only what round 1 proved.** Store the proposal ids, draft-set revision and total, not a flag that says "approved".
 
-**Runnable.** A self-contained service; provide `RequestState.layer` beside the other shared services, with the secret in `Config` and rotated like any other key.
+**Runnable.** Provide `RequestState.layer` beside the other shared services. Configure the same high-entropy signing secret on every replica via `Config`. This single-key implementation rejects outstanding tokens on rotation; plan for callers to restart confirmation.
 
 ```ts
 import { Clock, Config, Context, Effect, Layer, Redacted, Schema } from "effect"
@@ -631,7 +644,9 @@ export class InvalidRequestState extends Schema.TaggedError<InvalidRequestState>
 export const PendingSubmission = Schema.Struct({
   tenantId: Schema.String,
   subject: Schema.String,
+  clientId: Schema.String,
   argumentsDigest: Schema.String,
+  revision: Schema.String,
   proposalIds: Schema.Array(Schema.String),
   totalIncrease: Schema.Finite
 })
@@ -678,7 +693,7 @@ export class RequestState extends Context.Service<RequestState, {
         const envelope = yield* Schema.decodeUnknownEffect(Envelope)(
           Buffer.from(body, "base64url").toString("utf8")
         ).pipe(Effect.mapError(() => new InvalidRequestState({ reason: "payload" })))
-        if ((yield* Clock.currentTimeMillis) > envelope.expiresAt) {
+        if ((yield* Clock.currentTimeMillis) >= envelope.expiresAt) {
           return yield* new InvalidRequestState({ reason: "expired" })
         }
         return envelope.pending
@@ -688,13 +703,13 @@ export class RequestState extends Context.Service<RequestState, {
 }
 ```
 
-The nonce makes every sealed state unique; it does not by itself stop a replay within the expiry window. Make round 2 idempotent — the next block keys the submission on the proposal ids — so a replayed state reproduces the same outcome instead of a second submission. Record consumed nonces as well if a replay must be rejected outright.
+The random nonce does not stop replay within the expiry window. Make round 2 idempotent so a replay returns the first outcome instead of submitting twice. If replay must fail outright, retain the nonce from `open` and record its consumption atomically with the write.
 
 ### One gate for both eras
 
 A toolkit tool can pause too: declare `failure: McpSchema.InputRequired` and fail the handler with it, and `McpServer.toolkit` sends an `input_required` result (see [human input](../systems/mcp#request-context-client-gating-and-human-input)). The gate below instead uses the lower level, the `McpServer.McpServer` service's `addTool`, because it branches by era, composes a hand-built result per outcome, and keeps the principal check out of the tool's typed requirements: a hand-written `McpSchema.Tool` descriptor and a handler that returns `CallToolResult | InputRequired`, may fail only with `InternalError | InvalidParams`, and may require only `McpRequestContext`. In exchange you own everything the toolkit path does for you: decode the arguments, build the result, and map failures.
 
-**Contextual.** The ports from the previous blocks are repeated as declarations so this block compiles alone. Merge `SubmitProposals` into `CompCapabilities`; it needs `McpServer.McpServer`, which the transport Layer provides.
+**Contextual.** Merge `SubmitProposals` into `CompCapabilities`. The transport supplies `McpServer.McpServer`; supply `RequestState` and `Proposals` at startup. Assume the store returns one revision for the whole draft set, changing on every edit, addition or removal, with amounts in whole minor units of a single currency.
 
 ```ts
 import { Context, Effect, Layer, Option, Schema } from "effect"
@@ -704,6 +719,7 @@ import { createHash } from "node:crypto"
 class Principal extends Context.Service<Principal, {
   readonly tenantId: string
   readonly subject: string
+  readonly clientId: string
   readonly scopes: ReadonlySet<string>
 }>()("acme/Principal") {}
 
@@ -719,7 +735,9 @@ const currentPrincipal = Effect.serviceOption(Principal).pipe(
 interface PendingSubmission {
   readonly tenantId: string
   readonly subject: string
+  readonly clientId: string
   readonly argumentsDigest: string
+  readonly revision: string
   readonly proposalIds: ReadonlyArray<string>
   readonly totalIncrease: number
 }
@@ -731,19 +749,28 @@ class RequestState extends Context.Service<RequestState, {
   readonly open: (token: string) => Effect.Effect<PendingSubmission, InvalidRequestState>
 }>()("acme/RequestState") {}
 
-class TotalChanged extends Schema.TaggedError<TotalChanged>()("TotalChanged", {}) {}
+class DraftsChanged extends Schema.TaggedError<DraftsChanged>()("DraftsChanged", {}) {}
 class Proposals extends Context.Service<Proposals, {
   readonly drafts: (
     tenantId: string,
     author: string,
     cycleId: string
-  ) => Effect.Effect<ReadonlyArray<{ readonly proposalId: string; readonly increase: number }>>
-  // Atomic: re-checks the total and records the key in the same transaction.
+  ) => Effect.Effect<{
+    readonly revision: string
+    readonly drafts: ReadonlyArray<{ readonly proposalId: string; readonly increase: number }>
+  }>
+  // Replay a completed key first; otherwise check ownership, revision, ids and total
+  // and record both the submission and its keyed result in one transaction.
   readonly submit: (
     tenantId: string,
     proposalIds: ReadonlyArray<string>,
-    options: { readonly submittedBy: string; readonly expectedTotal: number; readonly idempotencyKey: string }
-  ) => Effect.Effect<{ readonly batchId: string }, TotalChanged>
+    options: {
+      readonly submittedBy: string
+      readonly expectedRevision: string
+      readonly expectedTotal: number
+      readonly idempotencyKey: string
+    }
+  ) => Effect.Effect<{ readonly batchId: string }, DraftsChanged>
 }>()("acme/Proposals") {}
 
 const SubmitArgs = Schema.Struct({ cycleId: Schema.String })
@@ -781,9 +808,11 @@ export const SubmitProposals = Layer.effectDiscard(Effect.gen(function*() {
   const commit = (principal: Principal["Service"], pending: PendingSubmission) =>
     proposals.submit(principal.tenantId, pending.proposalIds, {
       submittedBy: principal.subject,
+      expectedRevision: pending.revision,
       expectedTotal: pending.totalIncrease,
-      // Same intent, same key: a retried round 2 or a duplicate call submits once.
-      idempotencyKey: digest(["comp_submit_proposals", principal.tenantId, pending.proposalIds])
+      idempotencyKey: digest([
+        principal.tenantId, principal.subject, pending.argumentsDigest, pending.revision, pending.proposalIds
+      ])
     }).pipe(
       Effect.map(({ batchId }) =>
         new McpSchema.CallToolResult({
@@ -791,16 +820,17 @@ export const SubmitProposals = Layer.effectDiscard(Effect.gen(function*() {
           structuredContent: { batchId, submitted: pending.proposalIds.length }
         })
       ),
-      Effect.catchTag("TotalChanged", () =>
+      Effect.catchTag("DraftsChanged", () =>
         Effect.succeed(textResult("Not submitted: the proposals changed after confirmation. Call again.", true)))
     )
 
   yield* server.addTool({
     tool: SubmitProposalsTool,
     // Clients without form elicitation cannot complete this tool, so they never see it.
-    annotations: Context.make(McpSchema.EnabledWhen, ({ capabilities }) => capabilities.elicitation !== undefined),
+    annotations: Context.make(McpSchema.EnabledWhen, ({ capabilities: { elicitation } }) =>
+      elicitation !== undefined && (elicitation.form !== undefined || elicitation.url === undefined)),
     handle: Effect.fn("comp_submit_proposals")(function*(payload: unknown) {
-      const args = yield* Schema.decodeUnknownEffect(SubmitArgs)(payload).pipe(
+      const args = yield* Schema.decodeUnknownEffect(SubmitArgs, { onExcessProperty: "error" })(payload).pipe(
         Effect.mapError(() => new McpSchema.InvalidParams({ message: "Expected { cycleId: string }" }))
       )
       const principal = yield* currentPrincipal
@@ -808,7 +838,7 @@ export const SubmitProposals = Layer.effectDiscard(Effect.gen(function*() {
         return textResult("This tool needs the comp:write scope; ask the user to re-authorize.", true)
       }
       const context = yield* McpSchema.McpRequestContext
-      const argumentsDigest = digest(args)
+      const argumentsDigest = digest([SubmitProposalsTool.name, args.cycleId])
 
       // Round 2 (stateless era): our sealed state and the user's answer came back.
       if (context.requestState !== undefined) {
@@ -817,7 +847,7 @@ export const SubmitProposals = Layer.effectDiscard(Effect.gen(function*() {
         )
         if (
           pending.tenantId !== principal.tenantId || pending.subject !== principal.subject ||
-          pending.argumentsDigest !== argumentsDigest
+          pending.clientId !== principal.clientId || pending.argumentsDigest !== argumentsDigest
         ) {
           return yield* new McpSchema.InvalidParams({ message: "requestState does not match this call" })
         }
@@ -829,17 +859,19 @@ export const SubmitProposals = Layer.effectDiscard(Effect.gen(function*() {
       }
 
       // Round 1 (both eras): compute exactly what the user is asked to confirm.
-      const drafts = yield* proposals.drafts(principal.tenantId, principal.subject, args.cycleId)
+      const { revision, drafts } = yield* proposals.drafts(principal.tenantId, principal.subject, args.cycleId)
       if (drafts.length === 0) return textResult(`No draft proposals in ${args.cycleId}.`)
       const pending: PendingSubmission = {
         tenantId: principal.tenantId,
         subject: principal.subject,
+        clientId: principal.clientId,
         argumentsDigest,
-        proposalIds: drafts.map((draft) => draft.proposalId),
+        revision,
+        proposalIds: drafts.map((draft) => draft.proposalId).sort(),
         totalIncrease: drafts.reduce((sum, draft) => sum + draft.increase, 0)
       }
       const message = `Submit ${drafts.length} merit proposals in ${args.cycleId} ` +
-        `(total increase ${pending.totalIncrease}) for HR approval? This locks them.`
+        `(total increase ${pending.totalIncrease} USD cents) for HR approval? This locks them.`
 
       if (context.protocolVersion === "2026-07-28") {
         return new McpSchema.InputRequired({
@@ -861,22 +893,23 @@ export const SubmitProposals = Layer.effectDiscard(Effect.gen(function*() {
         Effect.map(({ confirm }) => confirm),
         Effect.catchTag("ElicitationDeclined", () => Effect.succeed(false))
       )
-      return confirmed ? yield* commit(principal, pending) : textResult("Not submitted: the user declined.")
+      return confirmed ? yield* commit(principal, pending) : textResult("Not submitted: confirmation not received.")
     })
   })
 }))
 ```
 
-Read the gate as four guarantees. The user confirms the exact proposal ids and total computed in round 1. Round 2 accepts only a state this server sealed, for this principal and these arguments. The store re-checks the total inside the submit transaction, so a draft edited between rounds aborts instead of submitting an unconfirmed amount. The idempotency key turns a retried round 2 into the same batch.
+The form shows the cycle, count and total, not each allocation. Two edits of +100 and −100 would leave that total unchanged. That is why the store must check the revision as well as the total. On retry, look up the completed key **before** checking whether the drafts are still open: the first commit already closed them. Sorting the ids keeps the key stable across database row orders. These guarantees depend on the `Proposals.submit` implementation, not MCP.
 
 ## Failures, retries, idempotency
 
-**Outcomes.** The [tool outcome table](../systems/mcp#mcpserver) lists what a client receives for each toolkit handler outcome on each protocol era. Design to its two categories:
+**Outcomes.** The [tool outcome table](../systems/mcp#mcpserver) separates protocol errors from tool results. For toolkit calls, distinguish:
 
-- **Declared failures** (`failure` on `Tool.make`) are part of the contract. The client receives them as an `isError: true` result — the error's `message` under `failureMode: "error"` when it is an `Error` with a message, otherwise the payload's JSON encoding through the failure schema — and the server neither logs nor reports them. Use them for outcomes the model can act on: band not found, insufficient scope, a conflicting request id. They are visible to the client, so keep internal detail out.
-- **Everything else** — undeclared failures, defects, results that fail their own `success` schema — reaches the client only as a fixed internal-error message, and is logged at error level and handed to every configured `ErrorReporter`. Turn infrastructure failures into defects with `Effect.orDie` rather than widening the tool's contract with them.
+- **Declared domain failures** (`failure` on `Tool.make`) are part of the contract. The client receives an `isError: true` result — the error's `message` under `failureMode: "error"` when it is an `Error` with a message, otherwise the payload's JSON encoding through the failure schema. The server neither logs nor reports them. Keep internal detail out. A declared `InputRequired` is a pause, not a domain failure.
+- **Invalid input** includes argument decoding failures and `McpSchema.InvalidParams` raised in `"error"` mode even when declared. On both target revisions these produce `isError: true` on the first call, but JSON-RPC `-32602` on a stateless continuation. A declared `InvalidParams` in `"return"` mode is a domain failure instead.
+- **Internal faults** — other undeclared failures, defects, results that fail their own `success` schema — produce `isError: true` with a fixed message on every revision. The server logs the cause and reports it to configured `ErrorReporter`s. Interruption propagates instead.
 
-Every server-generated error result is classified in `_meta["website.effect/toolError"]` (decode with `McpSchema.ToolErrorInfo`): `failure` with the declared error's `_tag`, `invalidInput`, or `internal`, so an Effect-aware client can branch without parsing text. A handler that fails with `McpSchema.InvalidParams` outside its declared failures is reported as invalid input, like a schema rejection.
+Decode `_meta["website.effect/toolError"]` with `McpSchema.ToolErrorInfo` to distinguish `failure` (with a tag if present), `invalidInput`, and `internal` without parsing text. An `isError` result you assemble yourself has no automatic classification.
 
 In the low-level `addTool` path, the mapping is yours: a handler's `InternalError` message is sent to the client as an `isError` result (classified `internal`) on `2025-11-25` and later, so put only a fixed message in it, and log or report the cause yourself.
 
@@ -884,11 +917,11 @@ In the low-level `addTool` path, the mapping is yours: a handler's `InternalErro
 
 - **Natural keys** when the operation has one. Drafting a proposal is "the caller's draft for this employee in this cycle"; doing it twice replaces the same draft, so the tool is idempotent by construction and annotated `Tool.Idempotent`.
 - **Client request ids** when two identical calls can be two real intents, such as two equal one-off bonuses. Ask for a `requestId` parameter, scope it by tenant and subject, and store a digest of the arguments with it, so reusing an id with different arguments is a declared conflict rather than a silent replay.
-- **Never the JSON-RPC id.** It changes on every retry.
+- **Never the JSON-RPC id.** It correlates one request and response, not an intent across retries.
 
 Claim the key and perform the write in one transaction, store the first outcome, and return it for duplicates. If a call is interrupted after the write was dispatched, the outcome is unknown; the client's retry with the same key resolves it instead of writing twice.
 
-**Runnable shape.** `AdjustmentLedger`, `Principal`, and the paging function are declared; the reporter Layer is provided with the capabilities.
+**Contextual.** This example isolates the ledger and reporting step. It assumes an already approved bonus and the `requireScope` helper above. A request id alone does not authorize payment.
 
 ```ts
 import { Context, Effect, ErrorReporter, Layer, Schema } from "effect"
@@ -899,6 +932,11 @@ class Principal extends Context.Service<Principal, {
   readonly tenantId: string
   readonly subject: string
 }>()("acme/Principal") {}
+class InsufficientScope extends Schema.TaggedError<InsufficientScope>()("InsufficientScope", {
+  scope: Schema.String,
+  message: Schema.String
+}) {}
+declare const requireScope: (scope: string) => Effect.Effect<Principal["Service"], InsufficientScope, Principal>
 declare const pageOnCall: (error: Error, details: Readonly<Record<string, unknown>>) => void
 
 class LedgerUnavailable extends Schema.TaggedError<LedgerUnavailable>()("LedgerUnavailable", {}) {}
@@ -929,7 +967,7 @@ const RecordSpotBonus = Tool.make("comp_record_spot_bonus", {
     amount: Schema.Finite.check(Schema.isBetween({ minimum: 1, maximum: 10_000 }))
   }),
   success: Schema.Struct({ adjustmentId: Schema.String, replayed: Schema.Boolean }),
-  failure: RequestIdReused,
+  failure: Schema.Union([RequestIdReused, InsufficientScope]),
   dependencies: [Principal]
 })
   .annotate(Tool.Destructive, false)
@@ -944,7 +982,7 @@ export const BonusTools = McpServer.toolkit(BonusToolkit).pipe(
     const ledger = yield* AdjustmentLedger
     return BonusToolkit.of({
       comp_record_spot_bonus: Effect.fn("comp_record_spot_bonus")(function*({ requestId, employeeId, amount }) {
-        const principal = yield* Principal
+        const principal = yield* requireScope("comp:write")
         const key = digest(["comp_record_spot_bonus", principal.tenantId, principal.subject, requestId])
         return yield* ledger.recordOnce(key, digest({ employeeId, amount }), {
           tenantId: principal.tenantId,
@@ -1007,7 +1045,7 @@ const CallToolReply = Schema.Struct({
   result: Schema.Struct({ isError: Schema.optional(Schema.Boolean), structuredContent: Schema.optional(Schema.Unknown) })
 })
 
-// A stateless request carries its version, capabilities, and client identity in `_meta`,
+// A stateless request carries its version, capabilities, and optional client info in `_meta`,
 // and repeats the method (and tool name) in routing headers.
 const post = (
   handler: (request: Request) => Promise<Response>,
@@ -1040,7 +1078,7 @@ const post = (
         })
       })
     )
-    // A single reply is JSON; a reply that also carries notifications is an event stream.
+    // Accept JSON or SSE. For these finite calls, take the last data frame as the reply.
     const text = await response.text()
     const json = response.headers.get("content-type")?.includes("text/event-stream")
       ? text.split("\n").filter((line) => line.startsWith("data: ")).at(-1)?.slice(6)
@@ -1079,13 +1117,14 @@ it.effect("serves the catalog and calls over stateless HTTP", () =>
   }))
 ```
 
-When the HTTP admission rules are not what is under test, [`McpTest.makeClient(registrations, { protocols })`](../systems/mcp#mcptest) is lighter: it runs the same registrations, middleware, visibility, and JSON-RPC encoding in memory, performs the handshake for you, and returns typed `listTools` / `callTool` / `readResource` methods. On `2026-07-28` its `callTool` fails with `McpSchema.InputRequired` when a handler pauses, so the input round trip can be tested there too. Request-level dependencies still have to be met by MCP middleware there, so a test supplies a fake `Principal` with a test `McpServer.middleware`, not with `Layer.provide`.
+When HTTP admission isn't under test, [`McpTest.makeClient(registrations, { protocols })`](../systems/mcp#mcptest) runs the same registrations, middleware, visibility, and JSON-RPC encoding in memory. It initializes session clients and adds metadata per call for stateless clients. On `2026-07-28` its `callTool` fails with `McpSchema.InputRequired` when a handler pauses. Set `clientCapabilities: new McpSchema.ClientCapabilities({ elicitation: { form: {} } })` and supply a fake `Principal` through `McpServer.middleware` (`layerGlobal` for this low-level gate), not a startup service Layer.
 
 Build the rest of the suite on the same harness:
 
 - **Authorization.** Compose the real `BearerAuth` with a fake `TokenVerifier` Layer and assert `401` with a `WWW-Authenticate` header that names the metadata URL, `403 insufficient_scope` for a token without `comp:read`, an `isError` result with the re-authorize hint for a missing per-tool scope, and that the metadata route answers without a token.
 - **Tenancy.** Two principals from different tenants; each call returns only its own tenant's rows, whatever the arguments say.
-- **The round trip.** Call `comp_submit_proposals` without answers and decode `resultType: "input_required"`; call again with the returned `requestState` and an accepted answer and assert exactly one submission; repeat the second call and assert the same batch; alter one character of the state, or send it under another principal, and assert JSON-RPC `-32602`; omit the elicitation capability and assert `-32021`.
+- **The round trip.** Advertise `elicitation: { form: {} }` on both calls. With drafts present, call `comp_submit_proposals` without answers and decode `resultType: "input_required"`. Resume with the returned `requestState` and an accepted answer, then repeat that continuation: expect one batch. Alter the state or change the principal and expect JSON-RPC `-32602`. Change the draft revision without changing the total before committing and expect no submission.
+- **Gating versus missing capabilities.** Omit elicitation or advertise only URL mode. `EnabledWhen` hides this tool, so a direct call gets tool-not-found (`-32602`). To test `-32021`, use an **ungated** tool that actually returns an input request the client cannot answer.
 - **Middleware coverage.** With `McpTest`, assert that a test middleware which fails with an `McpErrorBase` code reaches the client as that JSON-RPC error, and that a `McpServer.visibility` check hides admin tools from `tools/list` and from direct calls.
 - **Session era.** For elicitation tests, initialize a `2025-11-25` session, keep the `Mcp-Session-Id` response header on later requests, read the `elicitation/create` request from the call's event stream, and answer it with a separate POST.
 - **Catalog drift.** Snapshot the `tools/list` result — names, descriptions, input and output schemas, hints — and review every diff. A changed tool is a changed contract for every host that remembered it.
@@ -1096,14 +1135,14 @@ Handler logic itself — scope checks, idempotency, tenant filters — is ordina
 
 - **Protocols.** List only the adapters you test; at most one stateless adapter; session clients need sticky routing, stateless requests do not.
 - **Transport boundary.** `allowedOrigins` set to exact origins; logs on stderr for stdio, and `onStdinEnd: "interrupt"` where a vanished client must stop in-flight work; request-size limits and rate limits at the edge; `maxSessions` sized for session clients, which must re-initialize after a `404`; no reliance on GET streams, resumption, or time-based session expiry, which `layerHttp` does not implement.
-- **Entrypoint.** Capability and MCP Layers merged directly into `HttpRouter.serve`; shared services (database, repositories, token verifier, request-state secret) provided outside it.
+- **Entrypoint.** Capabilities passed as `registrations`; MCP routes merged with the public metadata route in `HttpRouter.serve`; shared services (database, repositories, token verifier, request-state secret) provided outside it.
 - **Authentication.** Public protected-resource metadata; `401` challenges that point at it; tokens verified for signature, issuer, audience equal to your resource URI, and expiry; the principal built from claims only.
 - **Authorization.** Baseline scope at the edge, per-tool scopes in handlers, declared `InsufficientScope` failures that tell the model to ask for re-authorization; `Principal` declared as a request-level dependency and supplied only by middleware; a low-level handler that finds none dies.
 - **Tenancy.** No tenant, actor, or role parameters; repositories take the tenant first; no token passthrough to downstream APIs.
 - **Catalog.** One verb per tool with a stable prefix; descriptions that state returns, limits, and next steps; bounded parameters; hints set explicitly; `Tool.Strict` on writes; `EnabledWhen` to trim per client, never to authorize; a snapshot test of `tools/list`.
-- **Confirmation.** Consequential writes confirmed through the client — `elicit` on session eras, `InputRequired` on the stateless era — with `requestState` sealed, expiring, bound to principal and arguments, and holding only what round 1 proved; the store re-validates at commit.
+- **Confirmation.** Trusted host or independently verified approval. Use `elicit` on supported session revisions and `InputRequired` on the stateless revision. Seal and expire `requestState`, bind it to the principal and arguments, and recheck the draft revision at commit.
 - **Idempotency.** Every write keyed by intent (natural key or a scoped client request id), claimed atomically with the write, first outcome replayed; never keyed on the JSON-RPC id.
 - **Failures.** Domain outcomes declared; infrastructure failures turned into defects; an `ErrorReporter` provided to the capability Layers; fixed messages in low-level `InternalError`s.
 - **Audit.** Subject, client id, tenant, tool, arguments digest, and idempotency key recorded for every write; `clientInfo` treated as self-reported.
 - **Tracing.** Dashboards keyed on the OpenTelemetry MCP span names (`tools/call <name>`, named only for registered tools) and `mcp.*` attributes; tool arguments recorded only where traces may hold user data (`Toolkit.RecordToolArguments`).
-- **Upgrades.** All MCP modules are unstable: pin Effect, rerun the in-process suite and the catalog snapshot on every upgrade.
+- **Upgrades.** The server modules are unstable; `McpClient` and `McpClientError` are experimental. Pin Effect and rerun the in-process suite and catalog snapshot on every upgrade.

@@ -14,7 +14,7 @@ Keep transient failures typed, classify them in the Schedule, fork the retrying 
 - **After provision:** `Effect<Result, TransientError, never>`. Retry does not erase the final typed error because all attempts can still fail.
 - **Required Layers:** none at the type level. Provide `TestClock.layer()` to replace the live Clock reference with controllable virtual time; calling TestClock-only controls without installing it is unsupported and can defect.
 - **Lifetime and interruption:** the retrying Effect runs in a child fiber. Interrupting the parent interrupts the current attempt and cancels future retries. TestClock state lives for the provided Layer scope.
-- **What the complete file proves:** the fork–adjust–join mechanics and that a retryable error eventually succeeds. **What it does not prove:** the delays between attempts or the non-retryable path. [Assert the shape of the policy](#assert-the-shape-of-the-policy) adds both.
+- **What the complete file proves:** the fork–adjust–join mechanics and that a retryable error eventually succeeds. **What it does not prove:** timing, rejection of permanent failures or the final error after exhaustion. [Assert the shape of the policy](#assert-the-shape-of-the-policy) tests all three.
 
 ## Complete file
 
@@ -74,17 +74,19 @@ console.log(JSON.stringify(await Effect.runPromise(runnable)))
 
 ## Why these primitives?
 
-`Effect.retry` reacts to typed `TransientError`; the Schedule owns classification, delay, and the hard recurrence bound. TestClock replaces time at the service boundary, so the same retry implementation is tested without sleeps or timing races. Forking is essential because `TestClock.adjust` must execute while the retrying fiber is suspended.
+`Effect.retry` runs once before consulting the policy. `times: 2` permits **two more attempts**, with delays of one and two seconds. Fork the operation so the test can advance time while it sleeps. `TestClock.adjust` visits due sleeps in deadline order and lets woken fibers run, so a single three-second adjustment also works for this operation. It does not advance `setTimeout`, network requests or `Date.now()`.
 
 In `@effect/vitest`, `it.effect` already provides TestClock and TestConsole. The fork-adjust-join ordering is the same.
 
 ## Assert the shape of the policy
 
-**A retry policy is a specification, and `{"value":"ready","attempts":3}` checks very little of it.** That expectation also passes for a policy with no backoff at all, for one that retries permanent errors, and for one with the wrong multiplier. Test the two paths the policy distinguishes, and record *when* each attempt ran:
+The same `{"value":"ready","attempts":3}` can come from a policy with no delay, no classification or no limit. Record *when* attempts run, and test what stops them:
 
 - **Retryable path:** every attempt reports its number and `Clock.currentTimeMillis`; assert the exact virtual timeline — `0`, `1000`, `3000` for `Schedule.exponential("1 second")` bounded to two recurrences.
 - **Non-retryable path:** the same harness with `retryable: false` must record exactly one attempt at time zero and leave the `TransientError` in `E`.
-- **Handshake before every adjustment.** The operation offers each attempt to a `Queue`; the test takes that attempt *before* it moves the clock. The test then never depends on how many scheduler turns the retrying fiber needs to reach its next sleep.
+- **Exhaustion:** set `succeedOn: 4` so an unwanted fourth attempt would succeed. Expect the third error instead.
+
+Here the operation and policy have no external waits. `startImmediately` lets this short child run to its first sleep or completion. The queue is an observation log, **not** proof that the next sleep is registered. Read it without blocking after advancing time; check `pollUnsafe()` before joining so a longer-than-expected delay fails an assertion instead of hanging the test.
 
 ```ts
 import { assert, it } from "@effect/vitest"
@@ -130,39 +132,55 @@ const makeOperation = (options: { readonly retryable: boolean; readonly succeedO
 it.effect("retryable failures follow the exponential timeline", () =>
   Effect.gen(function*() {
     const { attempts, operation } = yield* makeOperation({ retryable: true, succeedOn: 3 })
-    const fiber = yield* operation.pipe(Effect.retry(retryPolicy), Effect.forkChild)
+    const fiber = yield* operation.pipe(
+      Effect.retry(retryPolicy),
+      Effect.forkChild({ startImmediately: true })
+    )
 
-    // Wait for each attempt before moving time: a handshake, not a scheduler guess.
-    const first = yield* Queue.take(attempts)
-    yield* TestClock.adjust("1 second")
-    const second = yield* Queue.take(attempts)
-    yield* TestClock.adjust("2 seconds")
-    const third = yield* Queue.take(attempts)
-
-    assert.deepStrictEqual([first, second, third], [
+    yield* TestClock.adjust("3 seconds")
+    assert.deepStrictEqual(yield* Queue.clear(attempts), [
       { attempt: 1, at: 0 },
       { attempt: 2, at: 1_000 },
       { attempt: 3, at: 3_000 }
     ])
+    assert.isDefined(fiber.pollUnsafe())
     assert.strictEqual(yield* Fiber.join(fiber), "ready")
   }))
 
 it.effect("a non-retryable failure is attempted once and stays typed", () =>
   Effect.gen(function*() {
     const { attempts, operation } = yield* makeOperation({ retryable: false, succeedOn: 3 })
-    const fiber = yield* operation.pipe(Effect.retry(retryPolicy), Effect.flip, Effect.forkChild)
+    const fiber = yield* operation.pipe(
+      Effect.retry(retryPolicy), Effect.flip, Effect.forkChild({ startImmediately: true })
+    )
 
     // A policy that wrongly retried would use this time and record more attempts.
     yield* TestClock.adjust("10 seconds")
+    assert.isDefined(fiber.pollUnsafe())
     const error = yield* Fiber.join(fiber)
 
     assert.strictEqual(error._tag, "TransientError")
     assert.strictEqual(error.retryable, false)
     assert.deepStrictEqual(yield* Queue.clear(attempts), [{ attempt: 1, at: 0 }])
   }))
+
+it.effect("exhaustion returns the last typed error", () =>
+  Effect.gen(function*() {
+    const { attempts, operation } = yield* makeOperation({ retryable: true, succeedOn: 4 })
+    const fiber = yield* operation.pipe(
+      Effect.retry(retryPolicy), Effect.flip, Effect.forkChild({ startImmediately: true })
+    )
+
+    // A fourth attempt would run at 7 seconds if the recurrence bound were missing.
+    yield* TestClock.adjust("10 seconds")
+    assert.isDefined(fiber.pollUnsafe())
+    const error = yield* Fiber.join(fiber)
+    assert.strictEqual(error.attempt, 3)
+    assert.strictEqual(yield* Queue.size(attempts), 3)
+  }))
 ```
 
-Both tests fail fast against the policies they are meant to reject: replacing the backoff with `Schedule.forever` records attempts two and three at time `0`, and deleting the `Schedule.while` line lets the second test's operation succeed on its third attempt, so `Effect.flip` reports the unexpected success. Add a third case for exhaustion — an error that never clears must surface the last `TransientError` after exactly three attempts. The unbounded queue is safe here because the attempt bound is the policy itself. [Scheduling & Time](../concurrency/scheduling-time#testing-a-policy) lists the same checks as a policy checklist.
+Replacing the backoff with `Schedule.forever` records attempts two and three at `0`. Removing `Schedule.while` or `Schedule.upTo` lets an operation succeed unexpectedly in the second or third test. `Effect.flip` turns that unexpected success into a test failure and makes the expected error available for inspection. [Scheduling & Time](../concurrency/scheduling-time#testing-a-policy) summarizes these checks.
 
 ## Common wrong alternative
 

@@ -18,6 +18,12 @@ runs strict TypeScript 7 and strict Effect diagnostics, validates contextual
 fixtures, executes recipes and selected `@effect/doctest` Markdown, and runs
 tracked semantic probes.
 
+The same command asks TypeScript to resolve every catalog symbol from the
+path recommended to agents. The generated `catalog-imports.ts` checks value
+exports with `typeof import(...)` and `typeOnly` groups with `import(...)`.
+This catches a wrong barrel or an instance method listed as a module export
+even when all Markdown examples import correctly.
+
 One Effect diagnostic is disabled project-wide in `tsconfig.base.json`:
 `unstableApiUsage` warns on every API tagged `@stability unstable`, which in
 Effect 4.2.1 covers the unstable `effect/<area>` families (http,

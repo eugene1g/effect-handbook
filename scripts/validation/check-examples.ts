@@ -6,6 +6,7 @@ import path from "node:path"
 import process from "node:process"
 import { fileURLToPath } from "node:url"
 
+import { capabilities } from "../../handbook.ts"
 import { checkPackageCoherence } from "./check-package-coherence.ts"
 import { extractExamples } from "./extract-examples.ts"
 import { materializeContextualProjects } from "./fixture-projects.ts"
@@ -67,8 +68,11 @@ const writeProject = async (name, files) => {
   return configPath
 }
 
+const typeCheck = (project) =>
+  run(binary("tsc"), ["--noEmit", "--project", project], { cwd: validationRoot, timeout: 120_000 })
+
 const diagnostics = async (project) => {
-  await run(binary("tsc"), ["--noEmit", "--project", project], { cwd: validationRoot, timeout: 120_000 })
+  await typeCheck(project)
   const result = await run(binary("effect-tsgo"), ["diagnostics", "--project", project, "--strict", "--format", "text"], { cwd: validationRoot, timeout: 120_000 })
   const problems = effectDiagnosticProblems(result.output)
   if (problems.length > 0) throw new Error(`Strict Effect diagnostics emitted errors or warnings for ${project}:\n${problems.join("\n")}`)
@@ -218,6 +222,15 @@ async function main() {
     .sort()
     .map((name) => path.join(probeDirectory, name))
   if (probeFiles.length === 0) throw new Error("No tracked semantic probes found in validation/probes")
+  // Examples may use a different import form than the one recommended to agents.
+  const catalogFile = path.join(generatedRoot, "catalog-imports.ts")
+  const imports = capabilities.flatMap(({ id, imports }) => imports.flatMap((group) =>
+    group.symbols.map((symbol) =>
+      `  ${group.typeOnly ? "" : "typeof "}import(${JSON.stringify(group.path)}).${symbol}, // ${id}`)))
+  await writeFile(catalogFile, `export type CatalogImports = [\n${imports.join("\n")}\n]\n`)
+  await typeCheck(await writeProject("catalog", [catalogFile]))
+  console.log(`TypeScript resolved ${imports.length} catalog references from their declared import paths.`)
+
   const compileProject = await writeProject("compile", compileFiles)
   const runProject = await writeProject("run", runFiles)
   const probeProject = await writeProject("probes", probeFiles)
@@ -250,7 +263,7 @@ async function main() {
     if (missing.length > 0) throw new Error(`${example.id}: missing runtime output ${JSON.stringify(missing)}\n${result.output}`)
     runtimeResults.push({ id: example.id, mode: assertion.mode, status: "passed", ...(result.code === undefined ? {} : { exitCode: result.code }), ...(result.signal === undefined ? {} : { signal: result.signal }) })
   }
-  console.log(`Runtime assertions passed for ${runtimeResults.length} freshly extracted recipe programs.`)
+  console.log(`Runtime assertions passed for ${runtimeResults.length} freshly extracted programs.`)
 
   const doctestExamples = examples.filter((item) => item.disposition === "run" && item.doctest)
   const doctestRuntimeNames = new Set(doctestExamples.map((example) => example.runtime))

@@ -1,8 +1,8 @@
 # HTTP Client
 
-Effect 4 ships three stacked layers: a fully typed **HTTP client** (request as value, Schema-decoded response, built-in retries), a **low-level server** (router as Layer, middleware as function), and **HttpApi** — a schema-first API description that derives a server, a typed client, and OpenAPI/Swagger/Scalar docs from one definition, with the contract checked end-to-end at compile time.
+Use `HttpClient` when you need to decide what an upstream response means. A `404` is a successful HTTP exchange: one service might translate it to “not on the roster”, another to a failed lookup. If you own both ends and want to declare those cases once, use [HttpApi](./http-api); to serve requests directly, see [HTTP Server](./http-server).
 
-Four cooperating modules: `HttpClient` is the service you acquire and decorate with policy; `HttpClientRequest` is an immutable request built with pipes; `HttpClientResponse` decodes a raw response through a Schema; `HttpClientError` is the tagged error family for transport/status/body failures. Composing a schema decoder also adds `SchemaError`. Idiomatic use: wrap the union in a domain service so callers never touch headers.
+Build an immutable `HttpClientRequest`, run it through a client, decide which statuses to accept, then consume the `HttpClientResponse` body. These are separate steps: receiving headers does not prove the body is readable, let alone that it matches your Schema.
 
 > **Official example:** Effect's release-matched [`ai-docs` HttpClient example](https://github.com/Effect-TS/effect/tree/effect%404.2.1/ai-docs/src/50_http-client) builds a typed client service.
 
@@ -12,7 +12,7 @@ Four cooperating modules: `HttpClient` is the service you acquire and decorate w
 
 A service (`HttpClient.HttpClient`) representing the ability to execute an HTTP request. Acquire from context, decorate with policy, execute requests. Decorators (`mapRequest`, `filterStatusOk`, `retryTransient`, `followRedirects`, `withRateLimiter`) return a *new* client with that behavior baked in — configure once, every call inherits it.
 
-**Mental model.** Middleware-wrapped `fetch` in the Effect world. The base implementation comes from a Layer (`FetchHttpClient.layer`, `NodeHttpClient`, or `BunHttpClient`) — never constructed directly. Convenience methods `client.get`/`.post`/`.execute` return `Effect<HttpClientResponse, HttpClientError>`.
+`HttpClientRequest.get(url)` builds a value. `client.get(url)` is shorthand for `client.execute(HttpClientRequest.get(url))`: both return a **lazy Effect**, as does the service accessor `HttpClient.get(url)`. Each execution sends a request. Usually a Layer (`FetchHttpClient.layer` or a host-specific client) supplies the transport; `HttpClient.make` lets you supply your own, for example a test double.
 
 ```ts
 import { Context, Effect, flow, Layer, Schedule, Schema } from "effect"
@@ -45,29 +45,36 @@ class Hris extends Context.Service<Hris, {
   static readonly layer = Layer.effect(
     Hris,
     Effect.gen(function*() {
-      // Acquire the base client and decorate it with policy, ONCE.
-      const client = (yield* HttpClient.HttpClient).pipe(
+      const base = (yield* HttpClient.HttpClient).pipe(
         HttpClient.mapRequest(flow(
           HttpClientRequest.prependUrl("https://hris.acme.internal"),
           HttpClientRequest.acceptJson
         )),
-        HttpClient.filterStatusOk, // fail unless the status is 2xx
-        HttpClient.retryTransient({ // network/timeouts + 408/429/500/502/503/504
+        HttpClient.timeout("5 seconds"),
+        HttpClient.filterStatusOk,
+        HttpClient.withScope
+      )
+      // A lost response does not mean the raise wasn't recorded. Retry reads only.
+      const reads = base.pipe(
+        HttpClient.retryTransient({
           schedule: Schedule.exponential(100),
           times: 3
-        })
+        }),
+        HttpClient.timeout("20 seconds")
       )
 
-      const allEmployees = client.get("/employees").pipe(
+      const allEmployees = reads.get("/employees").pipe(
         Effect.flatMap(HttpClientResponse.schemaBodyJson(Schema.Array(Employee))),
+        Effect.scoped,
         Effect.mapError((cause) => new HrisError({ cause })),
         Effect.withSpan("Hris.allEmployees")
       )
 
       const getEmployee = Effect.fn("Hris.getEmployee")(function*(id: number) {
         yield* Effect.annotateCurrentSpan({ id })
-        return yield* client.get(`/employees/${id}`, { urlParams: { format: "json" } }).pipe(
+        return yield* reads.get(`/employees/${id}`, { urlParams: { format: "json" } }).pipe(
           Effect.flatMap(HttpClientResponse.schemaBodyJson(Employee)),
+          Effect.scoped,
           Effect.mapError((cause) => new HrisError({ cause }))
         )
       })
@@ -76,9 +83,10 @@ class Hris extends Context.Service<Hris, {
         raise: Omit<Employee, "id">
       ) {
         return yield* HttpClientRequest.post("/raises").pipe(
-          HttpClientRequest.bodyJsonUnsafe(raise),
-          client.execute,
+          HttpClientRequest.bodyJson(raise),
+          Effect.flatMap(base.execute),
           Effect.flatMap(HttpClientResponse.schemaBodyJson(Employee)),
+          Effect.scoped,
           Effect.mapError((cause) => new HrisError({ cause }))
         )
       })
@@ -92,12 +100,12 @@ class Hris extends Context.Service<Hris, {
 }
 ```
 
-`HttpClient.get` (runs immediately) and `HttpClientRequest.get` (builds a value) are two paths to the same result — the request-value path gives more control. Every decorator is a pure transform, so you can derive multiple specialized clients from one base. Requests carry a span, so retries and timings appear in tracing automatically.
+The read client retries a `503` because the status filter turns it into a failure inside the retry loop. It does **not** retry a malformed `200`: the decoder runs outside the loop. Even without a status filter, tracing marks `4xx` and `5xx` client spans as failed; that does not change the Effect's success channel.
 
 | Decorator | What it does |
 | --- | --- |
 | `mapRequest` / `mapRequestEffect` | Transform every outgoing request (prepend base URL, add auth, set headers). |
-| `filterStatusOk` / `filterStatus` | Turn non-2xx (or a custom predicate) into a `StatusCodeError`. |
+| `filterStatusOk` / `filterStatus` | Fail on non-2xx (or when your predicate returns false) with `HttpClientError` wrapping `StatusCodeError`. |
 | `retry` / `retryTransient` | Retry on a `Schedule`; `retryTransient` covers transport/timeouts and 408, 429, 500, 502, 503, 504. |
 | `followRedirects` | Chase 3xx responses up to a hop limit. |
 | `timeout` | Fail a request that has no response within a duration, as an `HttpClientError` the retry decorators treat as transient; see [below](#retries-time-budgets-and-cancellation). |
@@ -107,7 +115,7 @@ class Hris extends Context.Service<Hris, {
 | `catch` / `catchTag` / `catchTags` | Recover *inside the client*: both overloads of `catch` require the handler to produce another `HttpClientResponse`. To recover to any other value, use `Effect.catch` on the result of `client.execute(request)`. |
 | `transformResponse` | Wrap every response Effect, for policies no dedicated decorator covers. |
 | `withCookiesRef` | Maintain a cookie jar in a `Ref<ReadonlyArray<Cookie>>`: response cookies are merged per response URL (a cookie replaces only the stored one with the same name, domain, and path), and each request gets the cookies matching the host, path, and scheme of its *final* URL — after later `prependUrl` transforms or an `HttpApiClient` `baseUrl`, and again on every redirect hop when `followRedirects` is applied after it. |
-| `withScope` | Tie every request the client sends to the caller's `Scope`, so a response body or socket stays open until that scope closes; see [below](#response-lifetimes-and-withscope). |
+| `withScope` | Tie every request the client sends to the caller's `Scope` for deterministic cancellation; see [below](#response-lifetimes-and-withscope). |
 | `withCircuitBreaker` | Stop calling an origin that keeps failing; see [below](#circuit-breaking). Experimental. |
 
 `HttpClient.isTransientError(error)` and `HttpClient.isTransientResponse(response)` are the predicates `retryTransient` uses (timeouts, `TransportError`, and the transient statuses), exported for custom `retry` policies and circuit classifiers.
@@ -141,7 +149,7 @@ export const quotaClient = Effect.gen(function*() {
 })
 ```
 
-`followRedirects` defaults to at most ten hops and follows Fetch-style method changes: POST becomes GET for 301/302, and non-GET/HEAD becomes GET for 303. On a cross-origin redirect it strips `authorization`, `proxy-authorization`, `cookie`, and `baggage` before issuing the next request, preventing credentials and propagated context from leaking to the new origin. When the hop limit is reached it returns the last `3xx` response rather than failing; an invalid `Location` also returns the redirect response unchanged. The next request uses the resolved `Location` exactly as sent (its query is not re-encoded), a switch to GET also drops the body headers (`Content-Encoding`, `Content-Language`, `Content-Location`), and each discarded redirect body is released. A failure in request preprocessing (a failing `mapRequestEffect`) does not bypass response-level recovery such as `HttpClient.catch` when redirects are enabled.
+Apply `followRedirects` **before** `filterStatusOk` so it can see redirects. It follows up to ten hops by default; an invalid `Location` or an exhausted limit returns the last `3xx`. The next request uses the resolved `Location` without re-encoding its query. POST becomes GET for 301/302, and non-GET/HEAD becomes GET for 303. Switching to GET drops the body and its headers. Each discarded redirect body is released. On a cross-origin hop Effect strips `authorization`, `proxy-authorization`, `cookie`, and `baggage` — don't assume it strips custom credentials such as `x-api-key`.
 
 > **Warning:** **With `FetchHttpClient` the platform `fetch` follows redirects before Effect ever sees them** (probed on Node 26: a `302` arrives as the final `200`, and `response.url` reports the final URL). `HttpClient.followRedirects` — and any per-hop validation you hang on it — only takes over when the underlying fetch is told not to: provide `FetchHttpClient.RequestInit` with `{ redirect: "manual" }`. In a browser a manual redirect is an opaque response, so hop-by-hop control is a server-side technique.
 
@@ -151,11 +159,11 @@ export const quotaClient = Effect.gen(function*() {
 
 Because the server's delay wins, a `Retry-After: 3600` would park the caller for an hour. `HttpClient.retryAfterAtMost(max)` is a predicate for `Schedule.while`: it returns `false` when the response (or the response inside an `HttpClientError`) asks for a longer delay than `max`, so the schedule stops *before* sleeping and `retryTransient` returns the last response or fails with the original error. Inputs without a valid header pass, and `max` bounds only the server-requested delay, not the schedule's own backoff or the total retry time.
 
-- **Every call gets a finite budget.** No client has a timeout until you add one. `HttpClient.timeout("10 seconds")` bounds each attempt when placed *before* `retryTransient` and the whole retry loop, backoff included, when placed *after* it. An expired request is interrupted (which aborts the transport while it still waits for headers) and fails with an `HttpClientError` whose reason is a `TransportError` with a `Cause.TimeoutError` cause, so the client keeps the plain `HttpClient` type and `retryTransient` retries it. `HttpClient.transformResponse(Effect.timeout(...))` bounds the same span but adds a bare `Cause.TimeoutError` to the client's error channel instead.
+- **Set an explicit budget.** Transport defaults vary. `HttpClient.timeout("10 seconds")` bounds each attempt when placed *before* `retryTransient` and wraps the retry loop, backoff included, when placed *after* it. Expiry interrupts the request and fails with an `HttpClientError` whose reason is a `TransportError` with a `Cause.TimeoutError` cause, so `retryTransient` can retry it. `HttpClient.transformResponse(Effect.timeout(...))` can also cover preprocessing but adds a bare `Cause.TimeoutError` to the error channel.
 - **The budget ends when the response arrives.** The timer starts after request preprocessing and stops when the wrapped client returns a response — for a plain client, when the headers arrive. Response middleware applied *before* `timeout` (a `tap`, a retry) runs inside the budget, including any body it reads; a body read by the caller (`response.json`, `schemaBodyJson`, `response.stream`) is not covered, so give a large or streamed body its own `Effect.timeout`. Under [`withScope`](#response-lifetimes-and-withscope), a timeout that fires after the headers have arrived does not abort the connection; it stays open until the scope closes.
 - **Interruption cancels the request, not just the wait.** The client hands the platform an `AbortSignal` and aborts it when the calling fiber is interrupted — by a timeout, a lost race, or a closed scope (probed: the remote server observes the disconnect). Wrapping a non-Effect SDK yourself? Forward the signal `Effect.tryPromise` gives you; see the [request-cancellation recipe](../recipes/request-cancellation-through-a-host).
 - **`retryTransient` does not look at the method.** It replays a `POST` as readily as a `GET`. After a timeout or a dropped connection the first attempt may already have been applied, so retry only requests that are replay-safe: reads, or mutations protected by an idempotency key the *server* honors. Derive two clients from one base instead of retrying everything.
-- **Retry budgets are finite** (`times`, or a bounded `Schedule`), and `withRateLimiter`'s 429 loop needs its own `times` as noted above.
+- **Bound each retry loop.** Without `times` or a bounded schedule, `retryTransient({})` can retry forever. By default it repeats transient *responses* inside a retry loop for transient *errors*. Each loop has its own counter: with `times: 1`, a `503`, then a transport failure, then a `200` can take three sends. Filter statuses first for a single error budget, or choose `retryOn: "errors-only"` or `"response-only"`. `while` adds retryable errors; it doesn't exclude the built-ins. Give `withRateLimiter`'s 429 loop its own limit.
 
 ```ts
 import { Effect, flow, Schedule } from "effect"
@@ -188,7 +196,8 @@ export const makeHrisClients = Effect.gen(function*() {
   const idempotentWrite = (idempotencyKey: string) =>
     base.pipe(
       HttpClient.mapRequest(HttpClientRequest.setHeader("idempotency-key", idempotencyKey)),
-      HttpClient.retryTransient({ schedule: Schedule.exponential("200 millis"), times: 2 })
+      HttpClient.retryTransient({ schedule: Schedule.exponential("200 millis"), times: 2 }),
+      HttpClient.timeout("20 seconds")
     )
 
   return { reads, writeOnce, idempotentWrite } as const
@@ -197,10 +206,10 @@ export const makeHrisClients = Effect.gen(function*() {
 
 ### Response lifetimes and `withScope`
 
-Without `withScope`, a request is aborted when its caller is interrupted before the response arrives or while it reads the body, and a response nobody starts reading is aborted once it is garbage-collected (after five seconds on runtimes without `FinalizationRegistry`). `HttpClient.withScope(client)` adds `Scope` to the client's requirements and hands ownership to that scope instead: use it when a response body, an upgraded socket, or a `HttpClientResponse.toWeb` hand-off must stay open after the response effect has completed, and close it by closing the scope.
+Without `withScope`, interruption while waiting for headers or reading a body aborts the request, as does finalizing `response.stream` (including early termination). An unread response relies on best-effort garbage collection, or a five-second fallback on runtimes without `FinalizationRegistry`. `HttpClient.withScope(client)` adds `Scope` to the client's requirements and registers cancellation there. **Scope the consumption, not just the acquisition**: returning an unread response from `Effect.scoped` closes its scope before the caller can read it.
 
 - **Ownership follows the execution, not the request value.** Every request the transport sends while the scoped client executes belongs to the scope — each redirect hop, each retry attempt, each request rewritten by middleware — wherever `withScope` sits relative to `followRedirects`, `withCookiesRef`, or `retryTransient`. Running the same request value, or the same response effect, concurrently under different scopes gives each execution its own owner.
-- **Closing the scope aborts.** Pending requests and open response bodies are aborted when the scope closes, and a request sent after the scope has closed is aborted before the transport starts it. Interrupting a request before its response arrives still aborts it; once the response has been returned, its body is released only by the scope.
+- **Closing the scope aborts.** The transport sees an already-aborted signal if the scope was closed before dispatch. Interruption before headers still aborts the request. After headers, the scoped client relies on scope closure to abort any remaining work; it does not keep an already finished body open.
 - **Helper requests are captured too.** A request that middleware sends with *another* client while this one executes — a token fetch inside `mapRequestEffect`, say — joins the same scope; with nested `withScope`, the innermost scope owns it. To give such a helper its own lifetime, apply `withScope` to the helper client and run its request in its own `Effect.scoped`.
 
 ```ts
@@ -224,7 +233,9 @@ export const downloadExport = Effect.scoped(
 
 ### Circuit breaking
 
-`HttpClient.withCircuitBreaker({ breaker, key?, classify? })` guards each request with a [`CircuitBreaker`](../tooling/persistence#circuitbreaker) and adds `CircuitBreakerError` to the client's error channel when a circuit rejects a call. Circuits are keyed by request origin unless `key` says otherwise. The default `HttpClient.circuitBreakerClassifier` counts transport failures, timeouts, and 408/500/502/503/504 as failures (carrying any `Retry-After` hint), ignores 429, and counts every other response as success; supply `classify` to treat, for example, a `200` with an error body as a failure. The same status rules apply whether a status arrives as a response or as a `StatusCodeError` from `filterStatusOk`; other errors are ignored. `CircuitBreaker.make` needs a `CircuitBreakerStore` (such as `CircuitBreaker.layerStoreMemory()`) and a `Scope`. Both APIs are experimental.
+`HttpClient.withCircuitBreaker({ breaker, key?, classify? })` guards each request with a [`CircuitBreaker`](../tooling/persistence#circuitbreaker) and adds `CircuitBreakerError` to the client's error channel when a circuit rejects a call. Circuits are keyed by request origin unless `key` says otherwise. The default `HttpClient.circuitBreakerClassifier` counts transport failures, timeouts, and 408/500/502/503/504 as failures (carrying any `Retry-After` hint), ignores 429, and counts every other response as success. The same status rules apply to a `StatusCodeError` from `filterStatusOk`; other errors are ignored. `CircuitBreaker.make` needs a `CircuitBreakerStore` (such as `CircuitBreaker.layerStoreMemory()`) and a `Scope`. Both APIs are experimental.
+
+Apply the breaker **after** retries and rate limiting to count one outcome per call. A `200` with an error in its body still looks successful at this point. To count that failure, detect it inside `transformResponse` before the breaker, fail the Effect and recognize that error in `classify`. Don't consume a one-shot body a second time in the caller.
 
 ```ts
 // @effect-diagnostics experimentalApiUsage:off
@@ -243,7 +254,7 @@ export const guardedClient = Effect.gen(function*() {
 
 ### Tracing, span names, and baggage
 
-Every request runs in a client span carrying `http.request.method`, the redacted URL, and the response status, and the client writes W3C `traceparent` and compact B3 `b3` headers from that span (`HttpClient.TracerPropagationEnabled` set to `false` keeps the span but sends no headers, which a browser preflight may need). When tracing is off for the request — `Effect.withTracerEnabled(false)`, `Tracer.DisablePropagation`, or a matching `HttpClient.TracerDisabledWhen` — there is no span and no trace header at all.
+By default a dispatched request runs in a client span carrying `http.request.method`, the redacted URL and, when available, the response status. Effect adds W3C `traceparent` and compact B3 `b3` headers. Setting `HttpClient.TracerPropagationEnabled` to `false` keeps the span but skips adding those headers. `Effect.withTracerEnabled(false)`, `Tracer.DisablePropagation` or a matching `HttpClient.TracerDisabledWhen` skips both the span and automatic propagation. These settings don't remove headers supplied by the caller.
 
 `HttpClient.SpanNameGenerator` names the span from the request and `{ template }`. The default is the method alone (`GET`) for an ordinary request, and `GET /users/:id` for a request an [`HttpApiClient`](http-api#httpapiclient) sends for an endpoint, whose span also records the declared path, group prefix included, as `url.template`. Requests that client middleware sends, and redirect hops, carry no template.
 
@@ -271,6 +282,8 @@ A URL that comes from a user — a webhook target, an "import payroll file from 
 - **Re-validate at every hop.** A public URL can redirect to an internal one, so disable platform redirects (`redirect: "manual"`, see the warning above) and run the same check on each `location` — or do not follow redirects at all. Re-check after DNS resolution too: connect to the address you vetted, or a second lookup can answer differently.
 - **Bound everything else**: a short timeout, a response-size cap, no credentials or internal headers on the outgoing request, and a response the caller cannot read verbatim if they should not learn what an internal address answers.
 
+This example rejects selected address classes. Passing it does **not** establish public routability or bind the transport to the checked addresses. Prefer a fixed list of allowed origins where possible.
+
 ```ts
 import { Effect, Schema } from "effect"
 import { NetAddress } from "effect/net"
@@ -280,7 +293,7 @@ export class ForbiddenDestination extends Schema.TaggedError<ForbiddenDestinatio
   { reason: Schema.String }
 ) {}
 
-const isPublicAddress = (ip: NetAddress.IpAddress): boolean =>
+const passesAddressChecks = (ip: NetAddress.IpAddress): boolean =>
   !NetAddress.isUnspecified(ip) &&
   !NetAddress.isLoopback(ip) &&
   !NetAddress.isLinkLocal(ip) && // 169.254.0.0/16 (cloud metadata) and fe80::/10
@@ -290,12 +303,13 @@ const isPublicAddress = (ip: NetAddress.IpAddress): boolean =>
     : !NetAddress.isUniqueLocal(ip) && !NetAddress.isIpv4Mapped(ip))
 
 // `resolvedAddresses` comes from your resolver capability (for example `dns.lookup(host, { all: true })`).
-export const assertPublicDestination = Effect.fn("assertPublicDestination")(function*(
+export const checkDestination = Effect.fn("checkDestination")(function*(
   url: URL,
   resolvedAddresses: ReadonlyArray<string>
 ) {
-  if (url.protocol !== "https:" || url.username !== "" || url.password !== "") {
-    return yield* new ForbiddenDestination({ reason: "scheme or credentials not allowed" })
+  // URL normalizes an explicit default port (443 for HTTPS) to "".
+  if (url.protocol !== "https:" || url.port !== "" || url.username !== "" || url.password !== "") {
+    return yield* new ForbiddenDestination({ reason: "scheme, port or credentials not allowed" })
   }
   if (resolvedAddresses.length === 0) {
     return yield* new ForbiddenDestination({ reason: "host did not resolve" })
@@ -304,7 +318,7 @@ export const assertPublicDestination = Effect.fn("assertPublicDestination")(func
     const ip = yield* Effect.fromResult(NetAddress.ipFromString(text)).pipe(
       Effect.mapError(() => new ForbiddenDestination({ reason: "unparseable address" }))
     )
-    if (!isPublicAddress(ip)) {
+    if (!passesAddressChecks(ip)) {
       return yield* new ForbiddenDestination({ reason: "non-public address" })
     }
   }
@@ -324,16 +338,17 @@ The `fetch`-backed `HttpClient` implementation. Provide `FetchHttpClient.layer` 
 import { Effect, Layer } from "effect"
 import { FetchHttpClient } from "effect/http"
 
-// Force credentials: "include" on every fetch by layering RequestInit —
-// so the HRIS session cookie rides along on each call.
+// Ask the browser to include credentials; cookie and CORS rules still apply.
 const ClientLayer = FetchHttpClient.layer.pipe(
   Layer.provide(Layer.succeed(FetchHttpClient.RequestInit, { credentials: "include" }))
 )
 ```
 
-Per-request `method`, `headers`, `body`, and the abort `signal` always come from the client and override the same fields in `RequestInit`; everything else (`credentials`, `cache`, `redirect`, `integrity`) is yours to set. A `bodyStream` request is sent as a Web `ReadableStream` with `duplex: "half"`, and any `content-length` header is dropped, because `fetch` computes framing itself. On a runtime whose `fetch` cannot stream request bodies, a stream body fails with an `EncodeError` before anything is sent, instead of silently uploading `[object ReadableStream]`; provide `FetchHttpClient.StreamBodyFallback` set to `"buffer"` to collect the stream in memory and send it whole (unsafe for large or unbounded uploads). Support is detected once, on the first stream body, using the global `Request`. CORS, cookie, redirect, and streaming-upload behavior is otherwise the runtime's, not Effect's, so test uploads on the host you deploy to.
+The client supplies `method`, `body` and abort `signal`, merges `RequestInit.headers` with request headers (request wins), and drops `content-length` so Fetch can compute framing. An `Upgrade` request fails before dispatch with `TransportError`. Browser CORS preflights must allow `b3` and `traceparent` if trace propagation is enabled.
 
-`HttpClientResponse.toWeb(response)` returns the original Web `Response` of a fetch-backed response as `Some` (and `None` for other backends), so its body can be handed to a platform API such as Cloudflare R2 without copying.
+`bodyStream` uses a Web `ReadableStream` with `duplex: "half"`. If the first stream upload's global `Request` capability check fails, the default is `EncodeError` before sending; opt into `FetchHttpClient.StreamBodyFallback` set to `"buffer"` only for bounded uploads. Passing that check does not guarantee delivery: Chrome rejects streaming uploads over HTTP/1.1 with `TransportError`. Browsers wait for the upload to finish before exposing the response.
+
+`HttpClientResponse.toWeb(response)` returns `Some` of the original Web `Response` for a Fetch-backed response (`None` when unavailable). This **hands over** the body without copying it. Read or cancel it once through the Web response, not the Effect wrapper; garbage collection of the wrapper no longer aborts the request. If the request itself streams an upload, finishing or cancelling the handed-off body does not stop that upload. Use `withScope` and keep the scope open through the hand-off and consumption.
 
 **Reach for it when** you want the portable, zero-dependency client — which is most of the time. Use `NodeHttpClient`/`BunHttpClient` only when you need native streaming or connection-pool control.
 
@@ -343,7 +358,7 @@ Per-request `method`, `headers`, `body`, and the abort `signal` always come from
 
 An immutable request description built with combinators. Start from a verb (`get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `query`) and pipe on URL pieces, query params, headers, auth, and a body. Nothing executes until a client runs it.
 
-`HttpClientRequest.query(url)` builds an HTTP `QUERY` request: a safe, idempotent read that carries its query in the body, so the search above could be `HttpClientRequest.query("/employees/search")` with the same body builder. Clients have a matching `client.query(url, options)` method and `HttpClient.query` accessor. Many servers, proxies, and caches do not route `QUERY` yet, so confirm support on the whole path before switching from `POST`.
+`HttpClientRequest.query(url)` builds an HTTP `QUERY` request: a safe, idempotent read that carries its query in the body, so the search below could use `HttpClientRequest.query("/employees/search")` with the same body builder. Clients have a matching `client.query(url, options)` method and `HttpClient.query` accessor. Many servers, proxies, and caches do not route `QUERY` yet, so confirm support on the whole path before switching from `POST`.
 
 **Mental model.** A value, not an action — stash, clone, and pass around. Factor out reusable request fragments and apply them per-call or, via `HttpClient.mapRequest`, to a whole client.
 
@@ -396,11 +411,13 @@ For client-wide compression use `HttpClient.mapRequestEffect(HttpClientRequest.c
 
 `effect/http/HttpClientResponse` — unstable
 
-Typed wrapper around a raw response, plus decoders. `schemaBodyJson(schema)` reads the body, parses JSON, and validates against a Schema in one effectful step. Transport/body-read/JSON failures are `HttpClientError`; a value that parses as JSON but violates the schema is `SchemaError`. `schemaJson` (decode status + headers + body together) has the same union. Also: `filterStatusOk`/`filterStatus`, `matchStatus` (branch on status code), and `stream` for incremental consumption.
+`schemaBodyJson(schema)` reads the body, parses JSON, and validates against a Schema. By default, failures to read or parse JSON are `HttpClientError`; schema mismatches are `SchemaError`. With a `reviver`, the Schema parses non-empty text itself, so malformed JSON can also be a `SchemaError`. `schemaJson` decodes status + headers + body together. For `204`, use `schemaNoBody` or branch on status: a Fetch-backed response decodes empty text as JSON `null`, and reading a missing body as a stream fails with `EmptyBodyError`.
+
+Treat the body as single-use. `response.json` buffers the whole payload; `HttpIncomingMessage.MaxBodySize` is not a Fetch response limit. For a large download, consume `response.stream` incrementally and enforce your own byte budget before collecting or decoding.
 
 `response.url` is the resolved request URL including query parameters and excluding the hash; after redirects it is the *final* URL, and it is an empty string when the platform cannot tell. Compare its origin with the one you asked for when redirects are allowed; use `UrlParams.redactUrl(response.url)` before logging it rather than leaking signed query parameters or credentials ([URL redaction](./http-server#url-credentials-and-query-redaction)).
 
-`response.cookies` is a [`Cookies`](http-server#cookies) collection parsed from every `Set-Cookie` header. Cookies are identified by name, domain, and path, so two `session` cookies set for different paths are both kept: read one with `Cookies.getValue(response.cookies, "session")` (the last one set wins) or `Cookies.toRecord(response.cookies)`, never by indexing `response.cookies.cookies`, which is an array.
+`response.cookies` is a [`Cookies`](http-server#cookies) collection parsed from the `Set-Cookie` headers the transport exposes (browser Fetch hides them). Cookies are identified by name, domain, and path, so two `session` cookies set for different paths are both kept: read one with `Cookies.getValue(response.cookies, "session")` (the last one set wins) or `Cookies.toRecord(response.cookies)`, never by indexing `response.cookies.cookies`, which is an array.
 
 RFC 8288 `Link` headers have helpers too. `HttpClientResponse.links(response)` parses the header and resolves every target against `response.url`, the final URL after redirects; `HttpClientResponse.link(response, "next")` returns the first matching relation as an `Option<URL>`, the natural step function for paging through an API with `Stream.paginate`. Both skip links with an `anchor` parameter, which describe a different resource; read those with `Headers.parseLink`.
 
@@ -438,20 +455,22 @@ const Employee = Schema.Struct({
 
 const getEmployee = (id: number) =>
   Effect.gen(function*() {
-    const client = yield* HttpClient.HttpClient
-    const response = yield* client.get(`/employees/${id}`)
+    const client = HttpClient.withScope(yield* HttpClient.HttpClient)
+    const response = yield* client.get(`https://hris.acme.internal/employees/${id}`)
 
     // Branch on the status code, decoding each case differently.
     return yield* HttpClientResponse.matchStatus(response, {
       200: HttpClientResponse.schemaBodyJson(Employee),
       404: () => Effect.succeed(null), // not on the HRIS roster
-      orElse: (res) => Effect.fail(new HttpClientError.StatusCodeError({
-        request: res.request,
-        response: res,
-        description: "Unexpected HRIS response"
+      orElse: (res) => Effect.fail(new HttpClientError.HttpClientError({
+        reason: new HttpClientError.StatusCodeError({
+          request: res.request,
+          response: res,
+          description: "Unexpected HRIS response"
+        })
       }))
     })
-  })
+  }).pipe(Effect.scoped) // also release an ignored 404 body
 ```
 
 **Reach for it when** you need decoded, validated data or status-aware branching from a response.
@@ -460,9 +479,7 @@ const getEmployee = (id: number) =>
 
 `effect/http/HttpClientError` — unstable
 
-Tagged error family on the client's error channel. Each carries the request (and often the response) for context:
-
-Key APIs: TransportError, EncodeError, InvalidUrlError, StatusCodeError, DecodeError, EmptyBodyError
+Catch the outer `HttpClientError`, then branch on `reason._tag`. Each reason carries the request; response-side reasons also carry the response. A separate `SchemaError` from decoding is not caught by this branch.
 
 ```ts
 import { Effect } from "effect"
@@ -478,13 +495,13 @@ const safe = Effect.gen(function*() {
   Effect.catchTag("HttpClientError", (e) =>
     e.reason._tag === "StatusCodeError"
       ? Effect.logWarning(`HRIS HTTP ${e.reason.response.status}`)
-      : Effect.logError("HRIS unreachable", e))
+      : Effect.logError(`HRIS request failed: ${e.reason._tag}`))
 )
 ```
 
 `HttpClient.retryTransient` covers transport/timeouts plus statuses 408, 429, 500, 502, 503, and 504 — these are rarely caught by hand solely to implement retry.
 
-An `HttpClientError` is safe to log: its message and `toJSON` (and inspection) show the request as its method and redacted URL and the response as its status, never request headers, query values, or bodies. The full `request` and `response` remain available as properties, so do not serialize those yourself into logs or client-facing errors.
+Prefer logging the reason tag and status. `HttpClientError` formats the request as a method and redacted URL and the response as a status, not a dump of their headers or bodies. That is **not** blanket sanitization: unlisted query fields, descriptions and nested causes can contain application data. The original `request` and `response` are still accessible; don't serialize them into logs or client-facing errors.
 
 The URL is redacted with the union of the [`UrlParams.CurrentRedactedNames`](./http-server#url-credentials-and-query-redaction) in effect where the request executed, where the error was created, and where it is rendered. Names provided around a call therefore still apply when the error is logged later by an unrelated fiber, such as a span exporter or a top-level error reporter, and a body-decoding error created from the response carries them too; a fiber with a shorter list can add redaction but never remove it.
 
@@ -494,9 +511,9 @@ Keep them distinct all the way to the wrapper error; each one calls for a differ
 
 | Class | Appears as | What it means | Policy |
 | --- | --- | --- | --- |
-| Transport | `HttpClientError` with `reason._tag` `"TransportError"` (also `"InvalidUrlError"`, `"EncodeError"` before anything is sent) | no usable response: DNS, connect, reset, abort | retry if the request is replay-safe; otherwise surface "outcome unknown" |
-| Status | `reason._tag === "StatusCodeError"` — only when a `filterStatus*` decorator is applied | the peer answered, and said no | branch on `reason.response.status`; most `4xx` are permanent, `408`/`429`/`5xx` may be transient |
-| Decode | `reason._tag` `"DecodeError"` / `"EmptyBodyError"` (the body could not be read or parsed), or a separate `SchemaError` (it parsed but has the wrong shape) | contract drift or a wrong assumption | never retry; alert, and keep the issue path out of user-facing text |
+| Request / transport | `HttpClientError` with `reason._tag` `"InvalidUrlError"`, `"EncodeError"` or `"TransportError"` | invalid request, DNS/connect failure, reset or timeout; fiber interruption itself is not a typed error | fix bad input; retry transient failures only for replay-safe requests, otherwise surface “outcome unknown” |
+| Status | `reason._tag === "StatusCodeError"`, e.g. from `filterStatusOk` or a refused `response.upgrade` | a response arrived but did not satisfy the caller's policy | branch on `reason.response.status`; distinguish a permanent `404` from a temporary `503` |
+| Decode | `reason._tag` `"DecodeError"` / `"EmptyBodyError"`, or a separate `SchemaError` | body read failed, missing body, bad JSON or wrong shape | distinguish a cut-off transfer from contract drift; retrying won't fix a schema mismatch |
 
 **Check the status before decoding the success schema.** Without `filterStatusOk`, a `404` whose body is `{ "error": "not found" }` is fed to `schemaBodyJson(Employee)` and reported as a *schema* failure — the one class that looks like your bug instead of the peer's answer. Filter first (on the client, or with `HttpClientResponse.filterStatusOk` per response), or branch with `matchStatus` and give each status its own decoder. When you do read an error body, bound it and decode it with its own schema; never echo an upstream error payload to your caller.
 

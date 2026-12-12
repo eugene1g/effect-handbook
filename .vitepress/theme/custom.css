@@ -17,7 +17,6 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin-right: 12px;
   color: var(--vp-c-text-2);
   font-size: 13px;
   font-weight: 500;
@@ -35,6 +34,61 @@
 
 .version-switcher__select:hover {
   border-color: var(--vp-c-brand-1);
+}
+
+/* The edition picker shares the row with VitePress's navigation. */
+@media (max-width: 479px) {
+  .VPNavBar .container > .title {
+    flex-shrink: 1;
+    white-space: normal;
+    line-height: 1.2;
+  }
+
+  .VPNavBarTitle a.title {
+    font-size: 15px;
+  }
+
+  .version-switcher__select {
+    min-height: 32px;
+    padding-inline: 4px;
+  }
+
+  .version-switcher__label {
+    display: none;
+  }
+}
+
+@media (768px <= width < 1280px) {
+  .VPNav .VPNavBarMenu,
+  .VPNav .VPNavBarExtra {
+    display: none;
+  }
+
+  .VPNav .VPNavBarHamburger {
+    display: flex;
+  }
+
+  .VPNav .VPNavScreen {
+    display: block;
+  }
+}
+
+@media (min-width: 1280px) {
+  .version-switcher {
+    margin-left: 16px;
+  }
+}
+
+@media (1280px <= width < 1440px) {
+  .VPNav .VPNavBarSearchButton .keys,
+  .version-switcher__label {
+    display: none;
+  }
+
+  .VPNav .VPNavBarMenuLink,
+  .VPNav .VPNavBarMenuGroup > .button {
+    padding-inline: 8px;
+  }
 }
 
 .version-banner {

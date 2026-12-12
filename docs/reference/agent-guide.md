@@ -1,6 +1,6 @@
 # Using the Handbook from an Agent
 
-This page is the reading protocol for coding agents and the tools that drive them. It says which generated artifact to fetch for which task, how to stay in Markdown instead of HTML, what the structured catalogs mean, how to cite a section, and what to do when the handbook does not answer. Humans are welcome too, but every rule below is written so an agent can follow it without judgment calls.
+Check the project's installed `effect` version. Open that edition's `llms.txt` for a task or `effect-4-modules.md` for a known module. Follow the link to the relevant Markdown section, then check its imports, requirements and failure channel before adapting an example.
 
 ## The one rule: fetch Markdown, never HTML
 
@@ -8,10 +8,10 @@ Every page of this site exists twice at the same path: the rendered HTML route a
 
 Always request the twin:
 
-- It is one third the size of the rendered HTML and contains nothing but the page.
+- It omits the navigation, styling and client scripts.
 - Its headings carry the same anchors as the HTML, so `/data/schema.md#schemaissue` and `/data/schema#schemaissue` name the same section.
 - Every internal link inside a twin already points at another twin, so following links never lands you on HTML.
-- The first line is an HTML comment naming the page, the audited Effect release, and the three agent entry points (`llms.txt`, the module index, and this guide). Treat it as provenance; nothing else is injected.
+- The first line is an HTML comment naming the page, the audited Effect release, and the three agent entry points (`llms.txt`, the module index, and this guide).
 
 The HTML pages advertise the same thing for crawlers: each one carries `<link rel="alternate" type="text/markdown">` to its twin and `<link rel="describedby">` to `llms.txt`, and `robots.txt` repeats the entry points. If you are reading HTML, you have taken a wrong turn — append `.md` and fetch again.
 
@@ -19,14 +19,14 @@ Long twins (eight or more top-level sections) open with a generated **Contents**
 
 ## Match the edition to the installed Effect version
 
-The handbook is published as **editions**, one per Effect `major.minor`, each audited against one exact release. The site root always serves the newest edition; every edition, including the newest, is also served under its own path — `/4.0/`, `/4.1/`, `/5.0/` — with the same relative layout, so `/4.0/data/schema.md` and `/5.0/data/schema.md` are the same page for different Effect versions.
+Each edition covers one Effect `major.minor` and names the exact patch audited. The root serves the newest edition. A path such as `/4.1/data/schema.md` keeps a lookup in the 4.1 edition even when a new minor ships.
 
 Before reading anything else:
 
 1. Read the installed version from `node_modules/effect/package.json`.
 2. Take its `major.minor` and fetch that edition's `llms.txt`, for example `/4.0/llms.txt` for `effect@4.0.3`.
 3. If that path is missing, fetch `/versions.json` at the site root. It lists every published edition with its `effectVersion`, audit date, status (`latest` or `frozen`), and the URLs of its `llms.txt`, module index, and catalog. Use the highest listed edition below yours **within the same major**; editions of different majors describe different libraries and are never interchangeable.
-4. State the edition and audited release you used when you answer.
+4. Compare the audited patch with the installed one. If they differ, check the exact exports and signatures locally, especially for experimental APIs. If there is no compatible edition, use the installed source directly. State which version supports the answer.
 5. Upgrading, or reading code written against an older pin? Read the [Release History](release-history) entries above that version: each one lists what changed in Effect and links the section that now owns it.
 
 Every edition's `llms.txt` opens with its own edition and release and has an **Editions** section linking to the others, so you can correct course from any entry point. A frozen edition is rebuilt from its git tag, never edited, so what you read there will not change under you; the HTML pages of a frozen edition show a banner pointing at the newest handbook, but the Markdown twins do not.
@@ -37,12 +37,12 @@ Start at `llms.txt`. It is a few thousand words, lists every page and bundle wit
 
 | Task | Fetch | Why |
 | --- | --- | --- |
-| Get oriented, or plan work that spans several areas | `effect-4-essentials.md` | Every concise page and section in about a sixth of the full handbook: purpose, stability, and when to reach for it, each linking to the full section. Read it first, then fetch only the sections you need. |
+| Get oriented, or plan work that spans several areas | `effect-4-essentials.md` | Brief descriptions of concise pages and sections with links to the full text. |
 | "Which primitive do I use for X?" | `llms.txt` → the **Intent and primitive map**, then the linked section | One hop to the canonical paragraph, with alternatives listed next to it. |
 | Decide between two or three similar tools | [Choosing Effect Primitives](./choosing-effect-primitives) | Contrastive tables by error channel, lifetime, backpressure, durability, and distribution. |
 | Look up one module by name | `effect-4-modules.md` (or `.json`) | Alphabetical and per-area list of every module section with import path, stability badge, and twin anchor. |
 | Work inside one subsystem for a while | The matching domain bundle `effect-4-{core,web,concurrency,distributed,ai}.md` | All pages that subsystem needs, pre-concatenated, with cross-links already rewritten to twins. |
-| Review or generate code across the whole library | `effect-4-handbook.md` (identical to `llms-full.txt`) | Every concise page in full, in reading order, plus compact deep-dive summaries. Large (about 300K tokens); use it only when the task genuinely needs every rule at once — otherwise start from the essentials. |
+| Review or generate code across the whole library | `effect-4-handbook.md` (identical to `llms-full.txt`) | Every concise page in full, in reading order, plus compact deep-dive summaries. |
 | Program against the handbook (tooling, RAG, evaluation) | `effect-4-catalog.json`, `effect-4-examples.json`, `effect-4-modules.json` | Stable ids, task aliases, selection boundaries, and every example's disposition and hash. |
 | Diagnose a compiler error or runtime symptom | [Troubleshooting](../troubleshooting/troubleshooting-and-anti-patterns); for code to search for, [Generated-Code Anti-Patterns](../troubleshooting/anti-patterns) | Symptom → cause → fix tables, searchable by the exact diagnostic text. |
 | Produce a complete program | A page under `recipes/` | Each recipe is a single runnable file that the harness executes with asserted output. |
@@ -57,18 +57,18 @@ Budget roughly 1.3 tokens per word for prose pages and more for code-heavy pages
 | Field | Meaning |
 | --- | --- |
 | `id` | Stable identifier such as `effect.program` or `ai.mcp-approval`. Cite it in tooling; it does not change when prose moves. |
-| `kind` | `decision` (choose between alternatives), `module` (one module's main job), or `recipe` (a complete program). |
-| `domain` | The bundle family the entry belongs to; `domains` at the top of the file spells each one out. |
-| `symbols`, `imports` | The exact exported names and the subpath to import them from. Root modules are also re-exported from the `"effect"` barrel. |
-| `stability` | `stable`, `unstable`, or `experimental` — the module's `@stability` contract at the audited release. |
+| `kind` | `decision`: a choice among alternatives. For modules use the module index; for runnable examples use `snippets`. |
+| `domain` | Topic listed in `domains`. Several topics can share one bundle. |
+| `symbols`, `imports` | Use each group in `imports`, not just `importPath`. For `Effect.map`, import `Effect` and access its `map` member. A `typeOnly: true` group names types, such as `SchemaAST.ParseOptions`, with no runtime value. |
+| `stability` | `stable`, `unstable` or `experimental`; `mixed` spans contracts and `satellite` indicates a companion package. Check the individual export's `@stability`. |
 | `tasks` | Natural-language aliases for the intent. Match the user's words against these before matching symbol names. |
 | `summary`, `chooseWhen`, `avoidWhen`, `alternatives` | The selection boundary, with `alternatives` naming other capability ids to compare against. |
 | `errorChannel`, `requirements`, `lifetime`, `platform` | What lands in `E`, what `R` demands, how the value is scoped or cancelled, and whether it is portable or host-specific. |
 | `since` | `availableBy` records the audited release in which the capability is known to exist. It does not claim the historical introduction release. |
-| `page`, `anchor` | The canonical section. Fetch `page` with `.md` and jump to `#anchor`. |
+| `page`, `anchor` | Resolve `page` relative to the edition root. It already ends in `.md`. Find the heading identified by `anchor` within it. |
 | `snippetIds` | Ids into the top-level `snippets` array of runnable examples; empty means the entry points only at its reference section. |
 
-The `handbook` object at the top of every JSON artifact records the Effect version, tag, commit, and audit date the data was generated against. Check it before trusting cached copies.
+For example, **two readers show the previous account's ticket**. Look up `ui.shared-state` for what resets when the service changes and `ui.remote-data` for what identifies a cached read. Follow `ui-rpc-account-cache` from `snippetIds` to `snippets`. Its `source` starts with `docs/`; remove that prefix to fetch the [worked example](../deep-dives/effect-ui-shared-state-and-remote-data#two-readers-one-rpc-per-account) from the edition root. The assertion checks the new account's data and the number of calls. An assertion about calls alone could pass while both readers showed the wrong record.
 
 ## Reading the example inventory
 
@@ -80,7 +80,7 @@ The `handbook` object at the top of every JSON artifact records the Effect versi
 
 The rendered site and offline handbook show this source form above each TypeScript fence alongside its independent validation contract:
 
-- `compile` — must pass isolated strict TypeScript and strict Effect diagnostics; ambient declarations can still stand in for application values.
+- `compile` — must pass isolated strict TypeScript and strict Effect diagnostics. The harness also tries to execute these fences, but declared placeholders, host dependencies or blocked network calls can prevent execution. A successful run may only define a function. Look for `run` when the outcome matters.
 - `contextual` — the exact fence passes the same checks inside one named tracked fixture (`fixture`), which supplies surrounding declarations the fence refers to. Expect to add those declarations yourself.
 - `run` — compiled and executed by the harness with an asserted result (`runtimeCheckId`). Recipes are `run` examples.
 - `pseudocode` — visibly labelled architectural sketches; never paste them as code.
@@ -90,18 +90,18 @@ The inventory declares the checks each example must pass; it does not embed pass
 
 ## Citing and quoting
 
-Cite a section as its Markdown twin URL plus anchor, for example `/foundations/core-runtime-execution.md#effect`. Anchors are derived from the heading text — lower-case, with runs of non-alphanumeric characters replaced by a single hyphen — and a heading that repeats on one page gets a `-1`, `-2` suffix in document order. The module index and the catalog already contain the correct anchors, so copy from them rather than slugifying by hand.
+Cite a section as its edition's Markdown URL plus anchor, for example `/4.1/foundations/core-runtime-execution.md#effect`. Copy the anchor from the module index or catalog. A URL fragment identifies a heading; it does not limit the HTTP response to that section.
 
 When quoting a code fence, quote the whole fence. The examples are validated as units; a trimmed fragment may drop the import or the type annotation that made it compile.
 
-State the audited release when a claim could change between versions. Read the exact release and audit date from the header line of the fetched twin or from `handbookRelease` inside the JSON artifacts; do not infer a patch version from the edition URL.
+State the audited release when a claim could change between versions. Read it from the twin's header or the catalog's `handbook.effectVersion` and `handbook.auditedAt` fields.
 
 ## When the handbook is not enough
 
-The handbook covers the public surface of `effect` and the `@effect/*` packages at one audited release, with one representative example per module rather than a complete API reference. When it does not answer:
+The handbook groups related APIs and gives representative examples. When a detail is missing:
 
 1. **The installed package is the ground truth.** `node_modules/effect/AGENTS.md` carries the maintainers' coding conventions and `node_modules/effect/ai-docs/src` their topic-organized examples; both match the version actually installed. Prefer them over any copy of the documentation that may describe a different version, this one included.
-2. **Read the declaration files.** Every public module is a single `.d.ts` under `node_modules/effect/dist/` (or the package's `dist/`), with JSDoc that includes the `@stability` tag and usually an example. For `@effect/*` packages the same applies under their own `dist/`.
+2. **Check the export map and declarations.** Resolve the public path in the package's `package.json` and follow re-exports in `dist/`. For a default, cancellation rule or ordering guarantee, read the implementation or run a small test against the installed package.
 3. **Check stability before relying on it.** `unstable` APIs may gain features in a patch release and break in a minor release; `experimental` ones may break in a patch release. The badges on this site were derived from the audited source, not from the import path, since Effect 4 has no `unstable/` path segment.
 4. **Report drift.** If the installed source contradicts the handbook, the handbook is wrong or stale. The twin header tells you the release it was audited against.
 
@@ -114,13 +114,13 @@ Paste this block into the project's `AGENTS.md`, `CLAUDE.md`, or equivalent and 
 
 Use the Effect 4 Handbook at https://HOST/ for Effect questions. Rules:
 
-1. Fetch Markdown, never HTML: append `.md` to any page path (`/` is `/index.md`).
+1. Fetch Markdown, never HTML. Use `/data/schema.md` for `/data/schema` and `index.md` for a path ending in `/`.
 2. Use the edition for the installed version: read `node_modules/effect/package.json`, take `major.minor`, and prefix every path with it (`https://HOST/4.0/llms.txt` for effect 4.0.x). https://HOST/versions.json lists the published editions; never use an edition from a different major.
 3. Start at that edition's `llms.txt`. Use its "Intent and primitive map" to find the exact section; use its `effect-4-modules.md` when you already know the module name. Take page URLs from those lists — never guess a path.
-4. For breadth, read `effect-4-essentials.md` (every page and section in brief, each linked to the full text); otherwise fetch one page or one domain bundle (`effect-4-core.md`, `-web`, `-concurrency`, `-distributed`, `-ai`). Fetch the full `effect-4-handbook.md` only when the task needs every rule at once.
+4. For breadth, read `effect-4-essentials.md` (a linked outline of the concise pages); otherwise fetch one page or one domain bundle (`effect-4-core.md`, `-web`, `-concurrency`, `-distributed`, `-ai`). The aggregate `effect-4-handbook.md` summarizes deep dives. Fetch a deep dive's own Markdown for its examples.
 5. Before writing code, check the "Effect 3 names that do not exist in Effect 4" list at the top of `llms.txt` (for example `Effect.catchAll` is `Effect.catch`, `Layer.scoped` is `Layer.effect`, and there is no `@effect/platform`).
 6. Prefer `sourceForm: "self-contained"` examples from the edition's `effect-4-examples.json` when you need complete source, and `run` recipes when you need asserted behavior. `compile` alone does not mean runnable; supply application values for fragments. Treat pseudocode as sketches and invalid examples as counter-examples.
-7. The installed `effect` package (`node_modules/effect/AGENTS.md`, `ai-docs/src`, and the `.d.ts` files) wins over the handbook when they disagree.
+7. For code, follow the catalog's `imports` groups. Check names and signatures against the installed package when the patch differs. The installed package wins on discrepancies.
 8. Cite sections as `<edition>/<twin path>#<anchor>` and name the audited release from the twin's first line.
 ```
 

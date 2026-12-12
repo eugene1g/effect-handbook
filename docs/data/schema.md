@@ -1,6 +1,6 @@
 # Schema
 
-Effect v4 rebuilt Schema around a single `Codec` abstraction: a two-way, validating, possibly-effectful bridge between two TypeScript types. `Type` is the decoded, in-memory value; `Encoded` is the wire/storage shape. `decode` goes Encoded → Type (with validation); `encode` goes Type → Encoded. `Schema.String` is the degenerate case (both sides `string`); `Schema.FiniteFromString` (`Encoded = string`, `Type = number`) is the usual numeric boundary. Satellite modules — `SchemaParser`, `SchemaIssue`, `SchemaGetter`, `SchemaTransformation`, `SchemaRepresentation` — are the implementation; `Schema` is the interface.
+The query string says `limit=25`. The application needs a number between 1 and 100. The next request needs text again. A **codec** describes both directions: decode from the external `Encoded` shape to the in-memory `Type`, and encode from `Type` back to `Encoded`. Both directions validate and can fail. Neither a type annotation nor a cast runs the codec.
 
 **This page covers the everyday codec work** (sections 1–9 below). [Schema in Depth](schema-in-depth) continues with annotations, serialization, recursion, parse options, optional fields, and effectful schemas; [Schema Tooling & Internals](schema-tooling) covers the AST, compilers, issues, JSON Schema, and `TestSchema`.
 
@@ -16,51 +16,54 @@ The core module: declare data shape and validation; get back a value that is sim
 
 **Mental model.** A schema is a `Codec<Type, Encoded, RD, RE>`: decodes `Encoded` into `Type`, encodes `Type` into `Encoded`, decoding may require services `RD`, encoding may require services `RE`. Use `typeof Employee.Type` and `typeof Employee.Encoded` rather than reading the full `Schema.Struct<...>` type. `Schema.revealCodec(schema)` exposes the four inferred codec parameters of a precise schema; it cannot recover information already erased by widening to `Schema.Schema<T>`. Retain the precise type or an explicit `Codec<T, E, RD, RE>` annotation.
 
-**Prerequisites and naming.** Schema assumes `strict: true`. **Turn on `exactOptionalPropertyTypes` too**, because `Schema.optionalKey(S)` means "absent, or present as an `S`": with the flag off TypeScript accepts `{ key: undefined }` and the decoder then rejects it at runtime. Library names follow one rule worth copying for your own codecs: a bare name (`Schema.Date`, `Schema.Trimmed`) only validates, so `Encoded` equals `Type`; `TFromE` (`DateFromString`) or a verb (`Trim`) transforms. In generic code, extract types with `Schema.Schema.Type<S>`, `Schema.Codec.Encoded<S>`, `Schema.Codec.DecodingServices<S>`, and `Schema.Codec.EncodingServices<S>`.
+**Prerequisites and naming.** Use `strict: true` and `exactOptionalPropertyTypes: true`. Without the second flag, TypeScript accepts `{ key: undefined }` for `Schema.optionalKey(Schema.String)` but the decoder rejects it. Compare `Schema.Date` (validates a `Date`) with `Schema.DateFromString` (converts text), or `Schema.Trimmed` (rejects surrounding spaces) with `Schema.Trim` (removes them). In generic code, extract types with `Schema.Schema.Type<S>`, `Schema.Codec.Encoded<S>`, `Schema.Codec.DecodingServices<S>`, and `Schema.Codec.EncodingServices<S>`.
 
-> **Numeric boundary warning:** `Schema.Number` intentionally accepts `NaN`, `Infinity`, and `-Infinity` (their JSON encoding uses strings). `Schema.NumberFromString` can decode them too. `NumberFromString` and `FiniteFromString` encode negative zero as `"-0"`, so the sign survives a round trip. For money, percentages, coordinates, scores, and most domain quantities, use `Schema.Finite` / `Schema.FiniteFromString`; add `Schema.Int`, `Schema.Natural`, range checks, or brands when the domain is narrower. Use bare `Number` only when non-finite IEEE-754 values are genuinely part of the model.
+> **Check the spelling before conversion when it matters.** `Schema.NumberFromString` uses JavaScript `Number`: `""` and whitespace become `0`, `"0x10"` becomes `16`, and `"oops"` becomes `NaN`. `Schema.FiniteFromString` rejects the `NaN` and infinities, **not** the first two conversions. Both encode negative zero as `"-0"`. `Schema.Number` accepts non-finite numbers; its [canonical JSON codec](schema-in-depth#2-serialization-codecs) represents them with strings.
 
-`Schema.Natural` means a non-negative safe integer, including zero. `Schema.Date` accepts only valid `Date` instances (an `Invalid Date` fails); use `DateFromString` or `DateFromMillis` for ISO text or safe-integer epoch milliseconds, and both reject transformations that produce an invalid date. `Schema.Void` is for ignored return values: it accepts any present runtime value and decodes it to `undefined`; use `Schema.Undefined` when the boundary must contain literal `undefined`.
+`Schema.Int` means a safe integer; `Schema.Natural` means a non-negative safe integer, including zero. Use integer minor units or `Schema.BigDecimalFromString` for exact decimal money, not a floating-point `Finite`. `Schema.DateFromString` uses JavaScript date parsing and emits ISO text; it does **not** require ISO input. `DateFromMillis` accepts safe-integer epoch milliseconds within the valid date range. `Schema.Void` accepts any present value and decodes it to `undefined`; use `Schema.Undefined` to require literal `undefined`.
+
+**Reach for it when** input crosses a boundary and you need to validate it, convert it, or specify what goes back out.
 
 ### 1. Decoding and encoding — pick your result style
 
-Runners form a matrix: how failures surface × whether input is typed (`decode`) or `unknown` (`decodeUnknown`). For untrusted external input use `decodeUnknownSync` at a boundary or `decodeUnknownEffect` inside a program.
+Use `decodeUnknownEffect` for untrusted input in an Effect program. Pass the **decoded result**, not the original input, to application code. Create the decoder once and reuse it.
 
 ```ts
 import { Effect, Schema } from "effect"
 
-// The HRIS sends salaries as strings. Encoded = string, Type = number — a real codec.
-const SalaryFromString = Schema.FiniteFromString
+// Check the external spelling first, then the numeric range.
+const Limit = Schema.String.check(Schema.isPattern(/^[0-9]+$/)).pipe(
+  Schema.decodeTo(Schema.FiniteFromString.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: 100 })))
+)
+const decodeLimit = Schema.decodeUnknownEffect(Limit)
+const encodeLimit = Schema.encodeEffect(Limit)
 
-// At a trusted boundary: throw on bad input.
-console.log(Schema.decodeUnknownSync(SalaryFromString)("185000")) // 185000
-
-// Inside a program: failures land in the typed error channel as a SchemaError.
+const query = new URLSearchParams("limit=025")
 const program = Effect.gen(function*() {
-  const base = yield* Schema.decodeUnknownEffect(SalaryFromString)("185000")
-  // base: number
-  return base * 1.04 // a 4% merit bump
+  const limit = yield* decodeLimit(query.get("limit")) // 25; a missing key gives null and fails
+  const text = yield* encodeLimit(limit)              // "25", not the original spelling
+  return { limit, text }
 })
 
-// Encoding goes the other way: Type -> Encoded (number -> the wire string).
-Effect.runPromise(Schema.encodeUnknownEffect(SalaryFromString)(192400)).then(console.log)
-// "192400"
+console.log(await Effect.runPromise(program)) // { limit: 25, text: "25" }
 ```
 
-| You want | Use | On failure |
+| You want | Use | Result for schema `s` with decoded type `A` |
 | --- | --- | --- |
-| Boundary code that fails loudly | `decodeUnknownSync(s)(x)` | throws `SchemaError` |
-| Decode inside `Effect.gen` | `decodeUnknownEffect(s)(x)` | `Effect<A, SchemaError>` |
+| Boundary code that fails loudly | `decodeUnknownSync(s)(x)` | `A` or throws `SchemaError` |
+| Decode inside `Effect.gen` | `decodeUnknownEffect(s)(x)` | `Effect<A, SchemaError, RD>` |
 | Inspect an `Exit` | `decodeUnknownExit(s)(x)` | `Exit<A, SchemaError>` |
 | Only ask whether it parses | `decodeUnknownOption(s)(x)` | `Option<A>` |
-| A synchronous value without exceptions | `decodeUnknownResult(s)(x)` | `Result<A, SchemaError>` |
-| Promise interop | `decodeUnknownPromise(s)(x)` | rejects |
+| Branch on success or invalid input | `decodeUnknownResult(s)(x)` | `Result<A, SchemaError>` |
+| Promise interop | `decodeUnknownPromise(s)(x)` | `Promise<A>`; rejects on failure |
 
-> **Note:** Every runner has an `encode*` twin and a non-`Unknown` variant (`decodeSync`, etc.) for when the input type already matches `Encoded`.
+Every runner has an `encode*` twin. Drop `Unknown` to require `Encoded` as input to `decodeEffect` or `Type` as input to `encodeEffect`. This strengthens the **call site**, not the runtime checks: `encodeLimit(101)` still type-checks as a number and fails with `SchemaError`. `Schema.decode` and `Schema.encode` without a runner suffix build transformations; they do not run a schema.
+
+**Reuse the decoder, not the result of applying it.** Synchronous work can happen as soon as `decodeLimit(input)` is called. Use `Effect.suspend(() => decodeLimit(readInput()))` when each run must read and parse fresh input.
 
 **Choose the runner by who consumes the failure.**
 
-- **Effect runner** when typed composition, services, or interruption matter. It is the only runner for an [effectful schema](schema-in-depth#9-effectful-schemas-and-services): the `Sync`, `Option`, `Result`, `Exit`, and `Promise` runners accept only schemas whose `DecodingServices` / `EncodingServices` are `never` (a compile error otherwise). A service-free schema that still does *asynchronous* work is accepted by the types but not by the synchronous adapters: `decodeUnknownSync` and `decodeUnknownResult` throw a plain `Error` wrapping an `AsyncFiberError` defect instead of a `SchemaError`, and `decodeUnknownExit` returns a `Die`. Only `decodeUnknownPromise` tolerates async steps outside an Effect.
+- **Effect runner** when typed composition, services, or interruption matter. Only this family carries [required services](schema-in-depth#9-effectful-schemas-and-services) for the chosen direction. A service-free codec can still suspend: use `Effect` or `Promise` then. If parsing really suspends, `Sync`, `Option`, and `Result` throw a plain `Error` wrapping an `AsyncFiberError` defect; `Exit` returns a failure with a `Die` reason.
 - **`Result` / `Exit`** when pure code branches on the outcome. **`Option`** only when discarding the diagnostics is intended.
 - **Throwing `Sync`** only at an edge that already speaks exceptions (a script, a framework callback) and catches there.
 
@@ -80,8 +83,8 @@ For generic APIs that only consume one direction, accept `Schema.Decoder<T, RD>`
 import { Schema } from "effect"
 
 const schema = Schema.FiniteFromString
-type T = typeof schema.Type    // number  (a salary in memory)
-type E = typeof schema.Encoded // string  (the salary on the wire)
+type T = typeof schema.Type    // number
+type E = typeof schema.Encoded // string
 
 // Project a schema down to just the decoded side (Type == Encoded == number).
 const justType = Schema.toType(schema)
@@ -91,11 +94,16 @@ const justEncoded = Schema.toEncoded(schema)
 
 // Swap decode/encode directions: now decodes number -> string.
 const flipped = Schema.flip(schema)
+
+Schema.is(schema)("25")             // false: the guard checks Type, not Encoded
+Schema.is(schema)(25)               // true
+Schema.decodeUnknownSync(schema)("25") // 25
+Schema.decodeSync(flipped)(25)      // "25"
 ```
 
 **What the projections keep.** `toType` keeps the checks attached to the decoded side and drops the transformation plus any encoded-side checks; `toEncoded` does the opposite. Neither result needs services. For `Schema.FiniteFromString.check(Schema.isGreaterThan(0))`, the `toType` projection validates a value that is already a number and still enforces the range (use it to avoid decoding container elements twice), while the `toEncoded` projection accepts any string — `"-1"` included — because the range check lives on the decoded side.
 
-**Name both positions from day one**, even when they are identical: `type Employee = typeof Employee.Type` and `type EmployeeWire = typeof Employee.Encoded`. The second name lets a signature say "this has not crossed the boundary yet", and it removes the temptation to write a helper that takes the wire type and casts it to the domain type. When introducing Schema into existing code, start with structure plus `.check(...)` only; add brands, transformations, defaults, and classes once the boundary exists.
+`Type` and `Encoded` are **type-level** members, not runtime validators. Naming both positions (`type Employee = typeof Employee.Type`, `type EmployeeWire = typeof Employee.Encoded`) documents the direction, but aliases of identical shapes are interchangeable in TypeScript. Use [brands](#7-branded-schemas) when mixing them would be a bug.
 
 Official guide: [Schema Projections](https://effect.website/docs/v4/schema/projections).
 
@@ -134,7 +142,7 @@ const alice = Schema.decodeUnknownSync(Employee)({
 
 `optionalKey` and `optional` differ at runtime, not only in the type; the full input-state table, `null` handling, and `Option`-typed fields are in [Optional fields, null, and Option](schema-in-depth#6-optional-fields-null-and-option).
 
-**Deriving structs.** v4 has no `Schema.pick` / `omit` / `partial` / `required`. A struct is reshaped by passing a plain function over its `fields` record to `.mapFields(...)`, and the generic [`Struct`](data-structures#struct) module supplies those functions.
+**Deriving structs.** Reshape a struct by passing a function over its `fields` record to `.mapFields(...)`. The generic [`Struct`](data-structures#struct) module supplies those functions. `Schema.required` unwraps an `optional` field; it is not a whole-struct operation.
 
 ```ts
 import { Schema, Struct, Tuple } from "effect"
@@ -148,7 +156,10 @@ const Employee = Schema.Struct({
 
 const PublicEmployee = Employee.mapFields(Struct.omit(["baseSalary"]))
 const EmployeeRef = Employee.mapFields(Struct.pick(["id"]))
-const EmployeePatch = Employee.mapFields(Struct.map(Schema.optionalKey)) // PATCH body: every key may be absent
+// Pick the writable fields first: neither id nor salary belongs in this PATCH.
+const EmployeePatch = Employee.mapFields(Struct.pick(["name", "level"]))
+  .mapFields(Struct.map(Schema.optionalKey))
+const decodePatch = Schema.decodeUnknownEffect(EmployeePatch, { onExcessProperty: "error" })
 const LevelChange = Employee.mapFields(Struct.mapPick(["level"], Schema.optionalKey)) // only `level` optional
 const Audited = Employee.mapFields(Struct.assign({ updatedBy: Schema.String }))
 
@@ -179,11 +190,17 @@ const AuditedAction = Schema.Union([
 
 > **Warning:** `mapFields` **drops struct-level `.check(...)` filters**, because the old predicate may not type-check against the new shape. Re-attach the rule, or pass `{ unsafePreserveChecks: true }` as the second argument when the predicate provably still applies.
 
+`EmployeePatch` accepts `{}`. To forbid a no-op update, add `.check(Schema.isMinProperties(1))` to the final shape. Don't apply creation defaults to a patch: a missing `level` should leave the existing one alone. For fields **computed** from the decoded struct and omitted on encode, use `Schema.extendTo(fields, derivations)`; each derivation returns an `Option` indicating presence.
+
 `Schema.encodeKeys` leaves unmapped keys alone and fails at construction when two fields map to the same encoded name. `Schema.annotateKey({ ... })` attaches key-level metadata (`title`, `description`, `messageMissingKey`) that JSON Schema output and error messages use. A declared struct field may be **inherited** from the input's prototype and is copied to an own property of the output; check ownership before parsing if every field must be own. The exception is a field named after an `Object.prototype` member (`toString`, `constructor`, `valueOf`, `hasOwnProperty`, `__proto__`, …): it is read only as an own property, so `Schema.Struct({ toString: Schema.optionalKey(Schema.String) })` accepts `{}` instead of seeing the inherited function.
 
 ### 4. Unions, literals, records, tuples
 
-`Union([...])` normally evaluates viable members in order, but it first uses literal sentinel fields to discard contradicted candidates. The same pruning applies to nested unions by collecting sentinels common to their members, so an error tree may omit branches already contradicted by the observed discriminator. `Literals([...])` is the array form of a literal union; supports `.pick([...])` and `.transform([...])`. `Schema.StringForLiteralAutocomplete` is an alias for `Schema.String` that editors treat as a plain string for autocomplete purposes; pair it with `Union` and `Literals` to accept any string while still suggesting the known literals (`Union([StringForLiteralAutocomplete, Literals(["GET", "POST"])])`). `Record(key, value)` takes two positional schemas. `Tuple([...])` takes an element array. Every list-taking constructor — `Union`, `Tuple`, `TupleWithRest`, `StructWithRest`, `Literals`, `TemplateLiteral`, `TemplateLiteralParser`, and the `mapMembers` / `mapElements` callbacks — expects a **fixed-length tuple**: write it inline or `as const`. A widened array such as `Object.values(schemas)` or a `.map(...)` result still type-checks but is unsupported and loses positional typing. Refined key schemas in a `Record` select matching properties rather than rejecting the whole object. A `Schema.Enum(...)` or literal-union key declares every member as a **required** property. Record values cannot be `Schema.optionalKey(...)` or `Schema.optional(...)` — construction throws, because an index signature already lets keys be absent; use `Schema.UndefinedOr(value)` to allow `undefined` values.
+`Schema.Union([...])` returns the **first successful** member by default (`"anyOf"`). If `{ id }` precedes `{ id, name }`, an input with both keys can match the first branch and lose `name` under the default excess-key policy. Use a discriminator, or `Schema.Union(members, { mode: "oneOf" })` to require exactly one match. A `OneOf` issue means multiple branches matched. Literal discriminators can rule out candidates before parsing, including in nested unions, so failures need not mention every member.
+
+- `Literals([...])` builds a literal union and supports `.pick([...])` and `.transform([...])`. To accept arbitrary text while suggesting known values, use `Schema.Union([Schema.StringForLiteralAutocomplete, Schema.Literals(["GET", "POST"])])`.
+- `Record(key, value)` takes two schemas. A refined key selects properties; unmatched keys are stripped or rejected according to `onExcessProperty`. An enum or literal-union key makes **every** member required. Optional value schemas throw at construction; use `Schema.UndefinedOr(value)` for present keys whose values may be `undefined`.
+- `Tuple([...])` describes fixed positions. Use inline lists or `as const` for `Union`, `Tuple`, `TupleWithRest`, `StructWithRest`, `Literals`, `TemplateLiteral`, `TemplateLiteralParser`, and the `mapMembers` / `mapElements` results. Widened arrays from `Object.values` or `.map` can compile but lose positional typing.
 
 ```ts
 import { Schema } from "effect"
@@ -227,7 +244,9 @@ const describe = CompAction.match({ _tag: "Promotion", fromLevel: 4, toLevel: 5 
 
 `.match` also has a data-last form, `CompAction.match({ Raise: ..., Promotion: ..., Bonus: ... })`, which returns a reusable function; each handler receives its narrowed member and the result type is the union of the handlers' returns.
 
-`TaggedUnion` and a union augmented with `Schema.toTaggedUnion(tag)` also expose `.tag` (the property key used as discriminator, e.g. `"_tag"`) and `.discriminants` (an ordered tuple of their literal tag values). Duplicate or missing discriminants are rejected (at runtime) while building the augmented union; there is no compile-time uniqueness check, so generic member lists type-check. The same augmentation provides `.cases` (member schema per tag), `.guards`, `.isAnyOf([...tags])`, and `.matchOrElse(value, cases, orElse)`, which handles a subset of tags and hands every remaining member — typed as the residual union — to `orElse`. `isAnyOf` accepts only tags of the union, so a misspelled tag or a widened `string[]` is a type error, and it narrows the value in both branches from the key list's type. For a list known only at runtime, use a plain check such as `allowed.includes(action._tag)`: the false branch of `isAnyOf` would also exclude tags that the runtime list does not contain.
+Both `TaggedUnion` and `Schema.Union([...]).pipe(Schema.toTaggedUnion(tag))` expose `.tag` (the discriminator key), `.cases` (schema per tag), `.guards`, `.isAnyOf([...tags])`, and `.matchOrElse(value, cases, orElse)` (the fallback receives the residual union). **Only `toTaggedUnion` exposes `.discriminants`**, an ordered tuple of literal tag values. It rejects missing or duplicate discriminants at runtime. For the shorthand above, use `Object.keys(CompAction.cases)` to list the tags.
+
+Use `isAnyOf` with known literal tags, not a dynamic subset: it narrows **both** branches using the list's static element type. If the list might not contain every tag its type permits, use `allowed.includes(action._tag)` instead.
 
 **Tagged structs.** `Schema.tag("Raise")` is a literal field with a constructor default, and `Schema.TaggedStruct("Raise", fields)` is shorthand for a struct whose `_tag` is that field. **`make` fills the tag; decoding and encoding still require it on the wire.** When the external payload has no discriminator, `Schema.tagDefaultOmit` supplies it while decoding or constructing and strips it on encode.
 
@@ -283,7 +302,9 @@ const PayComponents = Schema.Record(Schema.Literals(["base", "bonus"]), Schema.F
 
 `StructWithRest` requires an object-shaped encoded base. Whole-object transformations (even with an empty rest list) are not supported: first complete the struct/rest schema, then apply wrappers such as `Schema.fromJsonString`. Transformations on individual fields remain supported. Object-shaped encoded types alone do not guarantee that every encoding is supported at runtime.
 
-Also available: `Schema.NonEmptyArray(item)` (infers `readonly [A, ...A[]]`), `Schema.ArrayEnsure(item)` (a single value or an array decodes to an array; a one-element array encodes back to the single value), `Schema.UniqueSymbol(sym)`, `Schema.Enum(TsEnum)` (exposes `.enums`; rejects non-finite numeric members), `Schema.JsonObject` (a string-keyed record of `Schema.Json` values — arrays and non-JSON leaves such as `Date` fail), and the primitives `BigInt`, `Symbol`, `ObjectKeyword`, `Any`, `Unknown`, `Never`, `Null`. Schema values keep their parts public — `.fields`, `.members`, `.elements`, `.rest`, `.literals`, `.key` / `.value`, `.schema` — so they can be recombined. `Schema.Literal(0)` and `Schema.Literal(-0)` each accept either signed zero and preserve the input's sign; add a transformation when a canonical sign matters.
+**Collections.** `Schema.NonEmptyArray(item)` infers `readonly [A, ...A[]]`. `Schema.UniqueArray(item)` applies `isUnique()` to the decoded array (Effect equality, not a custom `toEquivalence`). `Schema.ArrayEnsure(item)` tries a single item before an array, and encodes a singleton as the bare item. If `item` itself accepts arrays, an input array can become one nested item. `Schema.JsonObject` is a string-keyed record of `Schema.Json` values: arrays at the root and non-JSON leaves such as `{ at: new Date() }` fail.
+
+Also available: `Schema.UniqueSymbol(sym)`, `Schema.Enum(TsEnum)` (exposes `.enums`; rejects non-finite numeric members), and the primitives `BigInt`, `Symbol`, `ObjectKeyword`, `Any`, `Unknown`, `Never`, `Null`. Schema values keep their parts public — `.fields`, `.members`, `.elements`, `.rest`, `.literals`, `.key` / `.value`, `.schema` — so they can be recombined. `Schema.Literal(0)` and `Schema.Literal(-0)` each accept either signed zero and preserve the input's sign; add a transformation when a canonical sign matters.
 
 Official guide: [Basic Usage](https://effect.website/docs/v4/schema/basic-usage) (its "Transforming Keys" passage is stale: records accept transformed key schemas).
 
@@ -321,11 +342,11 @@ const RaiseRecommendation = Schema.Struct({
 | --- | --- |
 | String | `isMinLength(n)`, `isMaxLength(n)`, `isBetweenLength(min, max)`, `isMinCodePoints(n)`, `isMaxCodePoints(n)`, `isBetweenCodePoints(min, max)`, `isNonEmpty()`, `isPattern(regExp)`, `isStartingWith`, `isEndingWith`, `isIncluding`, `isTrimmed`, `isLowercased`, `isUppercased`, `isCapitalized`, `isUncapitalized`, `isUUID(version?)`, `isGUID`, `isULID`, `isBase64`, `isBase64Url`, `isAscii()` (ASCII characters only) |
 | Number | `isGreaterThan`, `isGreaterThanOrEqualTo`, `isLessThan`, `isLessThanOrEqualTo`, `isBetween({ minimum, maximum })`, `isInt`, `isInt32`, `isUint32`, `isFinite`, `isMultipleOf(n)` (throws for a zero or non-finite divisor) |
-| Array | the string length checks, plus `isUnique()` and `isUniqueKey()` (unique first elements in an array of `[key, value]` tuples) |
+| Array | `isNonEmpty()`, `isMinLength`, `isMaxLength`, `isBetweenLength`, `isUnique()` and `isUniqueKey()` (unique first elements in an array of `[key, value]` tuples) |
 | Map / Set, object | `isMinSize`, `isMaxSize`, `isBetweenSize`; `isMinProperties`, `isMaxProperties`, `isBetweenProperties`, `isPropertyNames(keySchema)` |
 | `Date`, `bigint`, `BigDecimal` | the comparison family with a suffix: `isBetweenDate`, `isGreaterThanBigInt`, `isLessThanOrEqualToBigDecimal`, ... |
 
-Prebuilt aliases cover the common combinations (`Schema.NonEmptyString`, `Schema.Int`, `Schema.Natural`, `Schema.Trimmed`). `Duration` has no dedicated family; write a `makeFilter` over `Duration` predicates.
+Prebuilt aliases include `Schema.NonEmptyString`, `Schema.Char` (one UTF-16 code unit), `Schema.Int`, `Schema.Natural`, and `Schema.Trimmed`. For numeric text, combine `Schema.String.check(Schema.isStringFinite())` with `Schema.decodeTo(Schema.FiniteFromString)`: the first checks decimal syntax, the second catches overflow such as `"1e999"`. `Duration` has no dedicated family; write a `makeFilter` over `Duration` predicates.
 
 `isMinLength`/`isMaxLength`/`isBetweenLength` count UTF-16 code units; `isMinCodePoints`/`isMaxCodePoints`/`isBetweenCodePoints` count Unicode code points instead. Neither counts grapheme clusters (user-perceived characters). JSON Schema measures code points: `isMinLength(n)` exports `minLength: Math.ceil(n / 2)`, while `isMaxLength(n)` exports `maxLength: n`; `isBetweenLength(min, max)` uses those respective bounds. These are sound approximations of the UTF-16 checks, not exact replacements when round-tripping through JSON Schema.
 
@@ -359,7 +380,7 @@ const CostCenterCode = Schema.String.check(CodeLength, isSlug)
 
 - **A check never trims, parses, or defaults** — that is a transformation ([section 6](#6-transformations-decodeto-getters)). A check that "fixes" its input cannot exist: the predicate's return value is a verdict, not a new value.
 - **A check is synchronous and service-free.** "Is this cost-center code still free?" is an effectful decode step whose requirement stays visible in the schema type ([`SchemaGetter.checkEffect`](schema-tooling#schemagetter)), never a lookup hidden inside a predicate.
-- **Bound attacker-reachable input in the schema itself** — string lengths, collection sizes, recursion depth — and test those bounds like any other rule.
+- **Limit request size before parsing.** A schema can reject a long string or a large array, but a check on an array runs after decoding its elements. It cannot replace a body-size limit or prevent work on deeply nested input.
 
 Official guide: [Filters](https://effect.website/docs/v4/schema/filters).
 
@@ -371,14 +392,14 @@ Transformations are written with `decodeTo(target, transformation)`, where the t
 import { Schema, SchemaGetter, SchemaTransformation } from "effect"
 
 // Pair of getters: explicit decode + encode directions. Share count <-> string.
-const SharesFromText = Schema.String.pipe(
-  Schema.decodeTo(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)), {
+const SharesFromText = Schema.String.check(Schema.isPattern(/^[0-9]+$/)).pipe(
+  Schema.decodeTo(Schema.Natural, {
     decode: SchemaGetter.transform((s) => Number(s)),
     encode: SchemaGetter.transform((n) => String(n))
   })
 )
 
-// A prebuilt two-way SchemaTransformation reads cleaner when one exists.
+// A reusable two-way transformation from a pair of total functions.
 // The HRIS encodes employment status as "active"/"terminated".
 const ActiveFromStatus = Schema.Literals(["active", "terminated"]).pipe(
   Schema.decodeTo(
@@ -399,13 +420,13 @@ For a transformation that can fail, use `SchemaGetter.transformEffect` and retur
 ```ts
 import { Effect, Number, Option, Schema, SchemaGetter, SchemaIssue } from "effect"
 
-// A share count must be a real non-negative integer; reject junk like "abc".
-const SharesFromStringStrict = Schema.String.pipe(
-  Schema.decodeTo(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)), {
-    decode: SchemaGetter.transformEffect((s) =>
+// A different policy: accept Number.parse spellings (including "1e3"), but not blanks.
+const SharesFromNumericText = Schema.String.pipe(
+  Schema.decodeTo(Schema.Natural, {
+    decode: SchemaGetter.transformEffect((s, options) =>
       // Number.parse returns Option<number>; turn None into a schema issue.
       Option.match(Number.parse(s), {
-        onNone: () => Effect.fail(new SchemaIssue.InvalidValue({ message: "not a share count" }, s)),
+        onNone: () => Effect.fail(new SchemaIssue.InvalidValue({ message: "not a share count" }, s, options)),
         onSome: (n) => Effect.succeed(n)
       })
     ),
@@ -478,41 +499,44 @@ Official guide: [Branded Types](https://effect.website/docs/v4/code-style/brande
 
 ### 8. Default values
 
-`withConstructorDefault` fills a field when building a value with `Schema.make`/`new`. `withDecodingDefault` / `withDecodingDefaultKey` fill a missing field during decoding. Defaults are `Effect`s and may be effectful (generated id, clock-derived timestamp).
+**Who may omit the field?** A constructor default lets application code leave it out of `schema.make(...)` or `new`. A decoding default lets the producer leave it out of the wire data. Neither implies the other, and neither makes the field optional in the resulting `Type`.
 
 ```ts
 import { Effect, Schema } from "effect"
 
 const GrantDefaults = Schema.Struct({
-  // Filled by the constructor when omitted (rating has only a decoding default, so make still requires it).
-  vestingMonths: Schema.Natural.pipe(
-    Schema.optionalKey,
-    Schema.withConstructorDefault(Effect.succeed(48))
-  ),
-  // Filled while decoding when the HRIS omits the rating.
+  vestingMonths: Schema.Natural.pipe(Schema.withConstructorDefault(Effect.succeed(48))),
   rating: Schema.String.pipe(Schema.withDecodingDefaultKey(Effect.succeed("meets")))
 })
 
-GrantDefaults.make({ rating: "meets" })                 // { vestingMonths: 48, rating: "meets" }
+// Constructor input: { vestingMonths?: number, rating: string }
+// Encoded:          { vestingMonths: number, rating?: string }
+// Type:             { vestingMonths: number, rating: string }
+GrantDefaults.make({ rating: "exceeds" })                    // { vestingMonths: 48, rating: "exceeds" }
 Schema.decodeUnknownSync(GrantDefaults)({ vestingMonths: 36 }) // { vestingMonths: 36, rating: "meets" }
+Schema.decodeUnknownOption(GrantDefaults)({ rating: "meets" }) // None: missing vestingMonths
 ```
 
 **Which side, and what triggers it.** Five helpers, two axes: is the default written in `Encoded` or `Type` terms, and does an explicit `undefined` count as "missing"?
 
-| Helper | Default is written as | Fires when | Explicit `undefined` |
-| --- | --- | --- | --- |
-| `withDecodingDefaultKey(effect)` | an `Encoded` value, then decoded | key is absent | rejected |
-| `withDecodingDefault(effect)` | an `Encoded` value, then decoded | key is absent or `undefined` | replaced by the default |
-| `withDecodingDefaultTypeKey(effect)` | a `Type` value | key is absent | rejected |
-| `withDecodingDefaultType(effect)` | a `Type` value | key is absent or `undefined` | replaced by the default |
-| `withConstructorDefault(effect)` | the constructor input | only `make` / `new` | not applicable — decoding never consults it |
+| Helper | Default is written as | When it applies to a field |
+| --- | --- | --- |
+| `withDecodingDefaultKey(effect)` | `Encoded`, then decoded | missing key only |
+| `withDecodingDefault(effect)` | `Encoded`, then decoded | missing key or encoded `undefined` |
+| `withDecodingDefaultTypeKey(effect)` | `Type`, checked without running the conversion | still missing after field decoding |
+| `withDecodingDefaultType(effect)` | `Type`, checked without running the conversion | missing key or `undefined` at the decoded step |
+| `withConstructorDefault(effect)` | constructor input | missing or `undefined` during construction only |
+
+**`Key` means presence matters.** For `Schema.String`, a present `undefined` fails with either `Key` helper. For `Schema.UndefinedOr(Schema.String)` it survives as `undefined` instead. With `Schema.OptionFromUndefinedOr(Schema.String)`, the timing matters: `withDecodingDefault` replaces an explicit `undefined` **before** decoding, whereas `withDecodingDefaultType` sees the resulting `Option.none()` and keeps it.
+
+`Schema.OptionFromOptionalKey(Schema.String)` already turns a missing key into a present `Option.none()`. Wrapping it in `withDecodingDefaultTypeKey` won't replace that `None`: the key is no longer missing at the decoded step.
 
 - **Prefer the `Type` variants once a field has a transformation**: the default for a `FiniteFromString` field is `1`, not `"1"`, and for a `DateTimeUtcFromString` field it can be `DateTime.now`, which reads the `Clock` and is therefore controllable with `TestClock`.
-- **A decoding default fires for absence only.** An explicit `false`, `0`, or `""` is a present value and survives; an explicit value that violates the field's checks fails instead of being replaced; `null` is not absence. This is exactly the bug that `value || fallback` after decoding introduces.
+- **A default is not recovery.** Present values such as `false`, `0`, `""`, and `null` go through the field's normal rules; a parse failure is still a failure. A default itself can fail validation too. Never implement this with `value || fallback`.
 - **`{ encodingStrategy }`** (all four decoding helpers) decides what encoding writes: `"passthrough"` (the default) emits the value; `"omit"` always drops the key, so a non-default value does not survive a round trip. `"omit"` suits constants — `Schema.tagDefaultOmit` is built from it.
 - **Constructor defaults never apply while decoding**, including inside `Schema.Class`: an `optionalKey` field with `withConstructorDefault(Effect.succeed([]))` decodes to an absent key and gets `[]` only through `new` / `make`. They also do not make the encoded key optional.
-- **A constructor default is re-evaluated on every `make` / `new`** (`Effect.sync(() => crypto.randomUUID())` yields fresh values), it **travels with the field** (`Schema.Struct({ id: Grant.fields.id })` inherits it), and an **outer default may be partial**: its type is the constructor *input*, so nested defaults complete it.
-- **An Effect-valued decoding default need not make decoding asynchronous.** An already-successful effect such as `Effect.succeed(value)` preserves synchronous decoding. This is not a promise that arbitrary Effects can run in a synchronous decoder: defaults needing asynchronous work or services still need an appropriate Effect runner and provided services.
+- **A constructor default runs when needed** at a field or tuple position, not at the root. `Effect.sync(() => crypto.randomUUID())` generates a fresh id; `Effect.succeed(crypto.randomUUID())` reuses one. The default travels with a reused field. An outer default may be partial: nested defaults complete it.
+- **Effects have different contracts here.** A decoding default may fail with `Schema.SchemaError` or require services. A constructor default may fail with `SchemaIssue.Issue` but cannot require services. `Effect.succeed` works synchronously; use `decodeUnknownEffect` for service-dependent or asynchronous decoding and `.makeEffect` for asynchronous construction.
 
 ```ts
 import { DateTime, Effect, Schema } from "effect"
@@ -543,13 +567,15 @@ const ReviewCycleSettings = Schema.Struct({
 ReviewCycleSettings.make({}) // { notifications: { channel: "email", digest: true } }
 ```
 
-**Test every default with three cases:** key omitted decodes to the default; an explicit falsy value is kept; an explicit invalid value still fails. A derived arbitrary cannot cover the first case — it generates `Type` values, never "key omitted" wire input — so keep these as named encoded fixtures.
+**Test the operation that owns the default.** Check omission, an explicit valid falsy value, and invalid input. For JavaScript callers also test a present `undefined` (not expressible in JSON). Encode a non-default value to check whether it survives. Generating decoded `Type` values alone does not exercise missing wire keys.
 
 Official guides: [Advanced Usage](https://effect.website/docs/v4/schema/advanced-usage) (decoding defaults and the missing / `undefined` / `null` tables), [Default Constructors](https://effect.website/docs/v4/schema/default-constructors) (nested, lazy, and class-level constructor defaults).
 
 ### 9. Classes and tagged errors
 
-`Schema.Class` produces a real class whose constructor validates its fields, with a derived schema attached. `TaggedClass` auto-adds a `_tag`. `Error` and `TaggedError` produce yieldable, schema-validated errors: `yield* new EmployeeNotFound({...})` works inside `Effect.gen`. `Schema.Opaque` types the decoded value as a nominal class rather than its structural shape. A class supports `Base.extend<Sub>("Sub")(extraFields)` for schema-validated subclassing; the `Self` generic is required just as it is on `Schema.Class` (omit it and the result is the `MissingSelfGeneric` error type), and the subclass inherits fields, checks, getters, and methods.
+`Schema.Class` produces a real class whose constructor validates its fields, with a derived schema attached. `TaggedClass` adds a `_tag`. `Error` and `TaggedError` produce yieldable, schema-validated errors: `yield* new EmployeeNotFound({...})` works inside `Effect.gen`. Use `Base.extend<Sub>("Sub")(extraFields)` for schema-validated subclassing, even when only adding methods (pass `{}`). It inherits fields, checks, getters, and methods. Both builders require the `Self` generic; plain `class Sub extends Base` is unsupported.
+
+**Runtime identity is not nominal typing.** TypeScript can still interchange two classes with the same public shape. To prevent that, supply a distinct second type argument such as `Schema.Class<Employee, Brand.Brand<"Employee">>("Employee")`. `Schema.Opaque<Self>()(struct)` changes the static type without constructing instances: decoded values are still plain records. A `readonly` field is a TypeScript restriction, not a runtime freeze.
 
 These class builders are distinct from validating an existing JavaScript `Error`: use `Schema.ErrorInstance(options?)` for that. Its JSON representation contains `message` plus optional `name` and `cause`; stack data is omitted unless `includeStack` is enabled, and `excludeCause` removes the cause. Persisted schema representations containing it need `SchemaRepresentation.ErrorInstanceReviver`; every built-in reviver lives in `SchemaRepresentation`, built from `SchemaRepresentation.makeReviverDeclaration`, `makeReviverFilter`, and `makeReviverFilterGroup`.
 
@@ -577,7 +603,7 @@ const lookup: Effect.Effect<never, EmployeeNotFound> =
 
 **What a class schema is.** A declaration wrapped around its field struct: decoding turns a plain object into an instance, encoding turns an instance back into a plain object (a plain object passed to `encode` fails with `Expected <identifier>`). So a class is a codec, not only a validated constructor.
 
-- **The identifier is load-bearing.** It is exposed as `Grant.identifier`, stored in the AST, used in diagnostics and as the JSON Schema `$defs` name, and it drives a runtime marker that still recognizes instances after a hot-module reload replaces the constructor. It must be explicit because the JavaScript class name is not available while `extends` is evaluated and may be minified. Keep it unique and stable.
+- **Keep the identifier unique and stable.** `Grant.identifier` appears in diagnostics and drives a runtime marker that recognizes instances after a hot-module reload. It also influences [JSON Schema references](schema-tooling#jsonschema): the encoded definition for a class named `Grant` is normally `GrantEncoded`.
 - **Instances compare structurally.** They extend `Data.Class`, so `Equal.equals(a, b)` is `true` for two separately decoded instances with equal fields while `a === b` is `false`. `Schema.toEquivalence(Grant)` compares only the *declared fields*, ignoring any undeclared runtime properties on the instance.
 - **`new` always builds a fresh instance; `Grant.make(existing)`, `makeOption`, and `makeEffect` return an existing instance unchanged.**
 - **The fields argument may be a whole `Schema.Struct(...).check(...)`**, so a cross-field rule is enforced by `new`, decoding, and encoding alike; a second argument carries annotations (`title`, `description`).
@@ -608,7 +634,7 @@ Equal.equals(decoded, new LevelBand({ min: 150_000, max: 210_000, level: 5 })) /
 // new LevelBand({ min: 2, max: 1, level: 5 }) throws: the inherited cross-field check runs
 ```
 
-**`Struct` or `Class`?** Default to `Struct` for boundary records. Choose `Class` for a validated constructor, methods or getters, nominal identity, or an integration that needs instances — not merely because the data is "domain data".
+**`Struct` or `Class`?** Default to `Struct` for boundary records. Choose `Class` for a validated constructor, methods or getters, or an integration that needs instances.
 
 | Before committing to a class, test | Why |
 | --- | --- |

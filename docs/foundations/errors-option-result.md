@@ -1,8 +1,8 @@
 # Errors, Option & Result
 
-Effect treats failure as a typed value, not an exception. `Option` models absence, `Result` models success-or-failure, `Filter` models keep-or-reject, and `Data` builds structured comparable errors. Together they turn the error channel into ordinary control flow.
+An employee lookup can return no row, fail to reach storage, or crash while decoding a row. A single `catch` that returns `undefined` makes all three look like “not found”. Decide what each caller needs to know before choosing the return type.
 
-`Option<A>`, `Result<A, E>`, and `Effect<A, E, R>`'s `E` channel are the same idea at increasing power levels. Learn to move between them fluently.
+Use `Option<A>` when absence needs no explanation, `Result<A, E>` for a pure check with a reason, and `Effect<A, E, R>` for work that can fail, suspend or require services. They compose: `Effect<Option<Employee>, StorageError>` keeps a successful search with no match distinct from a failed query. Defects and cancellation are not members of `E`.
 
 > **Official examples:** Effect's release-matched [`ai-docs` error-handling examples](https://github.com/Effect-TS/effect/tree/effect%404.2.1/ai-docs/src/01_effect/04_errors) cover tagged errors, `catchTag`/`catchTags`, and reason-based errors.
 
@@ -10,7 +10,7 @@ Effect treats failure as a typed value, not an exception. `Option` models absenc
 
 ![Diagram: an Exit is a Success or a Failure carrying a Cause; a Cause holds Fail, Die, and Interrupt reasons, and each is handled by different combinators](/diagrams/cause-classification.svg)
 
-_A failed `Exit` carries a `Cause` with one or more reasons. Only `Fail(E)` is in the typed error channel; defects and interruptions travel in the `Cause`, and `Effect.retry` does not retry a `Cause` that contains a defect._
+_A failed `Exit` carries a `Cause`. Only `Fail(E)` is in the typed error channel; defects and interruptions are separate reasons, and `Effect.retry` does not retry a cause containing a defect._
 
 ## Designing the error model
 
@@ -21,7 +21,7 @@ Decide what each unpleasant outcome *is* before writing a class for it. The chan
 | A correct negative answer that every caller treats as ordinary output | the success value `A` (a tagged `Data`/`Schema` value, an `Option`, or a `Result`) | "Would every caller branch on this identically as part of normal operation?" | an eligibility check answers `Ineligible { reason }`; a band lookup answers `Option.none()` |
 | A condition a valid caller can act on: recover, retry, translate, or compensate | a typed failure in `E` | "Does some caller need its own policy for this?" | `EmployeeNotFound`, `BandViolation`, `HrisUnavailable` |
 | A broken invariant or a bug | a defect (`Effect.die`, `Effect.orDie`, a throw inside `Effect.sync`) | "Could any caller do something sensible with it?" — no | a stored salary is negative although the schema forbids it |
-| The caller went away | interruption | never modeled by hand | timeout, race loser, shutdown |
+| Work is no longer needed | interruption | “Should this fiber stop?” | a request abort, a race loser, the operation interrupted by a timeout (the caller sees `TimeoutError`) |
 
 **Not everything unpleasant is a failure.** If a service's job is to decide eligibility, "not eligible" is the product's answer, so the workflow succeeds with that classification and `E` stays reserved for outcomes callers must handle differently (invalid input, storage failure). Putting a correct negative answer in `E` makes retry schedules and alerts treat a right answer as a fault. Classifying at the layer that owns the question is also what legitimately produces `E = never` further up.
 
@@ -42,7 +42,7 @@ Rules that fall out of the worksheet:
 - **Only a query that succeeded and returned nothing is "not found".** Timeouts, permission errors, pool exhaustion, malformed rows, and unknown driver errors must never become `EmployeeNotFound` or a 404, and a constraint violation is a specific conflict only after checking *which* constraint fired.
 - **Translate where knowledge is added:** foreign throwable → one stable adapter error (wrap the unknown once, at the adapter) → domain meaning → sanitized public representation. A layer that adds no knowledge passes the error through unrenamed. [Cancellable adapters](core-runtime-execution#8-cancellable-adapters-for-promises-and-callbacks) shows the adapter end of that chain, including dying on rejections the contract does not allow.
 - **Interruption is cancellation.** It is never a domain error, never a retry trigger, and not a fault to log by default.
-- **Public error values are an output surface.** A `Schema.TaggedError` declared on an HTTP endpoint or RPC encodes every field, so `cause: Schema.Defect()` publishes the wrapped error's `name` and `message` (stacks are omitted unless `includeStack: true`). Keep diagnostic causes on internal errors; give public errors stable tags plus safe identifiers, and never serialize a `Cause`, SQL text, a credential, or a `Redacted`.
+- **Public error values are an output surface.** `cause: Schema.Defect()` can publish an error's `name`, `message`, nested cause or non-Error data. Omitting stacks by default is not redaction. Keep diagnostic causes internal. Give HTTP and RPC errors stable tags and only the fields a client should see.
 
 The [failure deep dive](../deep-dives/failure-retry-fallback-and-interruption) follows one operation through these decisions, including retry, timeout, and fallback.
 
@@ -62,17 +62,17 @@ The `catch*` family handles failures while keeping recovery visible in the effec
 | `Effect.match` / `matchEffect` | Fold typed failure and success into one value; `E` becomes `never` (pure handlers) or the handlers' errors. |
 | `Effect.matchCause` / `matchCauseEffect` | The same fold, but `onFailure` receives the whole `Cause`, including defects and interruption. |
 | `Effect.result` / `Effect.option` / `Effect.exit` | Reify the outcome into a `Result`, an `Option` (the error value is discarded), or an `Exit` (the full `Cause`). |
-| `Effect.validate` / `Effect.partition` | Run every element and accumulate all failures instead of stopping at the first. |
+| `Effect.validate` / `Effect.partition` | Accumulate typed failures instead of stopping at the first one; neither collects defects. |
 | `Effect.tapError` / `tapErrorTag` / `tapCause` / `tapDefect` | Observe failures (log them) without handling them; the original failure is re-raised when the observer succeeds. |
 | `Effect.orElseSucceed` / `Effect.firstSuccessOf` | Replace **every** typed failure with a plain value computed from the error, or try alternatives in order. |
-| `Effect.ignore` / `Effect.ignoreCause` | Discard the success value and typed failures (`ignore`), or additionally defects and interruption (`ignoreCause`). |
-| `Effect.sandbox` | Move the whole `Cause<E>` into the error channel so ordinary `catch` sees every reason. |
+| `Effect.ignore` / `Effect.ignoreCause` | Discard the success value and typed failures (`ignore`), or any cause reaching the handler (`ignoreCause`). |
+| `Effect.sandbox` | Move a cause reaching the handler into `E` as a single `Cause<E>` value. |
 | `Effect.orDie` | Convert the typed failure into a defect and remove it from `E`. |
 | `Effect.fail` / `Effect.failSync` / `Effect.die` | Create a typed failure (eagerly, or lazily so the error is built only on the failing path) or a defect. |
 
-**Name each handler's intent.** Every `catch*` should be exactly one of four things: *recover* (supply a truthful value for the handled condition, not merely a way to empty `E`), *translate* (add meaning at an abstraction boundary with `mapError`), *compensate* (undo prior work, then re-fail), or *observe* (`tap*`, failure unchanged). A handler that does none of these is hiding a failure.
+**Name each handler's intent.** Use `catch*` to recover with a truthful answer, `mapError` to translate at a boundary, `tap*` to observe and an exit-aware finalizer to undo partial work. None of these should exist just to empty `E`. Normal recovery can be bypassed by external cancellation; see [Recovery and mixed causes](#recovery-and-mixed-causes).
 
-Define caught errors as **schema-backed tagged classes** — typed constructor, `_tag` for matching, and free serialization:
+Here a batch preview needs one decision per employee. Schema-backed tagged classes give it a checked constructor, `_tag` for matching and a codec. A skipped employee is **not** a successful proposal with a salary of zero.
 
 ```ts
 import { Effect, Schema } from "effect"
@@ -87,23 +87,27 @@ class BandViolation extends Schema.TaggedError<BandViolation>()("BandViolation",
   bandMax: Schema.Finite
 }) {}
 
-const lookupEmployee = Effect.fn("lookupEmployee")(function*(id: string) {
-  if (id === "") return yield* new EmployeeNotFound({ employeeId: id })
-  if (id === "over-band") {
-    return yield* new BandViolation({ employeeId: id, proposedSalary: 160_000, bandMax: 150_000 })
+const propose = Effect.fn("propose")(function*(employeeId: string, proposedSalary: number) {
+  if (employeeId === "missing") return yield* new EmployeeNotFound({ employeeId })
+  const bandMax = 150_000
+  if (proposedSalary > bandMax) {
+    return yield* new BandViolation({ employeeId, proposedSalary, bandMax })
   }
-  return { id, name: "Priya Sharma", level: "L4", baseSalary: 120_000 }
+  return { _tag: "Proposed" as const, employeeId, proposedSalary }
 })
 
-const safeComp = lookupEmployee("").pipe(
-  // Handle each tagged error by name; TypeScript narrows `e` per tag.
-  Effect.catchTags({
-    EmployeeNotFound: (e) => Effect.succeed({ id: e.employeeId, name: "unknown", level: "L1", baseSalary: 0 }),
-    BandViolation: (e) => Effect.logWarning(`salary ${e.proposedSalary} exceeds band max ${e.bandMax}`).pipe(
-      Effect.as({ id: e.employeeId, name: "?", level: "L1", baseSalary: e.bandMax })
-    )
-  })
-)
+const preview = (id: string, salary: number) =>
+  propose(id, salary).pipe(
+    Effect.catchTags({
+      EmployeeNotFound: (e) => Effect.succeed({ _tag: "Skipped" as const, employeeId: e.employeeId }),
+      BandViolation: (e) => Effect.succeed({ _tag: "Review" as const, employeeId: e.employeeId, limit: e.bandMax })
+    })
+  )
+
+const decisions = await Effect.runPromise(Effect.all([
+  preview("e-1", 130_000), preview("missing", 130_000), preview("e-2", 160_000)
+]))
+console.log(decisions.map((decision) => decision._tag)) // ["Proposed", "Skipped", "Review"]
 ```
 
 ### Selective recovery beyond one tag
@@ -148,7 +152,9 @@ const restarting = proposeRaise.pipe(
 )
 ```
 
-`catchTag`, `catchIf`, `catchFilter`, and `catchReason` take an optional trailing `orElse` handler for the failures that did **not** match, which empties `E` in one call. **Prefer the narrowest selector that expresses the policy**, because the remaining union in `E` is the record of what has not been decided yet. Compiling proves little here, since a broad `Effect.catch` compiles as well; to show that exactly the intended tag was removed, pin the post-recovery type with an annotation (`const skipped: Effect.Effect<string, HrisUnavailable> = ...`) next to the behavior test.
+`catchTag`, `catchIf` and `catchFilter` take an optional fallback for unmatched typed failures. The fallback on `catchReason` / `catchReasons` is narrower: it handles other reasons **of the selected parent tag**, not unrelated errors. Any handler can introduce its own failures.
+
+**Test both paths.** `const skipped: Effect.Effect<string, HrisUnavailable> = ...` rejects an extra error type, but it also accepts `E = never`. To catch an accidental catch-all, inject a `BandViolation` and expect a skip, then inject `HrisUnavailable` and check that the original failure escapes.
 
 ### Transforming the error channel
 
@@ -248,7 +254,7 @@ const employeeIds = ["e-1", "e-2", "e-3"]
 // Runs every check. Succeeds with Array<number>, or fails with NonEmptyArray<BandViolation>.
 const allOrEveryViolation = Effect.validate(employeeIds, checkRaise, { concurrency: 4 })
 
-// Runs every check and never fails: [approvedAmounts, violations].
+// No typed failures: [approvedAmounts, violations].
 const split = Effect.partition(employeeIds, checkRaise, { concurrency: 4 })
 
 // One Result per member, in the shape of the input.
@@ -257,9 +263,9 @@ const perMember = Effect.all(employeeIds.map(checkRaise), { mode: "result" })
 
 | Need | Use | Outcome |
 | --- | --- | --- |
-| Stop the batch at the first problem | `Effect.all` / `Effect.forEach` (default) | fails with the first `E`; when sequential, later elements never start |
-| Every problem at once, or else every value | `Effect.validate(items, f, { concurrency?, discard? })` | `Array<B>`, or fails with `NonEmptyArray<E>` (successes are dropped) |
-| Act on both sides | `Effect.partition(items, f, { concurrency? })` | never fails: `[passes: Array<B>, fails: Array<E>]` |
+| Stop the batch at the first problem | `Effect.all` / `Effect.forEach` (default) | sequentially, later elements never start; concurrently, siblings are interrupted and cleanup may add reasons |
+| Every problem at once, or else every value | `Effect.validate(items, f, { concurrency?, discard? })` | `Array<B>` (`void` with `discard: true`), or fails with `NonEmptyArray<E>` (successes are dropped) |
+| Act on both sides | `Effect.partition(items, f, { concurrency? })` | `E = never`: `[passes: Array<B>, fails: Array<E>]` |
 | Per-member outcome in the input's shape | `Effect.all(effects, { mode: "result" })` | a `Result` per member |
 
 A defect in any element still fails the whole call. **Accumulate as data rather than as several `Fail` reasons in one `Cause`**, because typed handlers inspect only the first `Fail` reason (see below).
@@ -279,16 +285,18 @@ const bandMidpoint = Effect.firstSuccessOf([fromHris, fromReplica, fromSnapshot]
 
 - **`Effect.orElseSucceed(() => value)` replaces every typed failure.** The function receives the error (`(error) => ...`), matching `Stream.orElseSucceed`, so the fallback can depend on it; a zero-argument function still works. If only "not found" should default, narrow with `catchTag` first and keep the rest typed.
 - **`Effect.firstSuccessOf(effects)`** tries different effects in order; an empty iterable is a defect. When the *same* effect should run under different provided services, use [`ExecutionPlan`](core-runtime-execution#executionplan) instead.
-- **`Effect.option` discards the error value**, so use it only when every typed failure of that effect genuinely means "absent"; otherwise use `Effect.result`. Both leave defects and interruption as fiber failures.
-- **`Effect.ignore` discards typed failures only** — a defect or interruption still fails the fiber. `Effect.ignoreCause` also discards defects and interruption and can therefore hide bugs; reserve it for best-effort cleanup. Both accept `{ log: true | severity | "Unhandled", message }` to log the `Cause` while ignoring it. `log: "Unhandled"` reads `References.UnhandledLogLevel` when the failure happens and logs nothing when that reference is `undefined`, so the application decides centrally how loudly swallowed failures are reported; the same option exists on the `Stream` and `Channel` variants.
+- **`Effect.option` discards every typed error.** Use it only when all mean “absent”. `Effect.catchNoSuchElement` instead returns `None` for `Cause.NoSuchElementError`, `Some` for success and leaves other errors typed. `Effect.result` keeps the error as data.
+- **`Effect.ignore` discards successes and typed failures.** `Effect.ignoreCause` can also hide defects. Both accept `{ log: true | severity | "Unhandled", message }`. `log: "Unhandled"` reads `References.UnhandledLogLevel` when the failure happens and logs nothing when that reference is `undefined`; the same option exists on the `Stream` and `Channel` variants.
 
 ### Recovery and mixed causes
 
 A [`Cause`](fibers-scopes-runtimes#cause) is a flat list of reasons and may hold a typed failure *and* a defect or interruption at once: a failing operation whose finalizer dies, a concurrent sibling whose cleanup dies while being interrupted, or a `race` in which every contender fails.
 
-**A defect wins over a typed failure.** When the runtime combines a typed failure with a defect — a finalizer that dies after the operation failed, or a sibling that dies — the typed failure is recorded as a defect too, so the cause reads `[Die(error), Die(defect)]`. And when a cause that still holds a `Fail` beside a `Die` reaches a typed recovery operator — `catch`, `catchTag(s)`, `catchIf`, `catchFilter`, `catchReason(s)`, `orElseSucceed`, `firstSuccessOf`, `match`, `matchEffect`, `result`, `option`, `ignore`, `orDie`, or `retry` — the operator does **not** recover: it converts every typed error to a defect, keeps the reason order and any interruptions, and propagates the cause. A crashing finalizer or dying sibling therefore cannot be swallowed by `catchTag`. Only `catchCause`, `catchDefect`, `Effect.exit`, and `Effect.sandbox` see such a cause as recoverable.
+**A defect wins over ordinary typed errors.** When a finalizer dies after a typed failure, the runtime records `[Die(error), Die(defect)]`. If a cause still containing `[Fail(error), Die(defect)]` reaches typed recovery (`catch`, `catchTag`, `result`, `match`, `retry`, etc.), recovery also promotes ordinary failures to defects and propagates the cause, preserving order and interrupts. `catchDefect` selects the first defect; use `catchCause` and `Effect.failCause(cause)` when other reasons must survive.
 
-**An interruption beside a typed failure does not block recovery.** With reasons `[Fail(e), Interrupt]`, the typed operators handle `e` and the handler's result becomes the whole outcome — the interruption is dropped, and `retry` retries. Typed recovery inspects only the **first** `Fail` reason, so `catchTag("B")` does not fire for `[Fail(A), Fail(B)]`, and `orDie` keeps only `Die(A)`. `mapError` is different from recovery: it maps **every** typed error in place and preserves defects, interruptions, and reason order. `tapError` and `tapCause` re-raise the original `Cause`, so they lose nothing.
+**Typed recovery selects the first `Fail`.** `catchTag("B")` does not fire for `[Fail(A), Fail(B)]`. With `[Fail(e), Interrupt]` and no pending cancellation, a handler for `e` replaces the entire cause, and `retry` can retry. By contrast `mapError` rewrites every `Fail` in place. `tapError` observes the first `Fail` even beside a `Die`; `tapCause` sees the whole cause. Both re-raise the original only if their observer succeeds.
+
+**A pending external interrupt is different.** `Effect.interrupt.pipe(Effect.exit)` captures a failure containing an interrupt reason. Interrupt a running, interruptible fiber instead and normal handlers such as `catchCause`, `tapCause`, `ignoreCause` and `exit` can be skipped. Use `onInterrupt` or `onExit` for cleanup, then `Fiber.await` from another fiber to inspect the outcome.
 
 ```ts
 import { Cause, Effect, Schema } from "effect"
@@ -362,12 +370,12 @@ const statusFor = Match.type<RaiseFailure>().pipe(
   })
 )
 
-// Plain data works too: `satisfies` rejects a missing or misspelled tag.
-const retryable = {
-  InvalidRaise: false,
-  EmployeeNotFound: false,
-  HrisUnavailable: true
-} as const satisfies Record<RaiseFailure["_tag"], boolean>
+// Plain data works for a tag-only policy; `satisfies` rejects missing or misspelled tags.
+const statusByTag = {
+  InvalidRaise: 422,
+  EmployeeNotFound: 404,
+  HrisUnavailable: 503
+} as const satisfies Record<RaiseFailure["_tag"], number>
 
 declare const approveRaise: Effect.Effect<number, RaiseFailure>
 
@@ -381,7 +389,7 @@ const response = approveRaise.pipe(
 ```
 
 - **Reserve `Match.orElse` for a deliberate fallback**, and say in a comment why new variants may land there.
-- **`Match.fn((...args) => selected)` builds a classifier that takes extra arguments** (a locale, a request id): `Match.tag` handlers receive the narrowed value followed by the original arguments. Finish it with `Match.exhaustive`; `Match.tagsExhaustive` is typed for matchers without extra arguments.
+- **`Match.fn((...args) => selected)` builds a classifier that takes extra arguments** (a locale, a request id). Both `Match.tag` and `Match.tagsExhaustive` handlers receive the narrowed value followed by the original arguments.
 - A `Schema.TaggedUnion` carries its own exhaustive `.match(value, cases)`; `.matchOrElse(value, cases, orElse)` is the partial form with a typed fallback (see [Schema unions](../data/schema#4-unions-literals-records-tuples)). `Data.taggedEnum` provides `$match` (below).
 - **Completeness is mechanical.** The compiler proves every tag has a row; it cannot prove a row is *right*. That needs domain review and a test per policy.
 
@@ -453,7 +461,7 @@ const headroom = Option.zipWith(band, currentSalary, (b, salary) => b.max - sala
 // gen: imperative style that stops at the first None.
 const headroomPercent = Option.gen(function*() {
   const b = yield* band
-  const salary = yield* currentSalary
+  const salary = yield* currentSalary.pipe(Option.filter((n) => n > 0))
   return ((b.max - salary) / salary) * 100
 })
 ```
@@ -501,7 +509,7 @@ Official guides: [Option](https://effect.website/docs/v4/data-types/option) (its
 
 `Result.succeed(a)` or `Result.fail(e)`. Synchronous, pure success-or-failure — `Effect`'s error channel without async or requirements.
 
-**Mental model.** `Effect` minus the runtime. Use `Result` for pure computations that can fail (validation, parsing); bridge into `Effect` with `Effect.result` to materialize an outcome.
+**Mental model.** `Result` already holds an answer; it is not an instruction to rerun a check. `Effect.fromResult` brings that answer into a workflow. In the opposite direction, `Effect.result` runs an Effect when evaluated and turns its success or typed failure into a `Result`.
 
 ```ts
 import { Effect, Result } from "effect"
@@ -514,6 +522,7 @@ const validateRaise = (
   proposedSalary: number,
   band: CompBand
 ): Result.Result<number, string> => {
+  if (!Number.isFinite(proposedSalary)) return Result.fail("proposed salary must be finite")
   if (proposedSalary < band.min)
     return Result.fail(`proposed salary ${proposedSalary} is below band minimum ${band.min}`)
   if (proposedSalary > band.max)
@@ -525,7 +534,7 @@ const validateRaise = (
 
 const band: CompBand = { min: 100_000, mid: 125_000, max: 150_000 }
 const approved = Result.getOrElse(validateRaise(120_000, 130_000, band), () => 120_000) // 130_000
-const rejected = Result.getOrElse(validateRaise(120_000, 160_000, band), () => 120_000) // 120_000 (capped)
+const rejected = Result.getOrElse(validateRaise(120_000, 160_000, band), () => 120_000) // keep current salary, not band max
 
 // Bridge the Effect error channel INTO a Result to inspect it without failing.
 const program = Effect.gen(function*() {
@@ -574,6 +583,7 @@ Climb only when the semantics change: absence → absence with a reason → a re
 | `Option` → `Result` | `Result.fromOption(option, () => reason)` | upgrades absence into a named failure |
 | `Result` → `Option` | `Result.getSuccess` / `Result.getFailure` | deliberately discards the other side |
 | `Option` → `Effect` | `Effect.fromOption(option, () => error)` | without the second argument, `None` fails with `Cause.NoSuchElementError` |
+| `Option<Effect<A, E, R>>` → `Effect<Option<A>, E, R>` | `Effect.transposeOption` | skip absent work; a present effect can still fail |
 | `Result` → `Effect` | `Effect.fromResult(result)` | a `Failure<E>` becomes the typed failure `E` |
 | nullable → `Effect` | `Effect.fromNullishOr(value)` | fails with `Cause.NoSuchElementError` |
 | `Effect` → `Result` / `Option` / `Exit` | `Effect.result` / `Effect.option` / `Effect.exit` | `result` and `option` capture typed failures only; `exit` captures the full `Cause` |
@@ -625,7 +635,13 @@ A function `(input) => Result<Pass, Fail>` that decides whether a value passes (
 ```ts
 import { Filter, Result } from "effect"
 
-interface Employee { id: string; name: string; level: string; performanceRating: string; baseSalary: number }
+interface Employee {
+  id: string
+  name: string
+  level: string
+  performanceRating: "exceeds" | "meets" | "below"
+  baseSalary: number
+}
 
 // A filter that keeps only employees eligible for a merit increase:
 // must be rated "exceeds" or "meets" and not already at band maximum.
@@ -660,7 +676,7 @@ Use when you need a reusable, composable keep-or-drop rule that also refines typ
 
 Helpers for defining value types — classes, tagged classes, tagged enums (discriminated unions), and error classes. Two `Data` values with the same contents are `Equal`, usable as keys in `HashMap`/`HashSet` and comparable via `Equal.equals`.
 
-**Mental model.** [`Equal.equals`](../data/functional-toolkit#equal) is already structural for plain objects, arrays, and instances of ordinary classes, so `Data` is not what *gives* you value equality. `Data` supplies the ergonomics around it: class syntax with a typed constructor argument, an automatic `_tag`, tagged-enum constructors with `$is`/`$match`, and yieldable `Error` subclasses. A plain factory function is a complete value-object constructor when you need none of that; `Equal.byReference(value)` opts one object back into reference equality.
+**Mental model.** [`Equal.equals`](../data/functional-toolkit#equal) already compares plain objects, arrays and ordinary classes structurally. Choose `Data` for typed constructors, tags, `$is` / `$match` or yieldable errors. When identity matters, `Equal.byReference(value)` returns a **new proxy** compared by reference; keep that proxy and reuse it. The original object is unchanged.
 
 ```ts
 import { Data, Equal } from "effect"
@@ -776,25 +792,30 @@ Official guides: [Data](https://effect.website/docs/v4/data-types/data), [Yielda
 
 `effect/ErrorReporter` — unstable
 
-A pluggable sink for reporting `Cause`s — controls how unhandled failures are surfaced. Register reporters via a `Context.Reference`; annotate error types with severity and attributes for structured rendering.
-
-**Mental model.** Logging is for messages; `ErrorReporter` is for errors as first-class artifacts — it understands `Cause` structure, severity, and per-error metadata.
+Register a sink with `ErrorReporter.layer` and choose the boundary that calls it with `Effect.withErrorReporting`. The default reporter set is empty. Installing a sink alone does not turn every `Effect.fail` into a report.
 
 ```ts
-import { Cause, Effect, ErrorReporter } from "effect"
+import { Effect, ErrorReporter } from "effect"
 
-// Report a cause through the currently-installed reporters.
-// Here: a comp service failed during a merit cycle run.
-const program = ErrorReporter.report(
-  Cause.fail("HrisUnavailable: timed out fetching employee roster")
-)
-
-// Mark a domain error's severity and structured attributes so reporters render it richly.
-class BandViolationError extends Error {
+class Outage extends Error {
   override readonly [ErrorReporter.severity] = "Error"
-  override readonly [ErrorReporter.attributes] = { employeeId: "e-42", proposedSalary: 160_000, bandMax: 150_000 }
+  override readonly [ErrorReporter.attributes] = { service: "payroll" }
 }
+
+const reports: Array<string> = []
+const reporter = ErrorReporter.make(({ error, severity }) => {
+  reports.push(`${severity}: ${error.message}`)
+})
+
+const exit = await Effect.runPromiseExit(Effect.fail(new Outage("payroll offline")).pipe(
+  Effect.withErrorReporting,
+  Effect.provide(ErrorReporter.layer([reporter]))
+))
+console.log(reports) // ["Error: payroll offline"]
+console.log(exit._tag) // "Failure" — reporting did not recover it
 ```
+
+`ErrorReporter.report(cause)` reports explicitly. `layer` replaces existing reporters unless you pass `{ mergeWithExisting: true }`. `make` skips interruption reasons, objects marked `[ErrorReporter.ignore] = true`, and the same cause or error object already seen by that reporter. `Effect.withErrorReporting({ defectsOnly: true })` gates the **whole cause** on the presence of a defect; it does not strip adjacent typed errors. Keep the callback synchronous and non-throwing.
 
 Use when you need centralized, structured error reporting (to a dashboard, Sentry-like sink, or custom channel) that understands causes and severity.
 
@@ -802,9 +823,7 @@ Use when you need centralized, structured error reporting (to a dashboard, Sentr
 
 `effect/PlatformError` — unstable
 
-The typed error family for platform operations (filesystem, paths, child processes). Two shapes: `BadArgument` (invalid input) and `SystemError` (OS-level failure: `ENOENT`, `EACCES`, etc.), unified under `PlatformError`.
-
-**Mental model.** `FileSystem.readFileString` fails with a `PlatformError` you can `catchTag` on, including the syscall, path, and reason — not a stringly-typed `Error`.
+`PlatformError` wraps `BadArgument` (invalid input) or `SystemError` (system failure). Match the outer `_tag` with `catchTag`, then check `reason._tag` for a **normalized** tag such as `NotFound` or `PermissionDenied`, not `SystemError` or a raw OS code. A system reason includes the module and method; the syscall and `pathOrDescriptor` are optional.
 
 ```ts
 import { Effect, FileSystem } from "effect"
@@ -835,7 +854,7 @@ Use when handling I/O from platform modules (FileSystem, Path, process) and reac
 | Bucket | How it arises | Where it shows up | Who may recover | What a test asserts |
 | --- | --- | --- | --- | --- |
 | Typed failure | `Effect.fail`, yielding an error instance, `Effect.try` / `tryPromise` (the `{ try, catch }` form fails with what `catch` returns; the direct function form fails with `Cause.UnknownError`), a failed decode | `E`, and a `Fail` reason in the `Cause` | the narrowest owner with a meaningful policy (`catchTag`, `Effect.match`) | the tag **and** the fields, through `Exit.findErrorOption(exit)` |
-| Defect | `Effect.die`, `Effect.orDie`, a throw inside `Effect.sync`, a rejection inside `Effect.promise` | not in `E`; a `Die` reason | a process or request boundary that reports it (`ErrorReporter`, `tapDefect`, `catchDefect`) | `Exit.hasDies(exit)`, and that `Exit.findErrorOption(exit)` is `None` |
-| Interruption | timeout, race loser, `Fiber.interrupt`, a closing scope, a host signal | not in `E`; an `Interrupt` reason | nobody: finalizers run and it propagates | `Exit.hasInterrupts(exit)` plus the cleanup effect, never a domain tag |
+| Defect | `Effect.die`, `Effect.orDie`, a throw inside `Effect.sync`, a rejection inside `Effect.promise` | not in `E`; a `Die` reason | a process or request boundary that reports it (`ErrorReporter`, `tapDefect`, `catchDefect`) | `Exit.hasDies(exit)` and the defect itself |
+| Interruption | losing a timeout or race, `Fiber.interrupt`, scope shutdown, a host signal | not in `E`; an `Interrupt` reason | normally nobody: finalizers run and it propagates | for clean cancellation, `Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)` plus the expected cleanup |
 
-`Exit.findErrorOption` returns `None` for defects and interruptions, so a typed-failure assertion cannot accept a defect by accident. Two gotchas: **retrying or defaulting a defect hides a bug**, and **translating interruption into a user-facing error** creates noise and can block shutdown. Where a boundary must survive a defect (a plugin host, a per-job worker), `Effect.catchDefect` should recover only the defect it recognizes and re-raise the rest with `Effect.die(defect)`. The testing deep dive shows these assertions in context: [Assert typed failures as data](../deep-dives/testing-an-effect-application#assert-typed-failures-as-data). For symptoms and fixes, see [Typed failure versus defect and interruption](../troubleshooting/troubleshooting-and-anti-patterns#typed-failure-versus-defect-and-interruption).
+These are **reason categories**, not mutually exclusive kinds of failed `Exit`. `Exit.findErrorOption` finds the first `Fail`, not proof that it was the only reason. If you expect just one failure, check the length and tag of `exit.cause.reasons` as well. `Exit.hasInterrupts` alone would also pass if cleanup died during cancellation. See [Assert typed failures as data](../deep-dives/testing-an-effect-application#assert-typed-failures-as-data) and [Typed failure versus defect and interruption](../troubleshooting/troubleshooting-and-anti-patterns#typed-failure-versus-defect-and-interruption).

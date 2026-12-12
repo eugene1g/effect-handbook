@@ -19,7 +19,6 @@ test("builds a validated catalog and every focused domain bundle", async () => {
   assert.ok(capabilities.length >= 50)
   assert.equal(result.catalog.capabilities.length, capabilities.length)
   assert.equal(result.catalog.capabilities.find((entry) => entry.id === "graphql.client")?.stability, "experimental")
-  assert.equal(result.catalog.snippets.length, 10)
   assert.ok(result.catalog.snippets.every((snippet) => snippet.disposition === "run" && typeof snippet.runtimeCheckId === "string"))
   assert.deepEqual(
     result.artifacts.map((artifact) => artifact.relativePath),
@@ -33,6 +32,10 @@ test("builds a validated catalog and every focused domain bundle", async () => {
   assert.equal(inventory.artifactKind, "example-inventory")
   assert.match(inventory.canonicalSourceHash, /^[a-f0-9]{64}$/)
   assert.equal(inventory.validationEvidence, "not-included")
+  assert.deepEqual(
+    result.catalog.snippets.map((snippet) => snippet.id).sort(),
+    inventory.examples.filter((example) => example.disposition === "run").map((example) => example.id).sort()
+  )
   assert.equal(Object.values(inventory.totals.disposition).reduce((sum, count) => sum + count, 0), inventory.examples.length)
   assert.equal(Object.values(inventory.totals.sourceForm).reduce((sum, count) => sum + count, 0), inventory.examples.length)
   assert.ok(inventory.examples.some((example) => example.disposition === "compile" && example.sourceForm === "fragment"))

@@ -96,8 +96,9 @@ export async function materializeContextualProjects(examples) {
   }
 
   const appDir = path.join(contextualRoot, "reactivity-app")
-  await mkdir(appDir, { recursive: true })
-  await copyFixture("reactivity/app/atoms.ts", path.join(appDir, "atoms.ts"))
+  const atoms = ids.get("reactivity.todo-atoms")
+  if (!atoms) throw new Error("reactivity-app needs the reactivity.todo-atoms fence as ./atoms.ts")
+  await writeExact(atoms, path.join(appDir, "atoms.ts"))
   for (const example of examples.filter((item) => item.fixture === "reactivity-app")) {
     await writeExact(example, path.join(appDir, `${example.id}.${example.language}`))
     consumed.add(example.id)

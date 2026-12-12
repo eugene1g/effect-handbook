@@ -39,11 +39,11 @@ test/
   Compensation.test.ts
 ```
 
-Separate files are useful because they enforce ownership. They are not a reason to create a service for every helper: keep pure calculations as ordinary functions and introduce a service when behavior needs substitution, lifecycle, configuration, or another Effect capability.
+Separate files make dependencies visible in the imports. They are not a reason to create a service for every helper: keep pure calculations as ordinary functions and introduce a service when behavior needs substitution, lifecycle, configuration, or another Effect capability.
 
 ## Model the boundary once
 
-The domain schema should describe both the runtime value and the representation that crosses a boundary. A branded identifier prevents accidental mixing, a class gives the domain a named value, and tagged schema errors stay typed and serializable.
+The domain schema should describe both the runtime value and the representation that crosses a boundary. A branded identifier prevents accidental mixing at compile time, a class gives the domain a named value, and tagged schema errors define how to encode their declared fields.
 
 > **Example status — Runnable:** this block runs with the published `effect` package.
 
@@ -95,7 +95,7 @@ Decode unknown data at ingress and pass decoded values inward. Do not make every
 
 `Context.Service` describes what domain logic may do. Its methods return Effects so success, expected failure, and required dependencies remain visible in their types.
 
-The implementation is a Layer. Naming a dependency-free implementation `layerNoDeps` makes the eventual wiring graph readable; a convenient `layer` may provide a normal production dependency when there is one unambiguous default.
+The implementation is a Layer. Here `layerNoDeps` means **no dependencies supplied yet**, not “requires nothing”: `Compensation.layerNoDeps` still requires `EmployeeRepository`. A convenient `layer` may supply a production dependency when there is one unambiguous default.
 
 > **Example status — Contextual:** place this after the domain definitions above. Every library import used by the block is included.
 
@@ -162,7 +162,9 @@ class Compensation extends Context.Service<Compensation, {
 }
 ```
 
-The use-case implementation reads `EmployeeRepository` once while its Layer is built. Callers see only the `Compensation` requirement; they do not know whether the repository is memory, SQL, or an HTTP client.
+The use-case implementation reads `EmployeeRepository` once while its Layer is built. Callers see only the `Compensation` requirement. Replacing the repository **after** building `Compensation` won't change its captured instance; supply the fake to the constructor Layer.
+
+This service assumes a finite percentage and salaries in a range where the result stays finite. Validate the input with `Schema.Finite` before calling: `NaN` passes both inequality checks, and a failed class constructor check is a defect, not a `RaiseRejected`.
 
 ## Let Layers own resources and configuration
 
@@ -174,7 +176,7 @@ A Layer's build runs in a Scope. `Effect.acquireRelease` acquired inside `Layer.
 import { Config, Context, Effect, Layer, Redacted, Schema } from "effect"
 
 interface AuditClient {
-  readonly write: (event: string) => Promise<void>
+  readonly write: (event: string, signal: AbortSignal) => Promise<void>
   readonly close: () => Promise<void>
 }
 
@@ -206,7 +208,7 @@ class AuditLog extends Context.Service<AuditLog, {
       return AuditLog.of({
         write: Effect.fn("AuditLog.write")((event: string) =>
           Effect.tryPromise({
-            try: () => client.write(event),
+            try: (signal) => client.write(event, signal),
             catch: (cause) => new AuditError({ cause })
           })
         )
@@ -216,7 +218,7 @@ class AuditLog extends Context.Service<AuditLog, {
 }
 ```
 
-Do not acquire a resource outside Effect and then merely place it in a Layer: the Layer cannot finalize what it does not own. Conversely, do not wrap an already-managed Layer in a new manual Scope. Compose it and let one outer runtime close the graph.
+Here `connectAuditClient` runs under the default acquisition mask. Give the SDK a connection deadline: interruption waits for acquisition and release registration. A request can interrupt `write` and signal the SDK to cancel, but it cannot undo an event already accepted. Keep the raw token and SDK errors out of public diagnostics: `Redacted` protects only the wrapper, not strings or errors the SDK returns.
 
 ### One bracket per resource
 
@@ -263,7 +265,7 @@ class PayrollExport extends Context.Service<PayrollExport, {
 }
 ```
 
-A release effect has error type `never`, so a fallible `close()` forces a decision at the point of registration. `Effect.promise` turns a rejected `close()` into a defect; wrap it with `Effect.tryPromise(...).pipe(Effect.ignore)` when a failed close is only worth a log line, and bound it with `Effect.timeoutOption` when shutdown must not wait on a dead peer. Finalizers run uninterruptibly, so an unbounded finalizer is an unbounded shutdown.
+A release effect has error type `never`, so a fallible `close()` forces a decision at registration. `Effect.promise` makes every rejection here a defect, including open and append failures. Use `Effect.tryPromise` for expected failures. For best-effort cleanup use `Effect.tryPromise(() => connection.close()).pipe(Effect.timeout("5 seconds"), Effect.ignore({ log: true }))`. This logs a rejection or timeout and continues. It bounds the wait, not the underlying close; prefer a driver deadline when a late operation would be unsafe.
 
 ## Assemble one graph at the edge
 
@@ -296,7 +298,9 @@ const approve = Effect.gen(function*() {
 export const program = approve.pipe(Effect.provide(AppLive))
 ```
 
-Use `Layer.provide(dependency)` when the dependency is an implementation detail and should disappear from the output. Use `Layer.provideMerge(dependency)` only when callers genuinely need both services. `Layer.merge` combines independent outputs. Avoid exposing every low-level service “just in case”; the remaining requirement type should describe the application's public capabilities.
+`Layer.provide` hides the repository; `Layer.provideMerge` would keep it in the output. `Layer.merge` builds the two independent branches without ordering them. `AppLive` exposes `Compensation` and `AuditLog`, and `program` needs neither from its caller. It can still fail during construction or use.
+
+**Sequencing is not atomicity.** If `save` succeeds and `audit.write` fails, retrying `approve` can apply the raise twice. For a durable repository, save the change and an outbox record in one transaction, and deduplicate retries by approval ID.
 
 ### What the composition root owns
 
@@ -311,7 +315,9 @@ There is **one composition root per executable or host instance** — the HTTP s
 
 A higher-level use case composes an existing use case through its service; it does not reach through to that use case's repository. Keep feature graphs open — a feature Layer may still require `SqlClient` — and close them only here. A universal `layers.ts` that exports every Layer, or a global service locator, erases exactly the ownership this section is about.
 
-**“Built once” is a claim about a fiber's lineage, so name it.** Every `Effect.provide` forks a child memo map from whatever memo map is already in the ambient fiber context, or starts a fresh one if there is none. That makes sharing broader than “nested builds only”: `program.pipe(Effect.provide(AppLive), Effect.provide(AppLive))` now builds `AppLive` once, because the second `provide` inherits the memo map the first one just added to context, and a `provide` nested inside a live build of the same Layer value — including an effect run through a `ManagedRuntime` made from it — reuses the live instance for the same reason. What still builds twice is two invocations with no shared lineage — two separate `Effect.runPromise` calls, or two fibers forked before either one's `provide` has run. Provide the application Layer once at the root regardless, and prove sharing with an acquisition counter rather than by reading the code. `Layer.fresh(layer)` rebuilds that one layer fresh everywhere it is referenced — but a shared composed layer shares everything inside it, including dependencies wrapped in `Layer.fresh`, so wrap the composed layer itself in `Layer.fresh` when you need a separate copy. A shared build runs on the first requester's fiber; if that fiber is interrupted, every requester waiting on the same build sees the interruption. Likewise `Effect.provide(layer, { local: true })` builds an entire `provide` call against an isolated local memo map; neither is a fix for a type error, because both duplicate pools, caches, and subscriptions.
+**“Built once” means once per live memo-map entry.** An `Effect.provide(layer)` normally forks the ambient memo map or creates one if absent. In `approve.pipe(Effect.provide(AppLive), Effect.provide(AppLive))`, the **last** `provide` wraps the others and builds first. The inner call finds its live entry. Two sibling provides cannot see each other's new entries, though both can reuse a common ancestor's. Two independent `Effect.runPromise(program)` calls each rebuild, resetting the memory repository.
+
+The input configuration is not part of the key. To build the same constructor with two different inputs, isolate that constructor with `Layer.fresh` or use distinct Layer values. A shared composition still shares its contents, even a fresh dependency inside it. For a completely separate provision use `{ local: true }`. Count acquisitions to check the design; see [What is shared, and what is rebuilt](../foundations/services-context-layers#what-is-shared-and-what-is-rebuilt).
 
 Official guide: [Layer Memoization](https://effect.website/docs/v4/requirements-management/layer-memoization). Memoization is keyed on Layer object identity and shared across chained and nested `Effect.provide` calls via the ambient memo map; `Layer.fresh` and `{ local: true }` are the deliberate opt-outs.
 
@@ -358,12 +364,12 @@ export const handleRequest = () =>
 export const shutdown = () => runtime.dispose()
 ```
 
-That is the minimal shape. A real host callback also **forwards the host's cancellation, in both hops**. Every `ManagedRuntime` runner except `runSync` / `runSyncExit` accepts `Effect.RunOptions`; passing the host's `AbortSignal` as `{ signal }` turns a client disconnect into fiber interruption, so finalizers run and pool slots come back. Check an already-aborted signal before invoking the runner: its initial synchronous prefix can execute before it checks that signal. That is hop one. Hop two lives in the adapters: an `Effect.tryPromise` thunk receives Effect's own `AbortSignal` and must hand it to `fetch` or the driver. Drop either hop and the caller is gone while the work keeps its socket, connection, and rate-limit budget. When a framework offers a disconnect hook instead of a signal, abort an `AbortController` from that hook and pass its signal.
+That is the minimal shape. A real host callback also **forwards cancellation in both hops**. First, pass the host's `AbortSignal` as `{ signal }` to the asynchronous runner. Check for an already-aborted signal before invocation: the runner can execute a synchronous prefix before checking it. Second, pass Effect's own signal from `Effect.tryPromise((signal) => …)` to the SDK as in `AuditLog.write`. Interruption alone stops the fiber's wait, not an external operation that ignores cancellation.
 
 > **Example status — Contextual:** `AppLive` stands for the application Layer assembled above.
 
 ```ts
-import { Context, Exit, ManagedRuntime } from "effect"
+import { Cause, Context, Exit, ManagedRuntime } from "effect"
 import type { Effect, Layer } from "effect"
 
 class Compensation extends Context.Service<Compensation, {
@@ -375,25 +381,29 @@ declare const AppLive: Layer.Layer<Compensation>
 const runtime = ManagedRuntime.make(AppLive)
 
 export const handleRequest = async (request: Request): Promise<Response> => {
+  if (request.signal.aborted) return new Response(null, { status: 499 })
   // Hop one: the host's signal interrupts the fiber that serves this request.
   const exit = await runtime.runPromiseExit(
     Compensation.use((service) => service.approveRaise(42, 0.05)),
     { signal: request.signal }
   )
   if (Exit.isSuccess(exit)) return Response.json({ baseSalary: exit.value })
-  // The client went away: nobody reads this response, but it must not be logged as a fault.
-  if (Exit.hasInterrupts(exit)) return new Response(null, { status: 499 })
+  if (Cause.hasInterruptsOnly(exit.cause)) {
+    return new Response(null, { status: request.signal.aborted ? 499 : 503 })
+  }
   return new Response(null, { status: 500 })
 }
 
 export const shutdown = () => runtime.dispose()
 ```
 
-On abort, the Promise returned by `runPromise` rejects, which is why this handler uses `runPromiseExit`: `Exit.hasInterrupts(exit)` is the branch that separates "client closed request" from a failure. The complete pattern, including the adapter hop and the lifecycle assertions, is in [Recipe: Request Cancellation Through a Host](../recipes/request-cancellation-through-a-host); [Recipe: ManagedRuntime at an Imperative Boundary](../recipes/managed-runtime-integration) covers the runtime itself, and [Owning Lifetimes — Startup, Readiness, and Shutdown](owning-lifetimes-startup-readiness-and-shutdown) covers the host lifecycle around it.
+An interrupt-only cause means cancellation, not necessarily a disconnect. Here the host uses `499` as an internal convention when the request signal also fired. A cleanup defect mixed with interruption still takes the failure path. Stop admitting requests before `shutdown`; disposal interrupts and awaits managed runs, it doesn't give them time to finish normally. See [Request Cancellation Through a Host](../recipes/request-cancellation-through-a-host), [ManagedRuntime at an Imperative Boundary](../recipes/managed-runtime-integration), and [Owning Lifetimes](owning-lifetimes-startup-readiness-and-shutdown).
 
 ### A Web-standard handler
 
-For serverless and edge hosts, prefer the HTTP adapter's layer-backed Web handler. Retain and call its `dispose` function; it owns the constructed Layer graph. An `HttpRouter`-based entrypoint builds its own router inside a layer memo map forked just for that entrypoint, so a shared stateful service — a connection pool, a cache — must be provided outside the entrypoint and passed in, not assembled inside it; otherwise each entrypoint silently gets its own instance. A sub-application mounted with `HttpRouter.toHttpEffect` is isolated the same way: it builds a router of its own, and its routes and middleware are reachable only through the handler it returns, never registered on the enclosing server's router. The detailed choices live in [HTTP Server](../interfaces/http-server#httpeffect).
+`HttpRouter.toWebHandler(App)` starts building immediately. Retain `{ handler, ready, dispose }` per host instance; await `ready()` to surface startup failure. Stop intake and finish outstanding requests before calling `dispose()` to close the graph. The host may not offer an awaited shutdown hook, so don't depend on a final flush for durability.
+
+Each Web handler gets its own memo map by default. Passing the same explicit `memoMap` can share the router itself as well as stateful services. To isolate routes but share a pool, build the pool once outside the handlers and pass its service value into each graph. In contrast, `HttpRouter.serve` and `HttpRouter.toHttpEffect` fork the ambient map with a fresh router. See [HTTP Server](../interfaces/http-server#httpeffect).
 
 ## A runnable vertical slice
 
@@ -467,7 +477,7 @@ const program = Deposits.use((service) => service.deposit(id, 25)).pipe(
 console.log((await Effect.runPromise(program)).balance) // 125
 ```
 
-The in-memory Layer is not “test code inside production logic.” It is one implementation of a stable capability. A SQL implementation can replace it without changing `Deposits` or its callers.
+The in-memory Layer is one implementation of the capability. This example uses a known amount and one writer. For concurrent deposits, separate `get` and `put` calls allow lost updates. Expose an atomic repository operation and validate the amount at ingress before substituting a SQL implementation.
 
 ## Test at the capability boundary
 

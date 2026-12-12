@@ -1,7 +1,7 @@
 // Runtime evidence for behavioral claims the handbook makes in prose, where a
 // compiling example proves nothing. Each check names the page section it backs.
 import assert from "node:assert/strict"
-import { Cache, Cause, Clock, Config, ConfigProvider, Context, Deferred, Effect, Exit, Fiber, Layer, Option, Path, PubSub, Queue, Redactable, Redacted, Ref, Schedule, Scope, Stream, TxQueue } from "effect"
+import { Cache, Cause, Clock, Config, ConfigProvider, Context, Deferred, Effect, Exit, Fiber, Layer, LayerMap, Option, Path, PubSub, Queue, Redactable, Redacted, Ref, Schedule, Scope, Stream, TxQueue } from "effect"
 import { UrlParams } from "effect/http"
 import { TestClock } from "effect/testing"
 
@@ -121,6 +121,22 @@ const checked = (claim: string) => checks.push(claim)
   }).pipe(Effect.provide(Layer.mergeAll(ReaderLive.pipe(Layer.provide(Layer.fresh(PoolLive))), WriterLive.pipe(Layer.provide(Layer.fresh(PoolLive)))))))
   assert.notEqual(fresh[0], fresh[1])
   checked("services-context-layers: one Layer is built once per graph; Layer.fresh builds a separate instance")
+}
+
+// foundations/services-context-layers — a key isolates a LayerMap entry, not its nested Layers.
+{
+  class Department extends Context.Service<Department, string>()("probe/Department") {}
+  class Catalog extends Context.Service<Catalog, string>()("probe/Catalog") {}
+  const catalog = Layer.effect(Catalog, Department)
+  const readBoth = (build: typeof catalog) => Effect.gen(function*() {
+    const map = yield* LayerMap.make((name: string) =>
+      build.pipe(Layer.provide(Layer.succeed(Department, name))), { idleTimeToLive: "1 minute" })
+    const read = (name: string) => Effect.provide(Catalog, map.get(name))
+    return [yield* read("sales"), yield* read("engineering")]
+  }).pipe(Effect.scoped, Effect.runPromise)
+  assert.deepEqual(await readBoth(catalog), ["sales", "sales"])
+  assert.deepEqual(await readBoth(Layer.fresh(catalog)), ["sales", "engineering"])
+  checked("services-context-layers: Layer.fresh isolates a retained per-department constructor")
 }
 
 // foundations/fibers-scopes-runtimes — a forkChild fiber is interrupted when its parent ends.

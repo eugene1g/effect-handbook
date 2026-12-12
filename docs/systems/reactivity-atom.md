@@ -1,8 +1,15 @@
 # Reactivity & Atom
 
-For a connected, application-oriented treatment of these modules, see [Reactivity — From Atoms to Mastery](../deep-dives/reactivity-from-atoms-to-mastery).
+Use [Reactivity — From Atoms to Mastery](../deep-dives/reactivity-from-atoms-to-mastery) to build a service-backed React feature. For an interface built with Effect's own components and queries, see [Effect UI: Shared State and Remote Data](../deep-dives/effect-ui-shared-state-and-remote-data).
 
-> **Note:** Eight core modules under `effect/reactivity`, one mental model. **Atom** describes a reactive value (a constant, a derived computation, a writable cell, or an Effect/Stream). **AtomRegistry** is the store that runs atoms, caches them, and tracks the dependency graph. **AsyncResult** is the loading/success/failure state every effectful atom produces. **AtomRef** is a lightweight standalone observable cell (no registry). **Reactivity** is the low-level key-based invalidation engine. **AtomHttpApi** and **AtomRpc** turn a typed comp-service client into ready-made query/mutation atoms. **Hydration** ships server-computed atom state to the client. Then three framework bindings wrap it for components.
+An **Atom** describes a value; an **AtomRegistry** holds its live state. When two reads unexpectedly share data, or a write fails to update a screen, check which identity you are using:
+
+| Question | What determines the answer? |
+| --- | --- |
+| Which atom definition does a factory return? | `Atom.family` compares arguments with Effect `Hash` and `Equal`. Use immutable inputs. |
+| Which live value do I read? | Registry + atom object, **or registry + serialization key** for a serializable atom. A reused key can alias two different queries even without SSR. |
+| Did the value change? | `Object.is` by default; `Atom.withEquality` overrides it. A standalone `AtomRef` uses `Equal.equals`. |
+| Which reads does a mutation affect? | Registered [Reactivity](#reactivity) keys in the same service instance. They do not identify cached values. |
 
 ## Atom
 
@@ -10,7 +17,7 @@ For a connected, application-oriented treatment of these modules, see [Reactivit
 
 An `Atom<A>` is not a value — it's a recipe with a `read` function the registry runs, plus metadata for caching, laziness, and refresh. `Atom.make` is overloaded: pass a plain value for a writable cell, a function of `get` for a derived/computed atom, or an `Effect`/`Stream` for an atom whose value is an `AsyncResult`.
 
-Mental model: spreadsheet cells. A writable atom is a cell you type into. A derived atom is a formula cell — it calls `get(other)` to read inputs, and the registry records that edge so the formula reruns only when an input changes. An effectful atom is an async formula; instead of a bare value it exposes the *state* of that computation.
+In a derived read, `get(other)` tracks a dependency; `get.once(other)` takes a snapshot. For an async input, `get.result(other)` returns an Effect and tracks the result, while `get.resultOnce(other)` waits without leaving a dependency. In `Atom.fn` the narrower `FnContext` already samples inputs: `get(other)` does not repeat a save when that input changes.
 
 ```ts
 import { Effect } from "effect"
@@ -41,7 +48,7 @@ const compSummary = Atom.make((get) =>
 )
 ```
 
-For event-driven work, use `Atom.fn`. It returns an `AtomResultFn<Arg, A, E>`: a writable atom whose value is an `AsyncResult` and whose *write* kicks off the computation with the supplied argument. Write `Atom.Reset` to clear it or `Atom.Interrupt` to cancel the in-flight fiber. `Atom.fnSync` is the synchronous sibling (value is an `Option` until first call).
+For an action, `Atom.fn` returns an `AtomResultFn<Arg, A, E>`: write an argument, read an `AsyncResult`. `Atom.Reset` restores the initial state. `Atom.Interrupt` interrupts the default in-flight run and reports an interruption `Failure`. Neither undoes an external write. `Atom.fnSync` reads as `Option<A>` (`None` before a call, `Some` after), or as `A` if seeded.
 
 ```ts
 import { Effect } from "effect"
@@ -53,27 +60,28 @@ interface RaiseRecommendation {
 }
 declare const recordRaise: (rec: RaiseRecommendation) => Effect.Effect<void>
 
-// A "mutation"-style atom: setting a raise recommendation runs the Effect.
-// The construction option allows overlapping writes; without it, a new write
-// replaces the in-flight one.
-const submitRaise = Atom.fn(
-  (rec: RaiseRecommendation) => recordRaise(rec),
-  { concurrent: true }
-)
-// registry.set(submitRaise, rec)            -> Initial -> waiting -> Success
+// By default a new write replaces the in-flight run.
+const submitRaise = Atom.fn((rec: RaiseRecommendation) => recordRaise(rec))
+// registry.set(submitRaise, rec)            -> waiting if asynchronous, then a result
 // registry.set(submitRaise, Atom.Reset)     -> back to Initial
 // registry.set(submitRaise, Atom.Interrupt) -> cancel the in-flight write
 ```
 
-With `{ concurrent: true }`, two overlapping calls that both resolve synchronously each still land their own `Success`/`Failure` outcome — a synchronous result is no longer lost when another concurrent call settles around the same time.
+**Overlapping calls still share one result.** With `{ concurrent: true }`, an Effect action forks separate work and joins the running calls. If A is pending and B succeeds immediately, the atom can still be waiting and ultimately expose A's value or failure. Interrupting the join is not cancellation of every detached call. Serialize submissions if each caller needs its own acknowledgement.
 
-> **Tip:** `Atom.map` / `Atom.mapResult` transform an atom's value (the latter maps inside the `AsyncResult` success). Every atom uses `Object.is` by default; `Atom.withEquality<A>(equals)` installs a comparator that suppresses dependent and listener updates when successive values compare equal. `Atom.keepAlive` stops an atom being disposed when it has no subscribers; `Atom.setIdleTTL(atom, "30 seconds")` disposes it after a quiet period instead. `Atom.family((employeeId) => Atom.make(...))` memoizes one atom per argument (via `WeakRef` where available); a finalizer for an evicted entry never removes a newer atom that has since been cached under the same key. `Atom.withLabel` tags an atom for debugging. `Atom.subscriptionRef` bridges a `SubscriptionRef` into an atom (its setter forks the update, so a write while another update holds the ref's lock waits its turn instead of throwing), and `Atom.pull` turns a `Stream` into a paginated, writable "load more" atom.
+| Need | Use |
+| --- | --- |
+| A projection or a different write type | `Atom.map` transforms the read value; `mapResult` maps successes including retained ones. `Atom.writable(read, write)` defines a custom write. `withEquality` keeps the **old value** on an equal comparison, not just the old render. `withLabel` helps identify it. |
+| A family of detail screens | Define `Atom.family((id) => ...)` once. The factory holds weak references to definitions where supported, strong ones otherwise. The registry separately controls how long each value survives. |
+| A bridge to existing state | `Atom.subscriptionRef` lifts a `SubscriptionRef`; writes fork an update, so a contended write can wait for the lock. `Atom.pull(stream)` pulls a chunk on read and more on writes, accumulating by default. |
+| Fewer updates | `Atom.batch(fn)` coalesces synchronous writes, including work queued during commit; it does not roll back writes on throw. `debounce(duration)` delays publication of changes. |
+| Revalidation | `withRefresh(duration)` schedules a refresh on build. `swr({ staleTime })` instead checks age when the wrapper builds; it is **not a timer**. It queues stale work after the read and skips it if disposed or fresh by then. `registry.refresh` forces a refresh regardless of age. |
+| Temporary UI | `withFallback(fallback)` shows the fallback marked `waiting` while the primary is `Initial`, not on failure. For writable primaries, writes and refreshes go to the primary. `optimistic` / `optimisticFn` show provisional state before refresh or rollback. |
+| Persistence or browser state | `kvs` uses a schema and `KeyValueStore`. `searchParam` preserves the URL hash and drops pending debounced writes on Back/Forward. `refreshOnWindowFocus` reacts to a return to visibility; no `window` means no events. `withServerValue`, `withServerValueInitial` and `getServerValue` control server snapshots. |
 
-Other high-value combinators stay on the same graph: `debounce(duration)` delays noisy publications; `withRefresh(duration)` schedules a refresh; `swr({ staleTime, ... })` adds stale-while-revalidate behavior, deferring a stale refresh until after the triggering read and skipping it outright if the source has since become fresh or the atom was disposed — so a one-shot unmounted read never kicks off a refresh for a source it no longer needs; `withFallback(fallback)` supplies an async result (marked `waiting`) while the primary is `Initial` — when the primary is writable the combined atom stays writable and **forwards every write and refresh to the primary**, never to the fallback; and `optimistic` / `optimisticFn` model provisional mutation state with refresh or rollback. `batch(fn)` coalesces synchronous writes, including writes that a batch commit listener itself queues — those are processed rather than dropped. Persistence and URL helpers include platform-neutral `kvs` (schema-typed `KeyValueStore` persistence; a refresh or remount after its idle TTL shows the last written value, not the one from before the write), browser-oriented `searchParam` (preserves the URL hash and omits empty query strings; pressing Back or Forward discards debounced writes that have not flushed yet, so the restored URL wins), and `refreshOnWindowFocus` (safe to use on the server — no window means no focus events, so it simply never fires); on the server, `withServerValue`, `withServerValueInitial`, and `getServerValue` provide deterministic reads. The Reactivity deep dive shows these in a connected application.
+**A stream atom is a snapshot, not an event log.** `Atom.make(stream)` and `runtime.atom(stream)` publish the last item of each chunk with `waiting: true` and settle on completion. An empty run fails with `Cause.NoSuchElementError`, retaining an earlier success as `previousSuccess`. Consume the stream directly if every element matters.
 
-**A stream atom that completes without emitting fails.** `Atom.make(stream)` (and `runtime.atom(stream)`) settles on the last emitted value as `Success` when the stream ends; if it ends without emitting anything, the atom becomes a `Failure` with `Cause.NoSuchElementError`, keeping any earlier success as `previousSuccess`. Handle that error (or give the stream a default element) when an empty stream is a normal outcome.
-
-**Where services come from.** An effectful atom that needs services can't conjure a Layer out of thin air. `Atom.runtime(layer)` builds an `AtomRuntime` — itself an atom holding the built `Context` — and gives you `runtime.atom(...)`, `runtime.fn(...)`, and `runtime.pull(...)` constructors that run Effects with that layer provided. By default its `Layer.MemoMap` is registry-scoped: derived atoms share built services inside one `AtomRegistry`, while separate SSR requests and tests build isolated instances. Use `Atom.context({ memoMap })` only when you intentionally need custom or cross-registry sharing. Replacing a runtime atom's layer through registry initial values (for example to inject a test layer) keeps the `Reactivity` and global layers, so invalidation stays shared. When an atom is disposed, a failing scope finalizer is logged at `References.UnhandledLogLevel` through the runtime's logger; interruption-only cleanup is not logged.
+**Where services come from.** `Atom.runtime(layer)` returns an `AtomRuntime`, itself an atom exposing the layer build as an `AsyncResult` of `Context`. Its `atom`, `fn`, `pull` and `subscriptionRef` constructors can use that layer's services. The default `Layer.MemoMap` is registry-scoped. `Atom.context({ memoMap })` with a concrete memo map deliberately shares acquisitions across registries; an atom that creates a new memo map can isolate them. Replacing `runtime.layer` through registry initial values keeps the `Reactivity` and global layers, so invalidation still works in tests. Scope cleanup defects are reported at `References.UnhandledLogLevel` through the runtime's logger; interruption-only cleanup is not logged.
 
 ```ts
 import { Effect } from "effect"
@@ -98,9 +106,7 @@ const roster = runtime.atom(
 
 `effect/reactivity/AtomRegistry` — unstable
 
-The store. A `Registry` evaluates atoms, caches their current values in `Node`s, tracks parent/child dependency links, applies writes and refreshes, fans out to subscribers, and disposes unused nodes. Atoms are stateless descriptions; the registry is where state lives. The same atom can hold different values in two different registries. Most apps have exactly one (a framework provider creates it); tests and SSR spin up throwaway registries freely.
-
-Mental model: the spreadsheet engine. Atoms are formulas; the registry is the running document with cached cell values and the recalculation graph. It also owns the scheduler that batches update work.
+An `AtomRegistry` holds current values in nodes, tracks dependencies, runs refreshes and disposes unused nodes. Reuse one registry for readers that should share state. Use a fresh registry per test, server request or account session; dispose it when that owner ends.
 
 ```ts
 import { Atom, AtomRegistry } from "effect/reactivity"
@@ -112,7 +118,7 @@ const registry = AtomRegistry.make()
 
 registry.get(proposedRaisePct)   // 4
 registry.set(proposedRaisePct, 6)
-registry.get(raiseMultiplier)    // 1.06 — recomputed because the raise changed
+registry.get(raiseMultiplier)    // 1.06 — first read uses the current raise
 
 // Subscribe imperatively; returns an unsubscribe fn.
 const cancel = registry.subscribe(raiseMultiplier, (m) => console.log("multiplier =", m))
@@ -122,13 +128,18 @@ cancel()
 // `mount` keeps an atom alive (and running, for effectful atoms) for a lifetime.
 const unmount = registry.mount(proposedRaisePct)
 unmount()
+registry.dispose()
 ```
 
 `subscribe(atom, f)` calls `f` on the atom's next change; pass `{ immediate: true }` to also receive the current value at once. Either way, subscribing builds the atom (running its read function, and starting an effectful atom), so the listener hears later changes even when nothing has read the atom yet. The same holds for `get.subscribe`, `get.stream` with `withoutInitialValue`, and `useAtomSubscribe` in `@effect/atom-react`.
 
-**As a service.** `AtomRegistry` is also a `Context.Service` with a `layer`. `AtomRegistry.getResult` waits for an `AsyncResult` atom to leave `Initial`. `AtomRegistry.toStream` / `toStreamResult` turn an atom into a `Stream` of its changes. `registry.has(atom | serializationKey)` reports whether a value is already staged (for example by hydration) or initialized, without evaluating the atom; inside `Atom.withServerValue`, `get.registry.has(self)` checks before reading. `make` accepts `initialValues` (seed atoms before first read — basis of hydration), a custom `scheduleTask`, and a `defaultIdleTTL`.
+**Reading is not mounting.** A bare `get` starts work but does not keep it alive. Once a node has no listeners or dependents, the registry schedules removal. `Atom.keepAlive` opts out until reset or disposal. `Atom.setIdleTTL(atom, "30 seconds")` delays removal; finite timeouts are grouped by `timeoutResolution`, not exact deadlines. `defaultIdleTTL` is in milliseconds. Use `registry.mount` / its returned unmount function, or `AtomRegistry.mount(registry, atom)` in a `Scope`, to own the lifetime explicitly.
 
-The dependency graph underneath is robust against races between reads, writes, and disposal: an update reaches every current dependent through its node (no missed updates through a stale node), a dependency is released only once it is actually safe to do so, a superseded build of an atom cannot leak past the node that replaced it, and an atom whose build failed while being observed recovers on the next read instead of staying stuck.
+**Laziness is separate.** A mounted node or one with an observed dependent rebuilds on invalidation. A retained but unobserved lazy node can wait for its next read. `Atom.setLazy(false)` makes it rebuild eagerly while live, not live longer. `Atom.transform` forwards refreshes and writes to its source but gives the wrapper zero idle TTL. For a retained reactive read, apply `withReactivity`, then serialization if needed, then `setIdleTTL`, then `swr`.
+
+**Which result?** `AtomRegistry.getResult(registry, atom)` waits past `Initial` but otherwise returns the current success or fails with the current cause, **even during refresh**. Pass `{ suspendOnWaiting: true }` to wait for a non-waiting result. This does not start a refresh or wait for one that is merely scheduled. `toStream` emits the current state and changes; `toStreamResult` skips `Initial`, suppresses consecutive equal successes and fails on a `Failure`.
+
+**As a service.** `AtomRegistry.layer` provides a scope-owned registry; `layerOptions` and `make` accept `initialValues`, `scheduleTask`, `timeoutResolution` and `defaultIdleTTL`. `registry.has(atom)` or `registry.has(serializationKey)` checks for staged or initialized state without evaluating it. It does not establish freshness.
 
 **Reach for it when** you need to read or write atoms outside a component — in tests, in an Effect, at the SSR boundary — or to scope a self-contained bundle of reactive state to a subtree.
 
@@ -138,7 +149,7 @@ The dependency graph underneath is robust against races between reads, writes, a
 
 A standalone observable cell — read, set, `map`, `subscribe` — that does *not* go through a registry. `AtomRef.make(value)` gives a mutable ref; `.prop("field")` derives a child ref focused on one property of an object (or index of an array), and writing the child writes back through the parent immutably. `AtomRef.collection(items)` manages a reactive list of item refs with `push`/`insertAt`/`remove`.
 
-Mental model: a featherweight observable independent of the spreadsheet. Equality-aware — a `set` to an equal value is a no-op and notifies nobody. No dependency graph, no async story. Use for fine-grained form state where a stable handle to one nested field should re-render only its own consumers.
+`set` skips `Equal.equals` values: replacing a plain object with a structurally equal copy notifies nobody. Updating one field notifies the parent and subscribers to the changed projection, not unrelated fields. Keep a stable ref and replace data rather than mutating it in place.
 
 ```ts
 import { AtomRef } from "effect/reactivity"
@@ -190,7 +201,9 @@ const ui = AsyncResult.matchWithWaiting(result, {
 })
 ```
 
-> **Tip:** `AsyncResult.value(r)` returns an `Option<A>` of the latest success and, while a `Failure` is showing, falls back to its `previousSuccess`. `getOrElse` supplies a default, `map`/`flatMap` transform the success, and guards `isSuccess`/`isFailure`/`isInitial`/`isWaiting` let you branch directly. Because `Failure` holds a full `Cause`, `matchWithError` and `matchWithWaiting` are preferred over a raw three-way match when defects and typed errors should render differently. `AsyncResult.Schema` encodes results across the wire — used by `AtomHttpApi`/`AtomRpc` for hydration. `AsyncResult.isInterrupted` returns a plain `boolean` and does not narrow; branch with `isFailure` first. Two results are equal only when their contents are equal, so unrelated `Equal` values that share a tag and hash no longer compare equal. When an effect atom's asynchronous run fails, the last exposed success (an `initialValue` or a value published with `get.setSelf`) stays available as the failure's `previousSuccess`.
+- **Showing data is not proof of success.** `AsyncResult.value(r)` returns an `Option<A>`: on failure it falls back to `previousSuccess`, including a seed or `get.setSelf` value exposed before an asynchronous failure. Keep an error indicator next to stale data. Use `isSuccess`, `isFailure` or `isInitial` to narrow; `isWaiting` and `isInterrupted` return booleans.
+- **Waiting is not age.** `matchWithWaiting` handles `Initial` and all waiting states first. Otherwise it and `matchWithError` pick a typed error if present and send a squashed non-error cause (including interruption) to `onDefect`. `AsyncResult.builder` can handle interruption separately with `onInterrupt`.
+- **Equality is not freshness.** `Equal.equals` compares the tag, `waiting`, and success value or failure cause, ignoring success timestamps and `previousSuccess`. Installing this as an atom comparator can hide a newer timestamp. The default atom comparator is `Object.is`.
 
 `AsyncResult.all` combines records or iterables (and plain values) into one result. The first non-success determines the result; an all-success result is waiting if any input success is waiting. When that first non-success is a failure, `previousSuccess` is rebuilt in the **combined record or tuple shape**, using each input's current or previous value. If any input has no value, the combined previous success is absent. Never render a single failed input's old value as though it were the whole combined view.
 
@@ -202,7 +215,7 @@ const ui = AsyncResult.matchWithWaiting(result, {
 
 The bridge from a typed `HttpApi` client to ready-made atoms. `AtomHttpApi.Service<Self>()(id, { api, httpClient })` builds a `Context.Service` that wraps the generated client and exposes two atom factories: `.query(group, endpoint, request)` returns a read atom of `AsyncResult<Success, Error>`, and `.mutation(group, endpoint)` returns an `AtomResultFn` you write to fire the call. It owns its own `Atom.runtime`, so the HTTP client layer is provided automatically.
 
-Mental model: your API definition is the contract; this turns each endpoint into a reactive cell. Query atoms are deduped via `Atom.family` when their complete request keys are structurally equal: endpoint, params/query/payload/headers, response mode, reactivity keys, TTL, and serialization key all participate. For decoded-only queries, a `serializationKey` makes the decoded result hydratable and must be stable and unique for each distinct request within an endpoint, or different query atoms can share the same hydration identity. `timeToLive` controls idle retention, `staleTime` adds stale-while-revalidate (below), and `reactivityKeys` enable auto-refresh. Mutations run the endpoint and invalidate their supplied reactivity keys on success.
+The query family compares the group, endpoint, params, query, payload, headers, response mode, SSE options, reactivity keys, normalized durations (`timeToLive`, `staleTime`) and serialization key. A decoded-only query with a nonempty `serializationKey` also gets a **registry key** of `AtomHttpApi:<group>:<endpoint>:<serializationKey>`. That string omits the service id, request fields and headers. Use a stable, non-secret key that distinguishes different clients, accounts and inputs sharing a registry, or the first node can answer both queries.
 
 ```ts
 import { Schema } from "effect"
@@ -248,17 +261,20 @@ Query atoms preserve endpoint and middleware errors in the typed error channel. 
 | --- | --- | --- |
 | Ordinary endpoint, `"decoded-only"` (the query default) | the decoded success type | endpoint + middleware errors typed; transport/decoding as defects |
 | `responseMode: "decoded-and-response"` / `"response-only"` | a `[decoded, HttpClientResponse]` tuple, or the `HttpClientResponse` alone | same; `"response-only"` drops the endpoint's error type |
-| Server-sent events (`HttpApiSchema.StreamSse`) | a `Stream` of event values | **in the stream's error channel**: the declared stream error plus `HttpClientError`, `Schema.SchemaError`, `Sse.Retry`, and `Sse.SseError` (it was `never` before), so whoever consumes the stream must handle them |
+| Server-sent events (`HttpApiSchema.StreamSse`) | a `Stream` of event values | **in the stream's error channel**: the declared stream error plus `HttpClientError`, `Schema.SchemaError`, `Sse.Retry`, and `Sse.SseError` |
+| NDJSON (`HttpApiSchema.StreamNdjson`) | a `Stream` of decoded records | `HttpClientError` and `Schema.SchemaError` in the stream's error channel |
 | Binary stream (`HttpApiSchema.StreamUint8Array`) | a `Stream` of `Uint8Array` | `HttpClientError` in the stream's error channel |
+| Protocol upgrade (`HttpApiSchema.Upgrade`) | `HttpApiClient.Upgraded` with headers and a socket; narrow with `HttpApiClient.isUpgraded` if ordinary successes are possible | handle subsequent socket operations separately |
 | Header-wrapped success (`HttpApiSchema.WithHeaders`) | the value together with its decoded headers | as for an ordinary endpoint |
 
-- **`staleTime` reuses fresh results.** With `staleTime: "30 seconds"`, mounting a query whose last success is younger than that shows it without refetching; an older one is shown and revalidated in the background (the query is wrapped in `Atom.swr`). It is opt-in — without it a remount refetches as before — and it only helps if the result is retained between mounts, so pair it with `timeToLive`. With a `serializationKey` too, the query is hydrated with `skipInitialRun`, so a fresh server result is not fetched again on the client.
-- **`timeToLive: 0` is an explicit opt-out.** Omitting `timeToLive` leaves the query under the registry's `defaultIdleTTL`; passing `0` (or `0n`) sets a zero idle TTL, so an unmounted query is disposed as soon as it is unused and fetched again on remount. A finite duration keeps it that long; an infinite one keeps it alive.
+- **`timeToLive` controls retention, not freshness.** A retained, valid query can be reused on remount even without `staleTime`. After disposal the next read starts over. `0` (or `0n`) opts out of idle retention, a finite duration delays disposal, and infinity keeps the node alive. Omission leaves the atom's own policy in place: a plain query inherits `defaultIdleTTL`, but a `withReactivity` wrapper has zero idle TTL. Specify retention explicitly when it matters.
+- **`staleTime` adds a check, not polling.** With `timeToLive: "5 minutes"` and `staleTime: "30 seconds"`, remounting after the `Atom.swr` wrapper was removed can reuse the retained source. A ten-second-old success needs no request; a thirty-second-old success is shown while a refresh is queued. Age is measured from the success timestamp, not unmount. With a serialization key too, the source uses `skipInitialRun` so a fresh hydrated success avoids a duplicate fetch.
+- **`reactivityKeys` connect writes to reads.** A successful mutation invalidates the keys supplied with that write. A live query with matching keys refreshes even while fresh. Success means the *client effect* succeeded: in `"response-only"` mode the response status has not been decoded as an endpoint error, and a returned stream has not yet been consumed. Choose decoded domain results when invalidation must depend on domain success.
 - **Per-call SSE decoding options.** A request may carry `sseOptions` (native `Sse.DecodeOptions`); they are part of the query key, so two queries that differ only in `sseOptions` are distinct atoms.
-- **Mutations are isolated per service.** Two `AtomHttpApi` (or `AtomRpc`) services that share an endpoint name or RPC tag each invoke their own client with their own arguments.
+- **Mutations are shared within a service.** The same group, endpoint and response mode return one mutation atom, not one per payload. Use distinct service ids to isolate identically named mutations across clients.
 - **Literal and union `responseMode` values infer** the corresponding success types.
 - **Top-level groups work.** Endpoints of an `HttpApiGroup` declared with `topLevel: true` are dispatched on the client root rather than under a group property; you still pass the group identifier to `query` / `mutation`.
-- **Only `"decoded-only"` results are serializable.** `serializationKey` has no effect in the other response modes, and a `Stream` is not a value a hydration packet can carry — do not give streaming queries a serialization key.
+- **Only `"decoded-only"` queries use `serializationKey` for hydration.** Do not serialize live streams or sockets. Other modes still include the option in the family key.
 
 **Reach for it when** you have an `HttpApi` and want its endpoints as cache-aware, hydratable, auto-invalidating query/mutation atoms.
 
@@ -268,7 +284,7 @@ Query atoms preserve endpoint and middleware errors in the typed error channel. 
 
 Same as `AtomHttpApi` but for an `RpcGroup`. `AtomRpc.Service<Self>()(id, { group, protocol })` builds a service over a flattened RPC client with the same `.query(tag, payload, options)` and `.mutation(tag)` factories. If an RPC's success is an `RpcSchema.Stream`, its query returns a *pull atom* (`Atom.PullResult`) — write to it to pull the next batch and accumulate streamed results.
 
-Mental model: same query/mutation/invalidation machinery as HTTP, keyed off the procedure `tag` + payload. `reactivityKeys` and idle retention (`timeToLive`) carry over. A non-stream query can also use a `serializationKey`; keep it unique for each distinct payload within its RPC tag. Streaming pull queries ignore serialization keys. Per-request `headers` are RPC-flavored. Supply the transport as the `protocol` layer; the runtime is built for you.
+Query family keys include the tag, payload, normalized headers, reactivity keys, durations and serialization key. Non-stream queries with a nonempty `serializationKey` share nodes by `AtomRpc:<tag>:<serializationKey>`, **not** by service id or payload. Include all result-changing dimensions in that identity. Streaming queries do not hydrate. Mutations are shared per service and tag; supply `reactivityKeys` with each write.
 
 ```ts
 import { Schema } from "effect"
@@ -305,14 +321,12 @@ const vested = CompRpcClient.query(
 
 **Error and retention rules.**
 
-- **The result error type is the full client-side union:** the RPC's declared error, `RpcClientError`, and both the declared error and the client-side error of every middleware on that RPC. A streaming query's `PullResult` error also includes the stream's own error type. Matching exhaustively on `_tag` has to account for middleware failures such as an expired-session error.
-- **RPCs whose middleware declares `requires` are queryable.** `query` infers the same types as `mutation` for them rather than resolving to `never`.
-- **Tag-selected flat clients infer correctly.** `AtomRpc.query` and `AtomRpc.mutation` built from a flat (union-of-tag) RPC client infer the selected RPC's actual payload and result types instead of `never`.
+- **Typed failures** include the RPC error, `RpcClientError`, and declared and client-side middleware errors. A streaming `PullResult` adds the stream error and `Cause.NoSuchElementError` for empty input. Protocol-layer acquisition failure becomes a defect (`Layer.orDie`); the standard RPC client also treats schema failures encoding payloads or decoding exits and chunks as defects.
+- **The service's `query` and `mutation` methods infer payloads and results by tag**, including tag unions and procedures with middleware requirements. Provide the protocol and required client services through the `protocol` layer.
 - **The atom types have names.** `AtomRpc.Query<R>` and `AtomRpc.Mutation<R>` are the types `query` and `mutation` return for an RPC `R` (they distribute over a union), so an exported atom can be annotated as `AtomRpc.Query<Rpc.ExtractTag<RpcGroup.Rpcs<typeof CompRpcs>, "getVestedEquity">>`. Selecting an RPC by tag no longer tests every RPC of the group, which keeps type-checking fast for large groups.
-- **`timeToLive: 0` opts out of idle retention**, exactly as in `AtomHttpApi`; omit the option to inherit the registry default.
+- **`timeToLive` follows [AtomHttpApi](#atomhttpapi)**, including the zero idle TTL of a reactivity wrapper unless you set retention explicitly.
 - **`staleTime` works as in `AtomHttpApi`** for non-stream RPCs (stale-while-revalidate, and `skipInitialRun` when hydrated); streaming pull queries ignore it.
-- **Stream-backed mutations invalidate on success only.** Reactivity keys of an atom `Stream` mutation are invalidated after successful completion, not on failure, defect, interruption, or replacement by a newer write.
-- **Mutations cannot target streaming RPCs** (the type is `never`); use `query` and pull.
+- **Mutations cannot target streaming RPCs** (the type is `never`); use `query` and pull. A separate `runtime.fn` returning a `Stream` can invalidate static keys on normal stream end, not on failure, interruption or replacement.
 
 **Reach for it when** your backend speaks Effect RPC and you want the frontend to consume it as atoms — including streaming procedures surfaced as incremental pull atoms.
 
@@ -320,9 +334,9 @@ const vested = CompRpcClient.query(
 
 `effect/reactivity/Hydration` — unstable
 
-Server-to-client state transfer for atoms. `Hydration.dehydrate(registry)` walks a registry and encodes every atom marked `Atom.serializable`; decoded-only HttpApi queries and non-stream RPC queries become serializable when given a `serializationKey`. Entries are keyed by that serialization key. With the default `encodeInitialAs: "ignore"`, or with `"value-only"`, the array is JSON-compatible; embed it only through a framework-safe escaped serialization channel, never raw string interpolation into a `<script>`. `Hydration.hydrate(registry, state)` preloads encoded values into another registry *before* atoms are first read, so the client renders without an initial refetch.
+`Hydration.dehydrate(registry)` visits serializable **nodes still in the registry**, not every atom definition. Keep the desired queries mounted through the snapshot. Decoded-only HTTP and non-stream RPC queries opt in with a serialization key; decoded-only HTTP and unary RPC **mutation** atoms are marked serializable automatically. Review the whole packet, including failures and retained values, before sending it to a browser.
 
-Mental model: freeze-dry the relevant cells on the server, ship the value packet in your HTML, and reconstitute it into the client registry. `encodeInitialAs: "promise"` instead attaches a live `resultPromise`; it is only for a streaming transport that preserves promises and must not be JSON-stringified or embedded as ordinary data.
+`encodeInitialAs: "ignore"` (default) skips `Initial`; `"value-only"` includes it. Transfer JSON through an escaped framework channel, never raw interpolation into a `<script>`. `"promise"` attaches a live `resultPromise` to initial entries and requires a promise-aware transport. `Hydration.hydrate` seeds another registry; **seeding alone does not prevent a refetch**.
 
 ```ts
 import { Hydration } from "effect/reactivity"
@@ -336,7 +350,7 @@ Hydration.hydrate(clientRegistry, packet)
 ```
 
 - **Seeded atoms still run by default.** A hydrated (or `Atom.initialValue`-seeded) effect or stream atom builds on first read or mount and runs its effect, because the dependencies it reads are only known once it has run. Pass `skipInitialRun: true` to `Atom.serializable({ key, schema, skipInitialRun })` or `Atom.initialValue(atom, value, { skipInitialRun: true })` to keep the seeded value until the atom is refreshed or a dependency changes; `get(...)` calls in the factory and `withReactivity` keys are still tracked, and an `Initial` seed never skips the run. A seed that is still *waiting* — a hydrated in-flight result — does not skip the run either: the client runs the effect so the result arrives, even with `skipInitialRun`.
-- **Newer client results are kept.** For an atom already in the registry, `hydrate` does not overwrite a non-`Initial` `AsyncResult` with an `Initial` one, or a `Success` with an older `Success` (compared by the results' timestamps). Plain values and failures are always applied, and the packet's `dehydratedAt` is not consulted. Existing subscribers are notified immediately.
+- **Only some results have ordering protection.** For an existing node, `hydrate` does not replace a non-`Initial` `AsyncResult` with `Initial`, or a `Success` with an older `Success` (compared by the results' timestamps). Plain values and failures lack this protection. The packet's `dehydratedAt` is not consulted. Accepted changes notify subscribers immediately, subject to atom equality.
 - **Decode failures fall back to client computation.** If hydration data fails schema decoding, or a streamed initial result cannot be encoded, the atom computes on the client instead of throwing or waiting forever.
 - **`Atom.Serializable` encodes to and decodes from `Schema.Json`**, matching the JSON codec `Atom.serializable` uses at runtime. Code that reads the encoded value directly may need to narrow it.
 
@@ -350,9 +364,9 @@ For custom serializable atoms, the codec covers the atom's complete value. In pa
 
 `effect/reactivity/Reactivity` — unstable
 
-The low-level invalidation engine that reactivity keys ride on. `Reactivity` is a `Context.Service` that maps arbitrary keys to handlers: `invalidate(keys)` runs every handler registered for those keys, `mutation(keys, effect)` wraps an effect so a successful run invalidates them, and `query(keys, effect)` / `stream(keys, effect)` expose an effect as a queue/stream that *reruns* whenever its keys are invalidated. It caches nothing — it is pure pub/sub for "this data changed."
+`Reactivity` connects successful writes to interested reads without caching values. The **service instance** takes keys first: `r.mutation(keys, effect)`, `r.query(keys, effect)`, `r.stream(keys, effect)`. The **module functions** take the effect first or pipe it in: `Reactivity.mutation(effect, keys)` or `effect.pipe(Reactivity.mutation(keys))`. Provide `Reactivity.layer` once to both sides.
 
-Mental model: the wiring under the magic. When an `AtomHttpApi` mutation lists `reactivityKeys: ["comp"]` and a query atom was built with matching keys, this service connects the write to the refetch. You rarely call it directly, but it explains how cache invalidation propagates and lets you wire key-based invalidation into non-atom Effects.
+For atoms, mount `runtime.atom(read).pipe(runtime.factory.withReactivity(keys))` and write to `runtime.fn(save, { reactivityKeys: keys })` in the same registry. An invalidation notifies current registrations; it is not replayed to future mounts and does not evict an independent `Cache`. The mutation does not wait for a successful refetch.
 
 ```ts
 import { Effect } from "effect"
@@ -367,33 +381,32 @@ const recordRaise = (rec: RaiseRecommendation) =>
 ```
 
 - **`Reactivity.Reactivity` is both the Context key and the branded service type.** There is no `Reactivity.Service` alias; annotate a dependency as `Reactivity.Reactivity`, and build a custom instance with `Reactivity.make` (it adds the `[Reactivity.TypeId]` brand) rather than an object literal.
-- **Keys may repeat.** A `query` or `stream` whose key list names the same key twice (or a record form that expands to a key you also listed) stores its handler once per key, and its scope cleanup does not fail on the repeat.
-- **Reruns are serialized and coalesced.** While one rerun is in flight, further invalidations collapse into a single pending rerun, and a query matched by several invalidated keys reruns once per invalidation or batch flush.
-- **A failed query stops rerunning.** When a `query` (or `SqlClient.reactiveMailbox`) run fails, later invalidations do not rerun it and pending reruns are discarded.
-- **Invalidations inside a SQL transaction wait for the outermost commit** and are dropped on rollback.
+- **Match the intended rows.** `{ employee: [42] }` expands to both `employee` and `employee:42`. Register the list on `["employee"]` and that row on `["employee:42"]`; using the record for every row subscription would refresh all rows. Strings, numbers, bigints and booleans match by string form; other values use a hash, not a second equality check.
+- **`query` and `stream` run once immediately when started.** The scoped queue or stream receives successes. While a run is active, repeated invalidations queue at most one rerun. Failure ends the subscription, including pending work; handle recoverable errors inside the read if it should keep listening. This is not the lifetime of an atom, which can refresh again after a failure.
+- **Batching is not rollback.** `r.withBatch(effect)` runs each matching handler once on exit, even if a later step fails. `invalidateUnsafe` bypasses batching. With `SqlClient.makeWithTransaction`, effectful invalidations through the transaction's context instead wait for outermost commit, run individually and are dropped on rollback. An instance captured outside the transaction does not defer.
 - **Keys can be typed.** Augment `Reactivity.Keys` (`declare module "effect/reactivity/Reactivity" { interface Keys { readonly employee: number } }`) and the public reactivity APIs — `Reactivity.mutation` / `query` / `invalidate`, `Atom` reactivity options, `AtomHttpApi`, `AtomRpc`, `SqlClient.reactive`, and `EventLog.groupReactivity` — reject undeclared key names and mismatched ids. With no keys declared, any keys are accepted. Methods on the `Reactivity` service instance still accept any key, for keys known only at runtime.
 
 **Reach for it when** you need key-based invalidation outside the atom layer (e.g. a SQL repo), or to understand what `reactivityKeys` are doing.
 
 ## Framework bindings
 
-React apps use Atom with `@effect/atom-react`; a UI written entirely in Effect can use `effect/ui` instead — see [User Interfaces with effect/ui](ui#choosing-effect-ui).
+React apps use Atom with `@effect/atom-react`. In `effect/ui`, bridge existing atoms via [`UiAtom.share` or `UiAtom.family`](ui#uiatom) with the same registry. Prefer a component Model, provider or Query for state owned entirely by the component tree.
 
 The core above is framework-agnostic. Each binding (1) provides an `AtomRegistry` through the framework's context and (2) exposes hooks/primitives that subscribe a component to that registry.
 
-- **pkg @effect/atom-react** — React hooks + `RegistryProvider`. Peer range: `react >=19.0.0 <20.0.0` and `scheduler >=0.25.0 <0.29.0` (relaxed from `react >=19.2.7`, so any React 19 works). `useAtomValue(atom)` reads, `useAtom(writable)` returns `[value, set]`, `useAtomSet` / `useAtomRefresh` / `useAtomMount` give write/refresh/keep-alive without subscribing, and `useAtomSuspense` reads an `AsyncResult` atom through React Suspense. `HydrationBoundary` applies dehydrated state; `ScopedAtom.make` makes a subtree-local atom. `RegistryProvider`'s `initialValues` accepts `[atom, value, { skipInitialRun }]` tuples. Atom writes triggered while React renders (for example an atom whose initializer sets another atom) are deferred, so other components do not update during render.
+- **pkg @effect/atom-react** — React hooks + `RegistryProvider`. Peers: `react >=19.0.0 <20.0.0` and `scheduler >=0.25.0 <0.29.0`. `useAtomValue(atom)` reads, `useAtom(writable)` returns `[value, set]`, and `useAtomSet` / `useAtomRefresh` / `useAtomMount` mount without rendering the value. `HydrationBoundary` applies dehydrated state; `ScopedAtom.make` creates subtree-local atoms. The provider's `initialValues` accepts `[atom, value, { skipInitialRun }]` tuples. If an atom initializer writes another atom during a React snapshot read, React subscriber **notifications**, not the writes, are deferred.
 
 - **pkg @effect/atom-solid** — The Solid 2 binding (`solid-js` ^2.0.0; Solid 1 is not supported). `useAtomValue(() => atom)` returns an accessor and `useAtom(() => writable)` an accessor/setter tuple; read an `AsyncResult` atom with `useAtomValue` and match on the result. Supply a registry with `<RegistryContext value={registry}>` or `<RegistryProvider>`. **Migration:** `useAtomResource` was removed, and `<RegistryContext.Provider value={registry}>` becomes `<RegistryContext value={registry}>`. `RegistryProvider` may leave `defaultIdleTTL` undefined, matching React: unused atoms are then cleaned up immediately instead of lingering for a provider-imposed TTL.
 
 - **pkg @effect/atom-vue** — The Vue binding. `useAtomValue(() => atom)` returns a readonly `Ref`, while `useAtom(() => writable)` returns a readonly `Ref` plus a setter through Vue's provide/inject registry.
 
-In every binding, a setter in `promise` or `promiseExit` mode resolves with the atom's *next settled* result, not a result tied to that write; serialize writes when each caller needs its own result.
+In every binding, `promise` and `promiseExit` setters observe the atom's *next settled* result, not a result tied to that write. `promise` rejects on failure; `promiseExit` resolves with the `Exit`. Serialize writes when each caller needs its own result.
 
 ## @effect/atom-react in practice
 
 `@effect/atom-react` — pkg
 
-Hooks built on `React.useSyncExternalStore` that read from the nearest `RegistryContext`. Wrap your tree in `RegistryProvider`; it creates one registry, accepts an optional `defaultIdleTTL`, and schedules whole-registry disposal 500 ms after unmount so an immediate remount can reuse it. The provider does not impose an idle TTL unless you pass one. The fallback context uses a standalone registry with a 400 ms default idle TTL, so a lone hook still works without a provider.
+React reads the nearest `RegistryContext`. `RegistryProvider` creates one registry per provider instance, reads options only at creation, keeps it live while hidden by React `Activity`, and schedules disposal 500 ms after unmount. A new provider instance gets a new registry. The provider imposes no idle TTL unless configured; the shared fallback registry has a 400 ms default. Do not use that fallback for per-request SSR state.
 
 Mental model: the hooks are the only React-specific code. `useAtomValue` subscribes and re-renders on change; `useAtom` adds a setter; `useAtomSuspense` throws a promise while the result is `Initial` so a `<Suspense>` boundary shows the fallback (and throws the squashed cause for an error boundary unless you pass `includeFailure`).
 
@@ -430,7 +443,7 @@ export function App() {
 
 ### End-to-end: effectful atom → AsyncResult → React
 
-A query atom from `AtomHttpApi` (or an RPC client) produces an `AsyncResult`; the component reads it with `useAtomValue` and renders the four states with `AsyncResult.matchWithWaiting`. No `useEffect`, no manual loading flags, no race conditions.
+The component reads an `AsyncResult` with `useAtomValue`. `matchWithWaiting` lets it distinguish an empty first load from refreshing an existing summary. The endpoint declares no typed errors, so request failures here reach `onDefect` rather than `onError`.
 
 ```tsx
 import { Option } from "effect"

@@ -1,6 +1,6 @@
 # Services, Context & Layers
 
-The `R` in `Effect<A, E, R>` is a typed set of required services. **Context** holds those services, **Layer** is the recipe for constructing them (with dependencies and lifecycles), and the runtime blocks execution until every requirement is satisfied.
+The `R` in `Effect<A, E, R>` names the services the program still needs. **Context** holds their implementations; a **Layer** describes how to build and release them. The ordinary runners require `R = never` at compile time. There is no runtime wait for missing services: bypass the types and a missing lookup dies.
 
 > **Official examples:** Effect's release-matched [`ai-docs` service examples](https://github.com/Effect-TS/effect/tree/effect%404.2.1/ai-docs/src/01_effect/03_services) cover `Context.Service`, `Context.Reference`, Layer composition, and dynamically constructed Layers.
 
@@ -8,7 +8,7 @@ The `R` in `Effect<A, E, R>` is a typed set of required services. **Context** ho
 
 ![Diagram: Layers build dependencies first (Config, Database, Repository, HttpServer), the program runs with the services, and teardown releases them in reverse order](/diagrams/layer-build-teardown.svg)
 
-_A Layer graph builds dependencies first and each Layer once per memo map; when the owning Scope closes, everything it built is released in reverse order._
+_Dependencies build first and outlive their consumers. A shared pool closes after its last user releases it; independent branches have no relative teardown order._
 
 ## Context
 
@@ -18,7 +18,9 @@ A type-safe, immutable map from service tags to implementations. Declare service
 
 **Mental model.** A `Map<Tag, Impl>` whose keys are tracked at the type level, so requirements accumulate in `R` until provided.
 
-Contexts are implemented as immutable overlays: `Context.add` is constant-time and later bindings shadow earlier ones; `Context.get` also resolves a `Context.Reference`'s default. After a bounded number of `add` overlays (8 by default) the context is rebased into one flat map; `Context.makeUnsafe(map, { maxDepth })` tunes that bound for a context built from a raw `Map` — lower makes lookups cheaper, higher makes additions to a large base cheaper — and contexts derived with `add`, `pick`, `omit`, and `merge` keep it. Layers combine contexts with `mergeAll`, which uses the default, so set it on a final context rather than inside a layer. Compose through public `add`, `merge`, `pick`, and `omit` operations—the old mutation and unsafe-reference internals are not public APIs.
+`Context.add` shadows an earlier binding without mutating the original context. `Context.merge(left, right)` prefers the right binding on a collision. `Context.get` also resolves a `Context.Reference`'s default.
+
+Most additions use a small overlay instead of copying the whole map. A new key beyond the depth limit (8 by default) triggers a rebase; repeated lookups into the base can also flatten an overlay. `Context.makeUnsafe(map, { maxDepth })` tunes this tradeoff and **retains** the supplied `Map`, so do not mutate it afterwards. `add`, `pick`, `omit`, and `merge` preserve the depth setting; `mergeAll` uses the default.
 
 ```ts
 import { Context, Effect, Layer, Schema } from "effect"
@@ -96,7 +98,7 @@ The service shape is the part of a capability that every caller, fake, and futur
 
 - **Name the service for a business capability and its methods with domain verbs** — `RaiseApprovals.submit` tells a reviewer what may happen; `Manager.execute` or generic CRUD hides it.
 - **Every method returns an `Effect` whose `E` lists the expected failures, and no method throws** — a `throw` inside a method body becomes a defect, so an upstream `Effect.catchTag` never sees it. Fakes obey the same rule (`Effect.fail(new HrisUnavailable(...))`, not `throw`); otherwise tests exercise a different failure channel than production.
-- **Public methods have `R = never`** — configuration, clients, other services, and `Scope` are construction needs, so they belong to the Layer's inputs. A method typed `Effect<A, E, PayrollClient>` forces every caller and every test to provide `PayrollClient`, and an implementation that does not need it becomes a breaking change.
+- **Prefer `R = never` for self-contained operations.** Capture construction inputs such as a shared `PayrollClient` in the Layer so callers and tests need not provide them. Keep a genuine **call-time** requirement visible: a method lending a connection to the caller can require `Scope`, and a method reading the current principal must not capture one request's identity when building an application-wide service.
 - **Do not leak the implementation through parameters or fields** — no transaction handle, SQL client, logger, mutable state, or concrete class in the shape. If callers must pass one, the boundary is in the wrong place.
 - **One service per capability, not per method** — split when consumers use unrelated halves or implementations vary independently, not to make mocking easier.
 
@@ -196,11 +198,11 @@ const fakes = Context.make(Directory, hrisDown).pipe(
 const closedWithContext = Effect.provide(notifyManager("e42"), fakes)
 ```
 
-**Provide live implementations only at application or module edges, and fakes only at test edges.** An `Effect.provide(PayrollClient.layer)` or `Effect.provideService(PayrollClient, liveClient)` buried inside a reusable function makes `R` look clean while hard-wiring production I/O: tests silently reach the network, callers cannot substitute a recorder or a retrying client, and each call is its own Layer build (see [What is shared, and what is rebuilt](#what-is-shared-and-what-is-rebuilt)). It is the Effect spelling of `new HttpClient()` inside a function body.
+**Provide live implementations at application or module edges, and fakes at test edges.** An `Effect.provide(PayrollClient.layer)` or `Effect.provideService(PayrollClient, liveClient)` buried inside a reusable function makes `R` look clean while hard-wiring production I/O. Tests silently reach the network and callers cannot substitute a recorder. The Layer form can also repeat construction on every call (see [What is shared, and what is rebuilt](#what-is-shared-and-what-is-rebuilt)).
 
 ### Optional services
 
-`Effect.serviceOption(Service)` returns `Effect<Option<Shape>>` and does **not** add the service to `R`. Use it for a capability the host may or may not install — an audit sink, a plugin, a telemetry hook — and handle both branches. Contrast it with a [`Context.Reference`](#references), which is always present because it has a default. The trade-off is that the compiler will not remind anyone to provide an optional service.
+`Effect.serviceOption(Service)` returns `Effect<Option<Shape>>` and does **not** add the service to `R`. Use it for a capability the host may or may not install — a plugin or telemetry hook — and handle both branches. With a [`Context.Reference`](#references) it returns `Some` even when only the default exists. The compiler will not remind anyone to install an optional service, so use an ordinary required lookup for a mandatory audit trail.
 
 ```ts
 import { Context, Effect, Option } from "effect"
@@ -238,7 +240,7 @@ class OfferLetterTemplates extends Context.Service<OfferLetterTemplates>()("hr/O
 }
 ```
 
-Name the dependency-free Layer `layerNoDeps` and reserve `layer` for the variant with its unambiguous production dependencies provided. (The official guides call the first one `layerWithoutDependencies`; it is a naming convention, not an API.) Prefer the explicit shape parameter, as in `Hris` above, when the contract should be reviewed separately from any implementation.
+`layerNoDeps` means **no dependencies wired in**, not “requires nothing”: here `FileSystem` is still an input. Reserve `layer` for the variant with its unambiguous production dependencies provided. (The official guides call the first one `layerWithoutDependencies`; it is a naming convention, not an API.) Prefer the explicit shape parameter, as in `Hris` above, when the contract should be reviewed separately from any implementation.
 
 > **Note:** A few unstable library services — `LanguageModel`, `EmbeddingModel`, `Chat`, and `Reactivity` — have branded shapes that carry a `[TypeId]` field. Build custom implementations and fakes with the module's own constructors (for example `LanguageModel.make`) rather than an object literal, so the brand is present.
 
@@ -294,9 +296,9 @@ const HrisLayer = Layer.unwrap(
 const main = Layer.launch(CompPlanningServer.pipe(Layer.provide(AppLayer)))
 ```
 
-Use when assembling a dependency graph or tying acquisition/release to a service's lifetime.
+`HrisLayer` above illustrates a separate choice. To actually honor `HRIS_SANDBOX`, provide that same `HrisLayer` value to both branches instead of `Hris.layer`. Defining a Layer does not install it.
 
-Official guides: [Managing Layers](https://effect.website/docs/v4/requirements-management/layers) (it names the dependency-free Layer `layerWithoutDependencies`; the actual property is `layerNoDeps`), [Layer Memoization](https://effect.website/docs/v4/requirements-management/layer-memoization) (its "providing locally" section describes only the sibling case; nested reuse and `{ local: true }` are covered below).
+Official guides: [Managing Layers](https://effect.website/docs/v4/requirements-management/layers) (it uses the name `layerWithoutDependencies`), [Layer Memoization](https://effect.website/docs/v4/requirements-management/layer-memoization) (its "providing locally" section describes only the sibling case; nested reuse and `{ local: true }` are covered below).
 
 ### Resourceful services
 
@@ -310,7 +312,7 @@ class PayrollUnavailable extends Schema.TaggedError<PayrollUnavailable>()("Payro
 }) {}
 
 interface PayrollConnection {
-  readonly submit: (runId: string) => Promise<void>
+  readonly submit: (runId: string, signal: AbortSignal) => Promise<void>
   readonly close: () => Promise<void>
 }
 declare const connectPayroll: (url: URL, token: string) => Promise<PayrollConnection>
@@ -325,36 +327,38 @@ class PayrollGateway extends Context.Service<PayrollGateway, {
     const connection = yield* Effect.acquireRelease(
       Effect.tryPromise({
         try: () => connectPayroll(url, Redacted.value(token)),
-        catch: (cause) => new PayrollUnavailable({ reason: String(cause) })
+        catch: () => new PayrollUnavailable({ reason: "connection failed" })
       }),
       (open) => Effect.promise(() => open.close())
     )
     return PayrollGateway.of({
       submitRun: (runId) =>
         Effect.tryPromise({
-          try: () => connection.submit(runId),
-          catch: (cause) => new PayrollUnavailable({ reason: String(cause) })
+          try: (signal) => connection.submit(runId, signal),
+          catch: () => new PayrollUnavailable({ reason: "submission failed" })
         })
     })
   }))
 }
 ```
 
-- **`Layer.succeed` packages a finished value, so it cannot express teardown.** Anything that must be closed needs `Layer.effect` with a scoped constructor.
+- **Construction and use fail separately.** `connectPayroll` failing prevents the Layer from building; a rejected `submit` fails just that call. The adapter forwards cancellation to `submit` and avoids copying potentially sensitive driver messages into errors. A rejected `close()` is a defect here.
+- **Bracket each allocation separately.** By default `acquireRelease` masks interruption through acquisition and finalizer registration. The driver must bound connection and close times and clean up any partial allocation if connection fails: there is no handle to release until acquisition succeeds.
+- **`Layer.succeed` packages a finished value, so it cannot express teardown.** Anything that must be closed needs an owner, typically `Layer.effect` with a scoped constructor.
 - **There is no `Layer.scoped`.** `Layer.effect` already handles a `Scope` requirement.
-- **Match the resource's lifetime to the Layer's owner.** Building the client or repository stack inside a request handler closes correctly on every request and still turns a traffic spike into a connection spike. App-lifetime resources belong in the application graph; per-key resources belong in a [`LayerMap`](#layermap).
+- **Match the resource's lifetime to the Layer's owner.** A client built anew for each request can turn a traffic spike into a connection spike even with perfect cleanup. App-lifetime resources belong in the application graph; per-key resources belong in a [`LayerMap`](#layermap).
 
 ### What is shared, and what is rebuilt
 
-A **memo map** records each layer value it has built and hands the same result to every later request for that value. Entries are reference-counted: when the last scope using one closes, the entry is removed and the layer's finalizers run. "Is this pool shared?" therefore means "do both requests reach the same memo map, with the same layer value, while the first build is still alive?"
+A **memo map** shares a memoized Layer's in-flight build and its result. Entries are reference-counted: when the last scope using one closes, the entry is removed and the layer's finalizers run. Ask: “Do both requests reach the same live entry for the same Layer object?” The **input context is not part of the key**: supplying two different configurations to the same client Layer in one graph can give both branches the first client's settings. Use a distinct constructor Layer per configuration or isolate the varying part with `Layer.fresh`.
 
-Every `Effect.provide(layer)` builds with a memo map **forked from the fiber's current one** — the map installed by an enclosing layer build — or with a new map when there is none. A fork reads its parent's entries and writes only to itself. The following counts were measured with an acquisition counter:
+By default `Effect.provide(layer)` builds with a memo map **forked from the fiber's current one** — the map installed by an enclosing Layer build — or with a new map when there is none. A fork reads its parent's entries and writes only to itself. These are the acquisition counts for a memoized constructor such as `Layer.effect`:
 
 | Situation | Builds of `PoolLive` | Why |
 | --- | --- | --- |
 | One build reaches the same layer value through several branches (`merge`, `provide`, `provideMerge`, or `Effect.provide([A, B])`) | 1 | One memo map, one identity. |
 | Two equivalent layer *expressions* (a layer-returning function called twice, an inline `Layer.effect(...)` repeated) | 2 | Different identities. |
-| Two sibling `Effect.provide(PoolLive)` calls — sequential or concurrent, even under a shared outer provide of *other* layers | 2 | Each call writes to its own fork, siblings never see each other's entries, and a sequential sibling has already released its pool. |
+| Two sibling `Effect.provide(PoolLive)` calls — sequential or concurrent — with no live ancestor entry for `PoolLive` | 2 | Each call writes to its own fork. Siblings never see each other's entries, but both can reuse an ancestor's pool if present. |
 | `Effect.provide(PoolLive)` nested inside a region whose enclosing build already built `PoolLive`: an outer `Effect.provide`, a `ManagedRuntime`, or a chained `.pipe(Effect.provide(A), Effect.provide(B))` | 1 | The inner build finds the live entry in the parent map — even when the outer graph kept the pool private with `Layer.provide`. |
 | The same nested provide with `{ local: true }` | 2 | A brand-new memo map: the whole provided graph, dependencies included, is rebuilt and then released when that effect ends. |
 | `Layer.fresh(layer)` inside a build | one more | The wrapped layer is built with a new memo map, so it and its dependencies are private to that branch. |
@@ -375,20 +379,21 @@ const PayrollPoolLive = Layer.effect(
 )
 const poolId = PayrollPool.useSync((pool) => pool.id)
 
-// Siblings: two builds, two pools — [1, 2].
+// Siblings: two builds, two pools — [1, 2] if run first.
 const siblings = Effect.all([
   Effect.provide(poolId, PayrollPoolLive),
   Effect.provide(poolId, PayrollPoolLive)
 ])
 
-// The same two provides under one enclosing build reuse its pool — [1, 1].
+// Both reuse the enclosing pool — [3, 3] if run after siblings.
 const nested = siblings.pipe(Effect.provide(PayrollPoolLive))
 
 // Deliberate isolation: a private pool, released when this effect ends.
 const isolated = Effect.provide(poolId, PayrollPoolLive, { local: true })
 ```
 
-- **Provide the application graph once, at the edge** (or build one [`ManagedRuntime`](fibers-scopes-runtimes#managedruntime)). "Build once, share, release at shutdown" comes from a single enclosing build, not from repeating `Effect.provide(sameLayer)` next to each use. A per-request or per-handler `Effect.provide(DbLive)` opens a pool per request.
+- **Provide the application graph once, at the edge** (or build one [`ManagedRuntime`](fibers-scopes-runtimes#managedruntime)). Without a live ancestor entry, a per-handler `Effect.provide(DbLive)` opens a pool per request.
+- **Rebuilding is not cloning.** Even `Layer.fresh(Layer.succeed(Store)(existingMap))` returns `existingMap`. Allocate mutable state inside `Layer.sync` or `Layer.effect` if a new build must start empty.
 - **Sharing is the resource-safety default.** Without it every dependent service would open its own client and register its own finalizer: a connection storm under load and more to unwind on failure.
 - **A build that is interrupted still completes its memo-map entry.** Every requester already waiting on that layer value — including the one that triggered the build — receives the same interrupted `Exit` instead of hanging, and the shared entry is released once the owning scope closes.
 - **`{ local: true }` and `Layer.fresh` are for required isolation** — per-tenant, per-test, or per-transaction resources. Never reach for them to silence a type error; they duplicate pools, caches, and subscriptions.
@@ -413,7 +418,7 @@ Before composing, inventory each Layer: what it **provides**, what it **requires
 
 ### Observing and recovering construction
 
-Layer construction is where startup failures surface: missing configuration, an unreachable database, a rejected credential. `Layer.tap` and `Layer.tapError` log those moments without changing the layer's type; `Layer.catch`, `catchTag`, and `catchCause` swap in a fallback layer; `Layer.orDie` declares the failure unrecoverable.
+Layer construction is where startup failures surface: missing configuration, an unreachable database, a rejected credential. `Layer.tap` and `Layer.tapError` can log those moments without changing the output services. A fallible observer adds its own errors and requirements; the observer can run once per use even when the underlying acquisition is shared. Count acquisitions **inside** the constructor, not in a `tap` on the Layer. `Layer.catch`, `catchTag`, and `catchCause` swap in a fallback layer; `Layer.orDie` declares the failure unrecoverable.
 
 ```ts
 import { Context, Effect, Layer, Schema } from "effect"
@@ -452,10 +457,11 @@ The service-side rules are short; the strategy (stub, fake, recording fake, fail
 
 `effect/LayerMap` — unstable
 
-A service that lazily builds, caches, and tears down layers keyed by a value. Creates resources on first use per key, releases them after an idle timeout.
+A service that lazily builds, caches, and tears down layers keyed by a value. By default the last borrower closing its scope releases the entry immediately. Set `idleTimeToLive` to keep it between requests.
 
 **Mental model.** A `Map<Key, Layer>` with reference-counting and TTL: request key `k`, get its services; when `k` is idle long enough, its resources are finalized.
 
+<!-- effect-example id=layer-map.department-service check=contextual -->
 ```ts
 import { Effect, Layer, LayerMap } from "effect"
 
@@ -463,25 +469,16 @@ import { Effect, Layer, LayerMap } from "effect"
 // CompData holds the department's comp bands and merit budget loaded from the HRIS.
 class DeptCompData extends LayerMap.Service<DeptCompData>()("hr/DeptCompData", {
   lookup: (departmentId: string) =>
-    CompBandLayer.pipe(Layer.provide(configForDepartment(departmentId))),
+    Layer.fresh(CompBandLayer).pipe(Layer.provide(configForDepartment(departmentId))),
   idleTimeToLive: "5 minutes"
 }) {}
 
-// Process a merit-increase recommendation for an employee.
-// LayerMap.Service.get(key) returns a Layer — use Effect.provide to run
-// an effect with that department's comp-data context.
-const processMeritRaise = Effect.fn("processMeritRaise")(
-  function*(employeeId: string, departmentId: string) {
-    const employee = yield* Effect.provide(
-      lookupEmployee(employeeId),
-      DeptCompData.get(departmentId)
-    )
-    return yield* Effect.provide(
-      validateAgainstBand(employee),
-      DeptCompData.get(departmentId)
-    )
-  }
-)
+// Borrow once so lookup and validation use the same entry even across invalidation.
+const processMeritRaise = (employeeId: string, departmentId: string) =>
+  lookupEmployee(employeeId).pipe(
+    Effect.flatMap(validateAgainstBand),
+    Effect.provide(DeptCompData.get(departmentId))
+  )
 ```
 
 Use when you need dynamic, per-key dependency graphs — multi-tenant apps, per-shard connections, or any resource set not known up front.
@@ -492,15 +489,20 @@ Use when you need dynamic, per-key dependency graphs — multi-tenant apps, per-
 | `contextEffect(key)` | The same entry as a scoped `Context` value, for manual wiring. |
 | `contextEffectOption(key)` | Retains the entry **only if it is already cached** and returns `Option.none()` otherwise — no build is started, and an in-flight build is awaited. Use it for "flush this tenant's resources if they exist" paths. |
 | `invalidate(key)` | Drops the entry; current borrowers keep their context until their scopes close. |
-| `preloadKeys` / `preload: true` (`layers` form) | Builds those entries while the `LayerMap` layer itself is built, so a lookup failure also appears in the service layer's error type and fails startup; `get`, `contextEffect`, and `invalidate` keep the lookup error type as well. A key whose resolved `idleTimeToLive` is zero is skipped — including when no TTL was specified at all — so give preloaded keys an explicit, non-zero `idleTimeToLive` or they are built lazily on first use instead. |
+| `preloadKeys` / `preload: true` (`layers` form) | Builds selected entries at startup and exposes lookup failures in the construction error type. A zero idle TTL (the default) skips preload for that key. `get`, `contextEffect`, and `contextEffectOption` can fail with the lookup error; `invalidate` has no typed error. |
 
-All keys of one `LayerMap` build against a single memo map forked from the one that built the `LayerMap`, so a dependency layer value that several keys share — and anything the enclosing application build already constructed — is built once, not per key.
+**The key isolates the cache entry, not every Layer inside it.** All keys use a single memo map forked from the creation context. Without `Layer.fresh` above, the second department could reuse the first department's live `CompBandLayer`, despite providing different config. The fresh constructor runs once per entry, not once per borrower. Provide `DeptCompData.layer` around the application, not separately around each call. Keep genuinely shared services, such as an HTTP client, outside the fresh subgraph.
 
 ## LayerRef
 
 `effect/LayerRef` — unstable
 
-The unkeyed counterpart to `LayerMap`: a refreshable, reference-counted cache for one layer-built service context. `LayerRef.make(layer)` builds lazily on first scoped borrow, shares the context, optionally keeps it alive while idle, and lets you invalidate or refresh it. Existing borrowers keep their old context until their scopes close; the next borrow receives the rebuilt one — each rebuild forks the memo map captured at creation, so it never reuses the context a borrower still holds. Without `preload` (it defaults to `false`), creation never builds the layer, so `LayerRef.make` cannot fail with the build error and a build failure surfaces on the first borrow instead; with `preload: true`, or a `boolean` that may be `true`, the build error is part of `make`'s (and `LayerRef.Service`'s layer's) error type.
+The unkeyed counterpart to `LayerMap`: a reference-counted cache for one layer-built context. `LayerRef.make(layer)` builds on the first scoped borrow. `invalidate` retires the current entry; existing borrowers keep it until they release it. New acquisitions fork the memo map captured at creation, so dependencies already built by that parent can still be shared. Do not also build the very Layer you want to rotate in that parent.
+
+- `refresh` invalidates **before** trying a new borrow. If that build fails, new callers do not fall back to the retired entry.
+- `preload: true` runs a refresh during creation. A `true` or possibly-true `preload` puts the build error in the constructor's error type; the default `false` defers it to borrowing.
+- Both `preload` and `refresh` release their temporary borrow. Without `idleTimeToLive`, a successful build with no other borrowers closes immediately. Give it a TTL to keep the new instance warm.
+- `invalidationSchedule` schedules invalidation, or a refresh when preloading is enabled.
 
 ```ts
 import { Context, Effect, Layer, LayerRef } from "effect"
@@ -535,19 +537,21 @@ For application wiring, `LayerRef.Service` creates a named service with static `
 
 `effect/References` — stable
 
-The registry of built-in, fiber-scoped runtime settings: log annotations and levels, tracer flags/annotations/links, scheduler-yield controls, active loggers, and unhandled-error reporting. They are implemented as `Context.Reference`s — values with defaults that flow down the fiber tree and can be locally overridden.
+The registry of built-in, fiber-scoped runtime settings: log annotations and levels, tracer flags/annotations/links, active loggers, and unhandled-error reporting. They are implemented as `Context.Reference`s — values with defaults that flow down the fiber tree and can be locally overridden. Scheduler-yield controls live in [`Scheduler`](fibers-scopes-runtimes#scheduler).
 
 **Mental model.** Dynamically-scoped configuration. Unlike a service (which must be provided), a reference always has a default; an override applies only to the wrapped effect and its child fibers.
 
 ```ts
 import { Context, Effect, References } from "effect"
 
-// Define an ambient review-cycle reference with a lazy default.
-// v4 form: Context.Reference is a plain function — pass the key and options directly.
-// Class-extension form keeps the ergonomics of yield* CurrentReviewCycle.
-class CurrentReviewCycle extends Context.Reference("hr/CurrentReviewCycle", {
-  defaultValue: () => ({ cycleId: "default", year: new Date().getFullYear(), phase: "planning" as const })
-}) {}
+// Use a stable fallback, not a clock read cached on first lookup.
+const CurrentReviewCycle = Context.Reference<{
+  readonly cycleId: string
+  readonly year: number
+  readonly phase: "planning" | "approval"
+}>("hr/CurrentReviewCycle", {
+  defaultValue: () => ({ cycleId: "default", year: 2025, phase: "planning" })
+})
 
 const annotateMeritLog = Effect.gen(function*() {
   const cycle = yield* CurrentReviewCycle     // uses default unless overridden
@@ -572,7 +576,7 @@ const quietBatch = Effect.provideService(
 )
 ```
 
-Use when you want ambient, overridable context that is not a hard requirement — request correlation ids, feature toggles, log policy, tracing policy, or low-level scheduler tuning. Put operation-specific concurrency on `Effect.forEach`, `Effect.all`, stream combinators, and the other APIs that expose a `concurrency` option.
+**The default is lazy and cached on the reference, not recomputed for each fiber.** A mutable default would be shared by unrelated requests. Install a fresh value at the request boundary instead. Forked fibers inherit the override; restoring the parent does not revoke a value a child already inherited. Put operation-specific concurrency on `Effect.forEach`, `Effect.all`, stream combinators, and the other APIs that expose a `concurrency` option.
 
 ### Default services
 
@@ -586,7 +590,9 @@ Five everyday capabilities are `Context.Reference`s with live defaults. That is 
 | `Random.Random` | `Math.random` | `Random.withSeed(seed)` for a reproducible sequence | [Random](../concurrency/scheduling-time#random) |
 | `Tracer.Tracer` | In-memory native tracer that exports nothing | An exporter layer such as OTLP | [Tracer](../operations/observability#tracer) |
 
-Override any reference for one effect with `Effect.provideService(Ref, value)`, transform the current value with `Effect.updateService(Ref, f)`, or hold an override until the surrounding scope closes with `Effect.updateServiceScoped(Ref, f)` (it requires `Scope` and restores the previous value on close). An override installed through a Layer follows the Layer rules above: it reaches the layers it is provided *beneath* and the effect the graph is provided to, not its `Layer.merge` siblings.
+For one effect, override a reference with `Effect.provideService(Ref, value)` or transform it with `Effect.updateService(Ref, f)`. `Effect.updateServiceScoped(Ref, f)` changes the calling fiber's value and registers cleanup in the current `Scope`. On close it restores the original only if the current value is still `===` the installed value. Use `{ reset: (original, updated, current) => … }` to reconcile intervening changes.
+
+A Layer override reaches its dependents, not its `Layer.merge` siblings. To affect the final program too, keep the override in the output with `Layer.provideMerge` or supply it around the whole program.
 
 Official guide: [Default Services](https://effect.website/docs/v4/requirements-management/default-services).
 
@@ -594,34 +600,32 @@ Official guide: [Default Services](https://effect.website/docs/v4/requirements-m
 
 `effect/Resource` — stable
 
-A scoped value that can **refresh itself**. `Resource.auto(acquire, schedule)` acquires a value and re-acquires it on a `Schedule`; `Resource.get` reads the latest successfully stored result. `Resource.manual` provides the same caching with explicit refreshes.
+A scoped value that can **refresh itself**. `Resource.auto(acquire, schedule)` acquires immediately, then refreshes on each recurrence of the schedule. `Resource.get` reads the stored result. `Resource.manual` provides the same caching with explicit refreshes.
 
 **Mental model.** A `Ref` whose contents are produced by an effect and rebuilt on a timer.
 
+<!-- effect-example id=resource.auto-refresh check=contextual -->
 ```ts
-import { Effect, Schedule } from "effect"
-import { Resource } from "effect"
+import { Context, Effect, Layer, Resource, Schedule } from "effect"
 
-// Fetch the full CompBand table from the HRIS and refresh it every hour.
-// Give the acquisition its own retry/recovery if automatic refresh must survive failures.
-const program = Effect.gen(function*() {
-  const compBands = yield* Resource.auto(
-    fetchCompBandsFromHris,           // Effect<ReadonlyMap<number, CompBand>, HrisUnavailable>
-    Schedule.spaced("1 hour")
-  )
+// The application Layer owns the refresh fiber, not each request.
+class BandCatalog extends Context.Service<BandCatalog>()("hr/BandCatalog", {
+  make: Effect.gen(function*() {
+    const bands = yield* Resource.auto(fetchCompBandsFromHris, Schedule.spaced("1 hour"))
+    const snapshot = Resource.get(bands)
+    yield* snapshot // fail startup if no initial catalog is available
+    return { snapshot }
+  })
+}) {
+  static readonly layer = Layer.effect(this, this.make)
+}
 
-  // Read the latest successfully stored comp bands.
-  const bands = yield* Resource.get(compBands)
-
-  // Validate an employee's proposed raise against the current band for their level.
-  const employee = yield* hris.getEmployee("e42")
-  const band = bands.get(employee.level)
-  if (band && employee.baseSalary > band.max) {
-    return yield* Effect.fail(new BandViolation({ employeeId: "e42", proposedSalary: employee.baseSalary }))
-  }
-})
+// Each execution reads the current snapshot; it does not start another refresh loop.
+const readBands = BandCatalog.use((catalog) => catalog.snapshot)
 ```
 
 Use when a value must be kept current in the background — OAuth tokens, rotating signing keys, periodically-reloaded data snapshots.
 
-> **Failure semantics:** construction captures the initial acquisition as an `Exit`, so `Resource.manual` / `auto` can return a handle even when that acquisition fails; the first `Resource.get` then fails with the stored error. A later failed `Resource.refresh` fails that call but leaves the previously stored value intact. In `Resource.auto`, refresh is the effect repeated by the schedule, so an unhandled acquisition failure ends the automatic refresh fiber. Add retry/recovery to `acquire` when refreshing must continue through transient failures.
+**Failure semantics.** Construction stores the initial `Exit`, even a failure. `get` replays that failure until a refresh succeeds, so check `get` before publishing readiness if the first snapshot is mandatory. A failed manual `Resource.refresh` fails that call without replacing the stored result. `Resource.auto` ignores refresh failures and continues on the next recurrence. Instrument `acquire` if stale data must trigger an alert.
+
+**A read is not a lease.** Replacement releases the old acquisition even if code still holds a value from `get`. Use this for immutable snapshots. For a pool or client that must remain open for earlier borrowers during rotation, use [`LayerRef`](#layerref).

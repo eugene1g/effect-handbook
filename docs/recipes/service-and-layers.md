@@ -11,9 +11,9 @@ Define the capability once, keep implementations in Layers, and let the program�
 - **Before provision:** `greet("Ada")` is `Effect<string, never, GreetingService>`.
 - **After provision:** each runnable program is `Effect<string, never, never>`.
 - **Required Layers:** exactly one implementation of `GreetingService`; no platform Layer is needed.
-- **Lifetime and interruption:** these Layers contain plain values and own no resources. If construction later uses `Effect.acquireRelease`, its finalizer is owned by the Layer scope and runs on failure or interruption.
-- **Build frequency:** each `Effect.provide` below is its own Layer build — sibling provides never share a memo map, so each call to `Effect.provide(GreetingService.layer)` builds that Layer again, independent of any other call. With `Layer.succeed` that costs nothing; once a Layer acquires a resource, two sibling provides mean two acquisitions, so a real application provides its composed graph once at the edge. See [What is shared, and what is rebuilt](../foundations/services-context-layers#what-is-shared-and-what-is-rebuilt).
-- **Service contract:** `greet` returns an `Effect` with `R = never` and no typed failure. Any implementation — live or test — must keep that shape: construction needs go into the Layer, expected failures go into `E`, and nothing throws.
+- **Lifetime and interruption:** these Layers own no resources. With `Effect.acquireRelease`, each successful acquisition registers a release in the Layer scope. Closing the scope runs it even on failure or interruption.
+- **Build frequency:** the two independent runs below build separately. `Layer.succeed` returns an existing value; rebuilding does not clone it. Sibling `Effect.provide` calls cannot see each other's new allocations, but both can reuse a live dependency built by a common ancestor. Provide a shared pool once around both consumers. See [What is shared, and what is rebuilt](../foundations/services-context-layers#what-is-shared-and-what-is-rebuilt).
+- **Service contract:** the service **method** needs no further services and declares no typed failure. The application **function** needs `GreetingService` to obtain that method. `E = never` does not rule out defects.
 
 ## Complete file
 
@@ -67,7 +67,7 @@ Official guide: [Managing Layers](https://effect.website/docs/v4/requirements-ma
 
 ## Variations
 
-**Prove that the test Layer is actually wired.** A test Layer that is declared but never provided still type-checks if something else satisfies the requirement, and the test passes against the wrong implementation. Make the assertion depend on state only the fake can produce. The fake below keeps its state in a `Ref` built by the Layer — so every `Effect.provide` starts clean — and exposes it through a small probe service:
+**Prove that the test Layer is actually wired.** A test can pass against the wrong implementation if something else satisfies the requirement. Assert on state only the fake can produce. The fake below allocates a `Ref` **per build** and exposes it through a probe service. Run it in a fresh graph per test; reusing a suite-wide graph shares the call history.
 
 ```ts
 import { Context, Effect, Layer, Ref } from "effect"
@@ -100,7 +100,7 @@ const GreetingRecording = Layer.effect(GreetingService, Effect.gen(function*() {
   Layer.provideMerge(Layer.effect(GreetingCalls, Ref.make<ReadonlyArray<string>>([])))
 )
 
-// Yields ["Ada"] on every run; it cannot pass unless GreetingRecording handled the call.
+// In an isolated run, assert that the result is ["Ada"].
 const provesWiring = Effect.gen(function*() {
   yield* greet("Ada")
   const calls = yield* GreetingCalls
@@ -116,7 +116,7 @@ Do not call `Effect.runPromise` inside `greet`, hide a client in a module-global
 
 Two quieter versions of the same mistake:
 
-- **Providing the live Layer inside business logic** — `greet(name).pipe(Effect.provide(GreetingService.layer))` inside a reusable function makes `R` look clean while hard-wiring the production implementation. Tests can no longer substitute it, and every call is a separate Layer build. Provide live implementations at the application edge and fakes at the test edge, nowhere else.
+- **Providing the live Layer inside business logic** — `greet(name).pipe(Effect.provide(GreetingService.layer))` hides the requirement and shadows an outer fake. It can also rebuild the service on each call. Provide the implementation at the application or test edge.
 - **A fake that throws** — `greet: () => { throw new Error("down") }` produces a defect, which no `Effect.catchTag` in the program under test can see. If the contract has an expected failure, declare it in `E` and have the fake return `Effect.fail(...)`, so tests exercise the same channel as production.
 
 For a component Layer that itself needs another service, use `Layer.provide(dependency)` beneath that component. Use `Layer.provideMerge` only when the dependency must also remain visible to sibling/top-level consumers.

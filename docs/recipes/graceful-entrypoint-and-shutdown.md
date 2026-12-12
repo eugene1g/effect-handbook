@@ -12,7 +12,7 @@ Represent the long-lived application as a Layer, put every background fiber and 
 - **Expected output:** `worker started`; then `heartbeat` every second. Press Ctrl+C or send SIGTERM and it prints `worker stopped` before exit.
 - **Program type:** `Layer.launch(WorkerLive)` is `Effect<never, never, never>` after the Layer has no unsatisfied dependencies.
 - **Required Layers:** `WorkerLive` is the application Layer. Real production workers may additionally require Config, database, HTTP, and observability Layers.
-- **Lifetime and interruption:** `NodeRuntime.runMain` installs SIGINT/SIGTERM handling and interrupts the main fiber. `Layer.launch` closes the Layer scope; the scoped child is interrupted and its finalizer runs.
+- **Lifetime and interruption:** `NodeRuntime.runMain` interrupts the main fiber on SIGINT/SIGTERM. `Layer.launch` closes the Layer scope, which interrupts and awaits the heartbeat before the Layer's `worker stopped` finalizer runs.
 - **Exit code:** `0` on success, `130` when the Cause holds only interruptions (the Ctrl+C / SIGTERM path here), otherwise the failing error's `[Runtime.errorExitCode]` or `1`. An interruption annotated with `Runtime.InterruptExitCode` uses that code instead of `130` when every interruption in the Cause carries one (the largest wins). The runner calls `process.exit` only *after* teardown, and only when a signal arrived or the code is non-zero.
 
 ## Complete file
@@ -50,9 +50,9 @@ NodeRuntime.runMain(main)
 
 An HTTP server, Queue consumer, Cluster runner, or OTLP exporter follows the same shape: merge all live Layers, provide their dependencies once, launch the combined Layer, and run that one main Effect.
 
-`Effect.addFinalizer` receives the `Exit` that closed the scope, so cleanup can tell a clean stop from a crash: `Exit.isSuccess(exit)`, `Exit.hasInterrupts(exit)` for a signal, anything else for a failure. A finalizer's error type is `never` — decide up front whether a failed cleanup is logged and ignored, bounded with `Effect.timeout`, or promoted to a defect.
+`Effect.addFinalizer` receives the `Exit` that closed its scope, not the heartbeat's result. `Cause.hasInterruptsOnly(exit.cause)` on failure distinguishes pure interruption from a cause that also contains a fault. It does not identify a signal. A finalizer's error type is `never`; if using `Effect.timeout`, handle both the cleanup error and `TimeoutError`, for example with `Effect.ignore({ log: true })` for best-effort cleanup.
 
-The core runtime keeps the process alive on its own now — a reference-counted keep-alive is built into every fiber, so `runFork` and `runPromise` no longer exit early while a fiber is suspended on something like `Deferred.await`. `runMain` is still the right call for process entrypoints, but for signal handling, exit codes, and error reporting rather than for keeping the process up. What it adds on top of `runFork`, all of it replaceable through its options:
+`runMain` also tries to keep Node alive with an interval until the main fiber finishes. A plain `runFork` suspended on `Deferred.await` need not keep the process alive: the fiber alone is not an active Node handle. The runner also supplies these policies:
 
 | Behavior | Default | Override |
 | --- | --- | --- |
@@ -64,7 +64,7 @@ Official guide: [Runtime (platform)](https://effect.website/docs/v4/platform/run
 
 ## Adding readiness and a bounded drain
 
-The file above stops instantly because a heartbeat has nothing to finish. A worker that holds admitted jobs needs three more things, and none of them is a second shutdown code path — **shutdown order is just Layer order, reversed**, and finalizer order within one Layer, reversed:
+The heartbeat has no admitted jobs to finish. For a worker, express order through dependencies and the default scope's reverse finalizer order. Independent `Layer.merge` peers have no guaranteed relative shutdown order.
 
 ```ts
 import { NodeRuntime } from "@effect/platform-node"
@@ -96,7 +96,7 @@ const WorkerLive = Layer.effectDiscard(
   })
 )
 
-// Acquired last, released first: "ready" is true only while everything below it is up.
+// Acquired last, released first: reports startup, not ongoing worker health.
 const ReadyLive = Layer.effectDiscard(
   Effect.gen(function*() {
     const phase = yield* Lifecycle
@@ -112,7 +112,9 @@ const MainLive = ReadyLive.pipe(
 NodeRuntime.runMain(Layer.launch(MainLive))
 ```
 
-`Layer.provide` and `Layer.provideMerge` build the provided Layer first, so `MainLive` starts `Lifecycle`, then the worker, then flips to `"ready"`; a signal flips to `"draining"`, stops intake, drains for at most ten seconds, interrupts what is left, and only then releases whatever the worker depended on. A readiness endpoint reads the `Ref`; liveness never does.
+`MainLive` builds `Lifecycle`, schedules intake, then flips to `"ready"`. `forkScoped` does not wait for a subscription or propagate a worker crash to `Layer.launch`. If intake has asynchronous setup, complete it in Layer acquisition or wait for an explicit success/failure handshake. Supervise the loop separately if a crash should end the service.
+
+On shutdown the phase flips to `"draining"`, intake stops, and admitted jobs get ten seconds to finish. Then the set interrupts and awaits survivors. The ten seconds bound the **grace period**, not cancellation or finalization. `FiberSet` tracks jobs, but neither caps their number nor verifies successful processing. For sustained intake use a [bounded worker](../deep-dives/structured-concurrency-through-a-bounded-worker); acknowledge durable jobs only after success.
 
 **Size the drain below the platform's grace period.** Kubernetes sends SIGTERM, waits `terminationGracePeriodSeconds` (30 by default), then SIGKILL — which no finalizer survives. In a container, make sure the process that receives the signal is Node (exec form, or an init that forwards signals), or none of this runs. The full treatment, including how to test the drain bound with `TestClock`, is [Owning Lifetimes — Startup, Readiness, and Shutdown](../deep-dives/owning-lifetimes-startup-readiness-and-shutdown).
 
@@ -120,4 +122,4 @@ NodeRuntime.runMain(Layer.launch(MainLive))
 
 Do not call `process.exit()` from business code, maintain a separate array of ad-hoc cleanup callbacks, use `forkDetach` for ordinary workers, or start a server outside Effect and hope its callbacks shut down in the right order. Abrupt exit can skip finalizers and telemetry flushes. Keep ownership in Scope and let interruption unwind it.
 
-Do not end the entrypoint with `Effect.runPromise(main)`. Nothing listens for signals, so Ctrl+C takes Node's default action and the process dies with every finalizer unrun. Do not publish readiness before the last dependency is acquired, or leave it `true` while draining: both route traffic to a process that cannot serve it.
+`Effect.runPromise(main)` alone installs no signal handlers. With Node's default Ctrl+C action the process can exit without running finalizers. Do not publish readiness before the last dependency is acquired, or leave it `true` while draining: both route traffic to a process that cannot serve it.

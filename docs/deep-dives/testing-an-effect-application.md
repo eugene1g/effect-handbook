@@ -14,13 +14,13 @@ A test is an argument, and an argument has a conclusion and a scope. Before writ
 
 | Question | Example answer for "a conflict stops the notification" |
 | --- | --- |
-| **Claim** — which observable invariant? | when `save` fails with `ApprovalConflict`, `send` is never called |
+| **Claim** — which observable invariant? | when `save` fails with `ApprovalConflict`, the notification Effect does not run |
 | **Boundary** — a pure function, a service, a real adapter, or the packaged build? | service: `ApprovalService.layer` over two replaced boundaries |
 | **Channels** — which of success, typed failure, defect, interruption, cleanup matter? | typed failure only; a defect must *fail* this test, not satisfy it |
 | **Replaced vs live** — which requirements are fakes? | `ApprovalRepo` and `ApprovalNotifier` are fakes; nothing is live |
 | **Owners** — who owns scopes, fibers, ports? | the per-test `Scope` from `it.effect`; no fibers, no ports |
 | **Coordination** — which event proves each phase was reached? | none needed: the program is sequential |
-| **Oracle** — what is inspected, including after close? | the `Exit` and the notifier's call counter |
+| **Oracle** — what is inspected, including after close? | the `Result` and the notifier's `notified` flag |
 
 The eighth line is the one most often skipped: **what this test does not prove**. Here: that the real repository raises `ApprovalConflict` on a duplicate key, or that the real notifier is reachable. Writing that line is what stops a green service test from being quoted as evidence about a database.
 
@@ -28,11 +28,11 @@ Each step on the fidelity ladder yields a different kind of evidence, and **a lo
 
 | Step | Evidence it gives | It does not prove |
 | --- | --- | --- |
-| Type check plus Effect diagnostics | the contract is coherent: `E`, `R`, and laziness mistakes are absent | that anything behaves correctly when run |
+| Type check plus Effect diagnostics | the asserted `E` and `R` match; enabled checks catch mistakes such as a dropped Effect | that constructing a program starts no I/O, or that running it works |
 | Pure test | a transformation or constructor is right for the inputs tried | how it composes with effects, time, or failure |
 | Service test with replacement Layers | orchestration, typed failures, interruption, and cleanup of *your* code | that an adapter speaks its dependency's real protocol |
 | Real-adapter test against a real fixture | the adapter's queries, codecs, error mapping, and cancellation | that the whole graph wires together |
-| Application-graph test with the production Layers | the graph builds, acquires once, and releases | that the packaged entry point starts, reports readiness, and exits cleanly |
+| Application-graph test with the production Layers | the graph builds; probes can count acquisitions and releases | that the packaged entry point starts, reports readiness, and exits cleanly |
 | Built-artifact test | the thing you ship starts, serves, and shuts down | production load, data, and network conditions |
 
 Classify a test by the boundary it crosses, not by the technology it names: an in-memory filesystem service makes a *service* test, and calling a router in memory does not show that a server binds or releases a port. "It type-checks", "the tests pass", and "the behavior was verified" are three different claims; report the one you actually have.
@@ -78,13 +78,13 @@ it("characterization: the caller is acknowledged before the audit write settles"
 
 - **Use latches and counters, never elapsed milliseconds.** The manually resolved `auditGate` makes "before" and "after" exact; a `setTimeout`-based inference turns the characterization itself into a flake.
 - **Do not repair production code while characterizing.** A surprising result — here, a fire-and-forget audit write — is a finding to record, not a bug to fix in the same change.
-- **After the migration, edit these same assertions to the repaired contract.** If the Effect version must finish the audit write before acknowledging, `assert.isFalse(auditSettled)` becomes the opposite claim, and that one-line diff is the documented behavior change.
+- **After the migration, change the coordination too.** If acknowledgment must wait for the write, start the submission without awaiting it. Wait for the fake to signal that the write started, open `auditGate`, then await the submission and check the recorded order: write settled, then acknowledgment. Simply flipping the assertion above deadlocks: the test would hold the gate while awaiting its dependent.
 
 This is only the testing half of the brownfield strategy. [Adopting Effect in an Existing TypeScript Codebase](./adopting-effect-in-an-existing-codebase) covers the order of migration, keeping one place where Promise meets Effect, and what to leave alone.
 
 ## The application seam
 
-Suppose an approval service must save a decision, notify the employee, and retry a transient notification. Its business program depends on two services; it does not know whether either service is live, in-memory, or deliberately failing.
+The approval service saves a decision, then notifies the employee **once**. A conflict stops notification. If notification fails, the save has already succeeded; this program neither rolls it back nor retries. The timing tests below explore a retry policy separately. Retrying the whole approval would also repeat the save.
 
 **Contextual — `src/approval.ts`:**
 
@@ -153,7 +153,7 @@ The important testing boundary is the environment of `ApprovalService.layer`: pr
 
 ## A deterministic test Layer
 
-A useful fake is typed, observable, and small. A `Ref` records calls without escaping Effect's synchronization model.
+These two Layers can exercise the success path without external services. The repository accumulates writes in a private `Ref`; the notifier does nothing. Neither gives the test a way to prove call order yet.
 
 **Contextual — `test/approval-layers.ts`:**
 
@@ -254,13 +254,13 @@ it.effect("the retry observes the scripted recovery", () =>
   }))
 ```
 
-Rewrite `salaryOf` so that it picks `script[i++]` in the method body and returns `Effect.fail(...)` or `Effect.succeed(...)` directly, and the same test fails: the method is called once, the retried Effect fails every time, and the counter never passes `1`. That eager version still passes every test that does not retry, which is why the property has to be designed in rather than discovered.
+Move the choice of scripted answer outside the returned Effect and `salaryOf` will pick `"down"` once. `Effect.retry` re-evaluates the same Effect, not the method that built it. A test that only uses the first answer can miss this mistake.
 
 ## Test the successful contract
 
 `it.effect` runs the returned Effect, supplies `TestClock` and `TestConsole`, opens a `Scope`, and closes it after the test. Return the Effect directly; do not call a runner inside the test.
 
-**Runnable test — `test/approval.test.ts`:**
+**Contextual — `test/approval.test.ts`, importing `src/approval.ts` above:**
 
 ```ts
 import { assert, describe, it } from "@effect/vitest"
@@ -304,13 +304,13 @@ describe("ApprovalService", () => {
 })
 ```
 
-The test proves ordering because that ordering is part of the behavior. A test that only asserts success would not detect a notification sent before persistence.
+This rejects a missing, duplicated, or reversed step for these synchronous fakes. It does **not** show that notification waits for a slow save to finish. For that claim, park `save` on a `Deferred`, record `"saved"` only on release, and assert the event order again. Proving a durable commit needs the real repository.
 
 ## Assert typed failures as data
 
 Expected failures belong in the `E` channel. Convert the result to data and inspect its tag; do not catch an arbitrary JavaScript exception around a runner.
 
-**Contextual — add to `test/approval.test.ts`:**
+**Contextual — `test/approval-conflict.test.ts`:**
 
 ```ts
 import { assert, it } from "@effect/vitest"
@@ -358,14 +358,14 @@ it.effect("does not notify when persistence rejects the approval", () =>
   }))
 ```
 
-Use `Effect.exit` instead when the assertion needs the full `Cause`, including defects and interruption. A typed failure assertion should not accidentally accept a defect.
+Use `Effect.exit` instead when the assertion needs the full `Cause`. **Mixed causes matter:** a defect blocks typed recovery, but interruption alongside a typed error need not. `Effect.result` and `Effect.flip` are not proof that no other reason was present.
 
 Three operators bring a failure into an assertion, and they differ in what a *wrong* outcome does to the test:
 
 | Operator | Yields | If the Effect unexpectedly succeeds | Sees defects and interruption |
 | --- | --- | --- | --- |
-| `Effect.flip` | the error `E` as the success value | the flipped Effect fails, and so does the test | no — they still fail the test |
-| `Effect.result` | `Result<A, E>` | you must assert `Result.isFailure` yourself | no — they still fail the test |
+| `Effect.flip` | the error `E` as the success value | the flipped Effect fails, and so does the test | no — a defect or interruption alone still fails the test |
+| `Effect.result` | `Result<A, E>` | you must assert `Result.isFailure` yourself | no — a defect or interruption alone still fails the test |
 | `Effect.exit` | `Exit<A, E>` with the full `Cause` | you must assert the failure yourself | yes — use `Exit.hasFails`, `Exit.hasDies`, `Exit.hasInterrupts` |
 
 **Runnable test:**
@@ -441,9 +441,9 @@ Use `it.live` only when real runtime services are the subject of a small integra
 
 ### Synchronize on phases, not on turns
 
-The test above works because `notify` reaches its first retry delay within one scheduling turn. `TestClock.adjust` gives already-forked fibers exactly one turn before it moves time, so a fiber that needs more — an extra `yieldNow`, a queue hand-off, a second service call — registers its `sleep` *after* the adjustment and the join never completes. Sprinkling `Effect.yieldNow` between the fork and the adjust is turn-counting: it passes until someone adds a step to the code under test.
+The previous test proves eventual success in three attempts, not exponential spacing: three immediate attempts would pass too. `TestClock.adjust` follows work it wakes, including scheduled continuations, but it does not guarantee that an initially forked worker has reached its first delay. If the worker is still awaiting a callback when you advance, it can register its sleep relative to the **new** time. Counting `Effect.yieldNow` calls is no substitute for a readiness signal.
 
-The robust pattern is a **handshake per sleep boundary**. The operation announces each attempt; the test waits for the announcement *before* each adjustment; and every attempt records the virtual time at which it ran.
+For a fixed-spacing policy, record the virtual timestamp of each attempt. Wait for each announcement before advancing. An announcement proves that the attempt ran, not that a later sleep was registered; place the signal after any asynchronous preparation, close to the delay.
 
 **Runnable test:**
 
@@ -482,15 +482,15 @@ it.effect("notification attempts run at 0 s, 1 s, and 2 s — never early", () =
 
 - **Each `Queue.take` is both a synchronization point and an assertion.** It cannot return before the attempt happened, and the recorded `at` proves the attempt did not run early.
 - **Advance by the full delay**, including any jitter you injected; with a jittered schedule, control `Random` or assert a range.
-- **A test timeout is a safety net, never synchronization.** If a test only passes with a longer timeout or a `retry: 3` in the runner config, the missing piece is a handshake.
+- **A test timeout is a safety net, never synchronization.** If an expected announcement never comes, inspect the worker's exit and pending sleeps before increasing the timeout.
 
-Retry *policy* — which failures are retried, how the schedule is bounded, what the caller sees after exhaustion — is tested in [Recipe: Typed Retry with TestClock](../recipes/retry-with-test-clock) and explained in [Schedule](../concurrency/scheduling-time#schedule).
+For transient versus permanent errors, see [Recipe: Typed Retry with TestClock](../recipes/retry-with-test-clock). Add a case that **never** recovers to test exhaustion: with `times: 5`, expect the initial call plus five retries and the final typed failure. [Schedule](../concurrency/scheduling-time#schedule) explains the policy.
 
 ## Choose isolation deliberately
 
-Providing a Layer inside one `it.effect` builds and releases it for that test. The top-level `layer(L)` helper instead builds one Layer for the whole block and releases it in `afterAll`.
+`layer(L)("suite", …)` shares the Layer across a named suite. Use that for a costly fixture, not for a counter that should start at zero in each test. `buildPerTest` makes the tests below independent: either can run first or alone.
 
-**Runnable test — shared state is intentional:**
+**Runnable test — fresh state per test:**
 
 ```ts
 import { assert, layer } from "@effect/vitest"
@@ -500,24 +500,24 @@ class Counter extends Context.Service<Counter, Ref.Ref<number>>()("test/Counter"
 
 const CounterTest = Layer.effect(Counter, Ref.make(0))
 
-layer(CounterTest)("shared integration fixture", (it) => {
+layer(CounterTest, { buildPerTest: true })("isolated counters", (it) => {
   it.effect("increments", () =>
     Effect.gen(function*() {
       const counter = yield* Counter
       assert.strictEqual(yield* Ref.updateAndGet(counter, (n) => n + 1), 1)
     }))
 
-  it.effect("sees the same layer instance", () =>
+  it.effect("starts at zero even if another test incremented its counter", () =>
     Effect.gen(function*() {
       const counter = yield* Counter
-      assert.strictEqual(yield* Ref.get(counter), 1)
+      assert.strictEqual(yield* Ref.get(counter), 0)
     }))
 })
 ```
 
-Shared mutable fixtures introduce order coupling. Use them for integration resources whose sharing is the point; otherwise provide a fresh Layer per test. Nested `it.layer(...)` can add a dependent Layer while retaining the outer context: the outer services are built once and stay open until every nested block has finished, and an anonymous block's `timeout` bounds its own build and release.
+Nested `it.layer(...)` can add a fresh dependent Layer over an expensive shared fixture. `buildPerTest` on the inner block does not reset shared outer services. Set it on the outer block and the inner Layers are built per test too.
 
-Isolation has a second axis: **which clock the fixture lives on**. `layer(L)` builds `L` with `TestClock` and `TestConsole` already provided, so the Layer itself is constructed in virtual time. That is what you want for an in-memory fake and a trap for a real fixture: a database driver's connect timeout, an HTTP server's readiness poll, or a container wait written with `Effect.sleep` parks on a clock nobody advances, and the block hangs until the hook timeout. Make the choice explicit:
+Isolation has a second axis: **which clock the fixture lives on**. By default `layer(L)` builds `L` with `TestClock` and `TestConsole` and shares them too. A readiness poll using `Effect.sleep` can stall during acquisition because no test is running yet to advance time. A driver's native timers, in contrast, remain live.
 
 | The shared Layer contains | Build the block with | Why |
 | --- | --- | --- |
@@ -535,7 +535,7 @@ Resource safety is observable behavior. Test the finalizer, not just the success
 
 ```ts
 import { assert, it } from "@effect/vitest"
-import { Deferred, Effect, Fiber, Ref } from "effect"
+import { Deferred, Effect, Exit, Fiber, Ref } from "effect"
 
 it.effect("interrupting a child runs its finalizer", () =>
   Effect.gen(function*() {
@@ -553,13 +553,16 @@ it.effect("interrupting a child runs its finalizer", () =>
     yield* Deferred.await(started)
     yield* Fiber.interrupt(fiber)
 
+    const exit = yield* Fiber.await(fiber)
+    assert.isTrue(Exit.hasInterrupts(exit))
+    assert.isFalse(Exit.hasDies(exit))
     assert.deepStrictEqual(yield* Ref.get(events), ["open", "close"])
   }))
 ```
 
 For scoped services, test through the Layer that owns the resource. `it.effect` already supplies a test Scope; adding `Effect.scoped` around the whole test changes the lifecycle being tested and is normally unnecessary.
 
-Two guarantees are worth a test of their own when a resource matters. A `use` callback that *throws synchronously* — before it returns an Effect — still triggers the release, and the exception stays a defect. And when the body fails *and* the finalizer fails, the resulting `Cause` keeps both reasons — for example a `Fail` and a `Die` — instead of letting the cleanup failure replace the original one, so assert on the reason you care about with `Cause.hasFails` or `Exit.findErrorOption`, not on "the" error.
+`Fiber.interrupt` waits for completion but returns `void`; `Fiber.await` shows **how** the child stopped. Also test a `use` callback that throws synchronously: release still runs, and the exception is a defect. When a typed body failure meets a release defect, `acquireUseRelease` keeps both values **as defects**. For example, `Effect.fail("body")` followed by `Effect.die("release")` yields two `Die` reasons, not `Fail` plus `Die`. Inspect `exit.cause.reasons` after narrowing to failure.
 
 ### Test lifetimes, not just values
 
@@ -596,7 +599,8 @@ it.effect("acquires once, stays open while in use, releases exactly once", () =>
     const connectionLayer = countedConnection(acquired, released)
     assert.deepStrictEqual(yield* counts, [0, 0]) // describing the Layer acquires nothing
 
-    const scope = yield* Scope.make()
+    // The test Scope still closes this child if an assertion aborts the test.
+    const scope = yield* Scope.fork(yield* Effect.scope)
     const context = yield* Layer.buildWithScope(connectionLayer, scope)
     const connection = Context.get(context, HrisConnection)
     yield* connection.query("select 1")
@@ -676,9 +680,9 @@ it.effect("a read-then-write spend loses an update; an atomic update does not", 
 
 In application code the rendezvous usually lives inside a fake: the service call that sits between the read and the write is the natural place to park every fiber.
 
-**`startImmediately`.** `Effect.forkChild(effect)` returns before the child has run a single step, so "has it started?" is a race unless you wait for a signal. `Effect.forkChild(effect, { startImmediately: true })` runs the child up to its first suspension before returning — after it, a `Ref` the child sets on entry already reads `true`, with no `yieldNow` guess. The same option exists on `forkIn`, `forkScoped`, and `forkDetach`.
+**`startImmediately`.** `Effect.forkChild(effect)` schedules the child by default. `Effect.forkChild(effect, { startImmediately: true })` starts it inline until it yields, suspends, or completes. That lets you observe a short synchronous prefix, not readiness after an asynchronous step. The same option exists on `forkIn`, `forkScoped`, and `forkDetach`.
 
-For peak-in-flight assertions, increment on entry and decrement in `Effect.ensuring`, never after the work on the success path, or one failure corrupts every later reading. [Structured Concurrency Through a Bounded Worker](./structured-concurrency-through-a-bounded-worker) applies these techniques to a queue-backed worker.
+For peak-in-flight assertions, bracket increment, work, and decrement with `Effect.acquireUseRelease` so interruption cannot land between incrementing and registering cleanup. [Structured Concurrency Through a Bounded Worker](./structured-concurrency-through-a-bounded-worker) applies these techniques to a queue-backed worker.
 
 **Integrate progressively.** Grow a concurrent component in stages — interruption plus finalizer, then bounded fan-out with counters, then a queue worker that drains — and let each test introduce at most two primitives. A red test should point at one idea.
 
@@ -712,7 +716,7 @@ it.effect.prop(
 )
 ```
 
-For detailed codec expectations, `effect/testing/TestSchema` adds decode, encode, construction, arbitrary-generation, and lossless-transformation assertions. Keep a few human-readable boundary cases even when property tests cover the larger domain.
+The property checks a sample, not every integer pair. Returning the original salary would pass too. Add named cases such as 50,000 at 2,000 basis points yielding 60,000. For codec expectations, `effect/testing/TestSchema` adds decode, encode, construction, generation, and round-trip assertions.
 
 A Schema-derived generator produces **valid decoded values**, so a green property says nothing about rejection. Keep named *encoded* fixtures for malformed input, omitted keys that take a decoding default, and representation bugs you have already fixed; put cross-field rules into the schema as a `check` so the generator can see them; and turn every shrunk counterexample into a permanent example test. [What a derived generator cannot test](../tooling/testing-dev-tooling#what-a-derived-generator-cannot-test) has the table.
 
@@ -778,18 +782,19 @@ const approveRaise = Effect.gen(function*() {
   yield* Effect.logInfo("raise approved", { token: hrisToken })
 }).pipe(Effect.annotateLogs({ employeeId: "emp-42" }))
 
-it.effect("emits one auditable record, gated by level, without the secret", () =>
+it.effect("emits one Info record and masks the token in JSON", () =>
   Effect.gen(function*() {
     const { records } = yield* captureLogs(approveRaise)
 
     assert.strictEqual(records.length, 1) // Debug is below the default minimum level
     assert.strictEqual(records[0]?.level, "Info")
+    assert.deepStrictEqual(records[0]?.message, ["raise approved", { token: hrisToken }])
     assert.deepStrictEqual(records[0]?.annotations, { employeeId: "emp-42" })
     assert.notInclude(JSON.stringify(records), "hris-token-123")
   }))
 ```
 
-`options.message` is the array of arguments passed to the log call. `Logger.layer([logger])` replaces the current loggers, so nothing is printed; pass `{ mergeWithExisting: true }` to keep them. To assert on a lower level, provide `References.MinimumLogLevel` (for example `"Debug"`) around the Effect. [Logger](../operations/observability#logger) documents the production side.
+The logger receives the wrapped token, **not** a sanitized copy. This test checks only JSON serialization of the captured records, not what another sink might unwrap or export. In production omit sensitive fields. `Logger.layer([logger])` replaces the active set; pass `{ mergeWithExisting: true }` to keep it. To capture lower levels provide `References.MinimumLogLevel` (for example `"Debug"`). [Logger](../operations/observability#logger) covers production sinks.
 
 ## Test spans structurally
 
@@ -821,7 +826,7 @@ const runMeritCycle = Effect.fn("MeritCycle.run")(function*(cycleId: string) {
   return yield* applyRaise("emp-42")
 })
 
-it.effect("a failing child span marks its parent failed, and every span ends", () =>
+it.effect("the unhandled failure reaches the parent, and every span ends", () =>
   Effect.gen(function*() {
     const spans: Array<Tracer.Span> = []
     const tracer = Tracer.make({
@@ -851,7 +856,7 @@ it.effect("a failing child span marks its parent failed, and every span ends", (
   }))
 ```
 
-A `failed: undefined` entry would mean a span that never ended — a leaked span, which is a lifetime bug like any other. Attribute assertions double as a disclosure test: check that the identifying field is present and that nothing secret is. [Tracer](../operations/observability#tracer) covers span creation and export.
+`failed: undefined` means the span was still open at inspection. The parent failed because `runMeritCycle` **propagated** the error; recovering inside the parent could leave it successful with a failed child. This checks local exits and one attribute, not the exporter's status mapping or the absence of secrets. [Tracer](../operations/observability#tracer) covers export.
 
 ## Assert against the likely mistake
 
@@ -866,15 +871,15 @@ A passing test is only interesting if a believable wrong implementation would fa
 | a believable default is returned after a failed decode | a malformed-input case that must fail with a schema issue |
 | cleanup runs on the success path only (`tap` plus `tapError` instead of `ensuring`) | the lifetime test under **interruption**, not just success and failure |
 | early or duplicate release | live-state `[1, 0]` and terminal-state `[1, 1]` counters, plus a second close |
-| sequential execution where a bound was intended — or unbounded where a bound was required | peak-in-flight counter asserted to equal the bound exactly |
+| sequential execution where parallelism is required, or more workers than allowed | supply enough blocked jobs to saturate the pool; assert the peak never exceeds the cap and, separately, that required overlap occurs |
 | an update that is atomic per step but wrong as a whole (read, then write) | the rendezvous test that forces both reads before either write |
 | retry of every failure, including permanent ones | a permanent failure with an attempt counter that must stay at `1` |
 | a runner inside the program, or one runtime built per request | the inertness counter (`0` before run); one acquisition across many requests |
-| collect everything, then slice | a pull counter on the source: a prefix of `n` must perform no later reads |
+| collect everything, then slice | count source pulls for a small prefix of a large input; account for chunks and documented prefetch |
 | rows paired to requests by position | shuffled rows with one id missing and one duplicated |
 | the write happens outside the transaction, or recovery happens inside it | a forced failure after the first write, then a row count of `0` |
 
-Counters (`Ref`), latches (`Deferred`), and recorded virtual time give deterministic evidence for every row; "it returned the right value" distinguishes almost none of them.
+Counters (`Ref`), latches (`Deferred`), and recorded virtual time expose local behavior. For a durable rollback, query the real database from a separate connection after the transaction ends.
 
 ## The testing pyramid for an Effect service
 
@@ -887,7 +892,7 @@ Use the smallest boundary that proves the claim:
 5. A small end-to-end smoke test with the production Layer graph.
 6. A built-artifact test that launches what you actually ship.
 
-The same service program should flow through levels two through five. Only its provided Layer graph changes. Level three keeps the real protocol machinery and removes one piece of infrastructure; [In-memory test runtimes shipped with Effect](../tooling/testing-dev-tooling#in-memory-test-runtimes-shipped-with-effect) lists what each harness keeps and what it cannot show.
+Reuse the service program as you replace fakes with adapters. Check each harness's boundary: `RpcTest` bypasses serialization, while `McpTest` exercises JSON-RPC encoding. [In-memory test runtimes shipped with Effect](../tooling/testing-dev-tooling#in-memory-test-runtimes-shipped-with-effect) lists what each keeps and what it cannot show.
 
 ### The built-artifact lane
 
@@ -900,7 +905,7 @@ Levels one through five import source modules. None of them shows that the packa
 5. **Request graceful shutdown** the way the platform will (`SIGTERM` on POSIX hosts) and enforce an outer deadline. Forced termination is the failure path, never the happy path.
 6. **Assert the terminal state**: the exit status, and that the port can be rebound, the lock file is gone, and no child process survives.
 
-Add two startup-failure cases: invalid configuration must exit non-zero with an actionable message *before* anything is acquired, and an occupied port must roll back whatever had already started. Mark signal-based tests as platform-specific and give other hosts an equivalent trigger rather than skipping the lane.
+Add two startup-failure cases: invalid configuration must exit non-zero with an actionable, redacted message, and an occupied port must roll back whatever had already started. Neither should announce readiness. If validation must precede acquisition, prove that separately with an acquisition counter. Mark signal-based tests as platform-specific and give other hosts an equivalent trigger rather than skipping the lane.
 
 | This lane proves | It does not prove |
 | --- | --- |
@@ -915,7 +920,7 @@ An adapter test is only evidence if its fixture is real, isolated, and honest ab
 | Rule | Reason |
 | --- | --- |
 | **Acquire it through a scoped Layer.** | Acquisition, readiness, and teardown get one owner, and the same interruption guarantees as production code. |
-| **Name it uniquely per worker**: schema, database, directory, and an OS-assigned port. | Parallel workers and a developer's leftover state cannot collide. |
+| **Name each acquisition uniquely**: run, worker, and fixture identifier; use an OS-assigned port. | Pool ids repeat across runs and can collide with a developer's leftover state. |
 | **Migrate during acquisition and report ready only after a real probe** — a query, a request, a bind. | A delay is not readiness; it is a slower race. |
 | **Close the `Scope` before removing the external fixture.** | Dropping a database under open connections turns teardown errors into noise that hides real ones. |
 | **Never swallow a cleanup failure.** | A fixture that cannot be removed is tomorrow's flake; fail loudly now. |
@@ -937,7 +942,8 @@ class PayrollDb extends Context.Service<PayrollDb, {
   readonly url: string
 }>()("test/PayrollDb") {}
 
-declare const workerId: string // for example Vitest's pool id
+// Fresh, identifier-safe suffix per acquisition, not just a reusable pool id.
+declare const nextFixtureId: Effect.Effect<string>
 declare const createDatabase: (name: string) => Effect.Effect<{ readonly url: string }, FixtureError>
 declare const dropDatabase: (name: string) => Effect.Effect<void, FixtureError>
 declare const migrate: (url: string) => Effect.Effect<void, FixtureError>
@@ -946,7 +952,7 @@ declare const probe: (url: string) => Effect.Effect<void, FixtureError>
 export const PayrollDbFixture = Layer.effect(
   PayrollDb,
   Effect.gen(function*() {
-    const name = `payroll_test_${workerId}`
+    const name = `payroll_test_${yield* nextFixtureId}`
     const database = yield* Effect.acquireRelease(
       createDatabase(name),
       // A failed drop becomes a defect: loud, never swallowed.
@@ -959,7 +965,7 @@ export const PayrollDbFixture = Layer.effect(
 )
 ```
 
-Finalizers run in reverse order of acquisition, so a repository Layer built on top of `PayrollDb` closes its pool before this Layer drops the database; that ordering is what satisfies "close before removing the fixture". Use the block form `layer(PayrollDbFixture, { excludeTestServices: true, timeout: "60 seconds" })` so that the acquisition above runs on the live clock.
+Register the drop immediately after creation, **before** migration and probing can fail. If creation itself fails after partially acquiring resources, `createDatabase` must undo that work. Make the pool Layer depend on `PayrollDb` so it closes before the database is dropped; do not infer teardown order from parallel siblings. Use `layer(PayrollDbFixture, { excludeTestServices: true, timeout: "60 seconds" })` for live time and bound the underlying driver calls too.
 
 ## When green means nothing
 
@@ -998,11 +1004,11 @@ Quarantine only with a named owner and an expiry date. Build one deterministic r
 
 ## Capstone test plan
 
-For the approval service, a meaningful suite covers:
+The contextual approval tests cover the first two items with fakes. The rest are a plan for a production service, not guarantees of the `ApprovalService` shown above:
 
 - success ordering: persist, then notify;
 - typed conflict: notification is not attempted;
-- transient notification: bounded retry follows virtual time;
+- notification failure after a successful save: the caller sees `NotificationUnavailable`; if adding bounded retries, prove that only notification repeats and the save count stays at one;
 - interruption: an in-flight adapter closes its resource;
 - schema boundaries: valid payloads round-trip and malformed input fails;
 - idempotency: repeating the same employee/cycle does not duplicate the durable write;
@@ -1016,9 +1022,9 @@ That plan validates behavior rather than implementation structure. It remains st
 | Placement claim | Evidence |
 | --- | --- |
 | invalid input is rejected at ingress | the repository fake's call counter stays `0` for a malformed payload |
-| a prefix of a large source reads no more than it needs | a pull counter on the source after `take(n)` |
+| a prefix of a large source stays within its read budget | count pulls after `take(n)` relative to chunk size and permitted prefetch |
 | many requests share one expensive resource | one acquisition across the whole run, from the counting Layer |
-| the durable write commits before the external delivery | the ordered event log reads `["committed", "delivered"]` |
+| the durable write commits before the external delivery | at delivery, read the committed row from an independent connection; a fake `"saved"` event is insufficient |
 | a cache entry expires when its TTL says so | a lookup counter, with `TestClock.adjust` to just before and just after the TTL |
 | concurrent callers share one in-flight lookup | the lookup signals "started", the test asserts a count of `1` while callers are parked, then releases it |
 | a batched resolver settles every request | rows returned shuffled, with one id missing and one duplicated: one backend call, caller-order results, no request left hanging |

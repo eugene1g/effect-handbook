@@ -1,10 +1,24 @@
 # Release History
 
-This page records how the handbook has evolved: one entry per audited Effect release, newest first. Each entry names the release the handbook was audited against, the changes in Effect that a reader of the previous entry needs to know about, and what changed in the handbook itself.
+Each entry records one handbook audit, newest first. When two entries name the same Effect release, the later one covers handbook corrections without an upstream upgrade.
 
 It is a curated reader's changelog, not a copy of Effect's. Entries keep only what changes how you write or operate Effect code: behavior, types, stability, renamed options, span and metric names, and new public surfaces. Fixes that only made the implementation match what the handbook already described are left out. The per-package `CHANGELOG.md` files in the [Effect repository](https://github.com/Effect-TS/effect) stay the authoritative record of every change.
 
 **Reading it when you upgrade.** Find the entry for the version you are pinned to, then read every entry above it. Each entry's items link to the handbook section that now owns the topic. Read that section rather than the summary line. Editions are published per `major.minor` (see [Match the edition to the installed Effect version](agent-guide#match-the-edition-to-the-installed-effect-version)); a patch release updates its edition in place and gets its own entry here.
+
+## `effect@4.2.1` — audited 2026-12-12
+
+Edition **4.2** (same-release review). Tag [`effect@4.2.1`](https://github.com/Effect-TS/effect/tree/effect%404.2.1), commit [`97bb35b0`](https://github.com/Effect-TS/effect/commit/97bb35b0d030a3423dd7ddb3517adfe7a1e4592b), published 2026-12-06. npm omits `gitHead`; the tarball matches the registry integrity and the provenance build commit matches the tag.
+
+### Changes in Effect that matter to readers
+
+- None since the previous audit. The baseline and target are the same commit. For the upgrade from 4.2.0, use the December 7 entry below.
+
+### Changes in the handbook
+
+- [Effect UI: Shared State and Remote Data](../deep-dives/effect-ui-shared-state-and-remote-data) adds three executable examples. They test a shared preference, isolation across account changes and a save that succeeds even though the next read fails. The [UI reference](../systems/ui) now separates service lifetime, query identity, Command ordering and hydration.
+- The [opening example](../#the-through-line-one-type) runs both paths through a service lookup. The [agent guide](agent-guide) shows how to find the exact imports and a runnable example for a decision.
+- The review distinguishes [queue capacity from worker concurrency](../recipes/resource-safe-bounded-worker), [stream chunks from elements](../concurrency/streaming-channels), [batching from caching](../operations/caching-batching), and [transactional writes from retries](../recipes/transactional-write-with-outbox). It also corrects failure and resource ownership across the references, recipes, deep dives and troubleshooting tables.
 
 ## `effect@4.2.1` — audited 2026-12-07
 

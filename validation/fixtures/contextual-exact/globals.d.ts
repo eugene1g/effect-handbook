@@ -1,36 +1,44 @@
 interface Employee {
-  readonly id: string
+  readonly id: number
+  readonly name: string
   readonly level: string
+  readonly managerId: number
 }
 
 interface Manager {
   readonly id: number
+  readonly name: string
+  readonly departmentId: number
 }
 
 interface EmployeeNotFound {
   readonly _tag: "EmployeeNotFound"
+  readonly id: number
 }
 
 declare const CompService: {
-  readonly layer: import("effect").Layer.Layer<never>
+  readonly layer: import("effect").Layer.Layer<never, never, Hris>
 }
 declare const ReviewService: {
-  readonly layer: import("effect").Layer.Layer<never>
+  readonly layer: import("effect").Layer.Layer<never, never, Hris>
 }
-declare class Hris extends import("effect").Context.Tag("fixture/Hris")<Hris, {}>() {
+declare class Hris {
+  private readonly hris: never
   static readonly layer: import("effect").Layer.Layer<Hris>
   static readonly layerSandbox: import("effect").Layer.Layer<Hris>
 }
 declare const CompPlanningServer: import("effect").Layer.Layer<never>
 
-declare const CompBandLayer: import("effect").Layer.Layer<{ readonly CompData: unique symbol }, never, { readonly DeptConfig: unique symbol }>
-declare const configForDepartment: (departmentId: string) => import("effect").Layer.Layer<{ readonly DeptConfig: unique symbol }>
+interface CompData { readonly CompData: unique symbol }
+interface DeptConfig { readonly DeptConfig: unique symbol }
+declare const CompBandLayer: import("effect").Layer.Layer<CompData, never, DeptConfig>
+declare const configForDepartment: (departmentId: string) => import("effect").Layer.Layer<DeptConfig>
 declare const lookupEmployee: (
   employeeId: string
-) => import("effect").Effect.Effect<{ readonly employeeId: string; readonly salary: number }>
+) => import("effect").Effect.Effect<{ readonly employeeId: string; readonly salary: number }, never, CompData>
 declare const validateAgainstBand: (
   employee: { readonly employeeId: string; readonly salary: number }
-) => import("effect").Effect.Effect<boolean>
+) => import("effect").Effect.Effect<boolean, never, CompData>
 
 interface CompBand {
   readonly max: number
@@ -42,16 +50,6 @@ declare const fetchCompBandsFromHris: import("effect").Effect.Effect<
   ReadonlyMap<number, CompBand>,
   HrisUnavailable
 >
-declare const hris: {
-  readonly getEmployee: (
-    id: string
-  ) => import("effect").Effect.Effect<{ readonly level: number; readonly baseSalary: number }>
-}
-declare class BandViolation {
-  readonly _tag: "BandViolation"
-  constructor(fields: { readonly employeeId: string; readonly proposedSalary: number })
-}
-
 declare const program: import("effect").Effect.Effect<unknown, unknown, unknown>
 declare const firstResult: import("effect").Ordering.Ordering
 declare const secondResult: import("effect").Ordering.Ordering

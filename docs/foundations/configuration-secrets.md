@@ -10,7 +10,9 @@
 
 `Config<T>` extends `Effect<T, ConfigError>` — read config by `yield*`-ing inside `Effect.gen`; missing/invalid values become a typed `ConfigError`. Convenience constructors (`Config.String`, `Config.Number`, `Config.Finite`, `Config.NonEmptyString`, `Config.Boolean`, `Config.Redacted`, `Config.LogLevel`, and the rest of the [built-in table](#built-in-constructors)) read a single key. Combinators (`Config.all`, `Config.nested`, `Config.withDefault`, `Config.map`, `Config.mapEffect`, `Config.flatMap`, `Config.option`) build structured config. `Config.schema(schema, path)` derives loading from the schema's encoded `StringTree`; opaque `Any`, `Unknown`, or JSON-shaped schemas must first be given a concrete string-tree boundary such as `Schema.fromJsonString(Schema.Json)`.
 
-Absence is structural, not merely falsy. A missing representation is decoded as `undefined` before `withDefault` or `option` decides what to do; a successfully decoded `undefined` or explicit empty structure is still a present value. In `Config.all`, any absent child makes the group absent unless another child fails validation or source loading. An outer default therefore replaces the whole group, even when some fields were supplied; an outer `option` returns `None`. Put defaults on individual fields to retain supplied values. Use a schema-level struct and explicit completeness checks when partially supplied groups must fail. For schema unions, `Config.schema` materializes each encoded `StringTree` member independently rather than guessing one mixed shape.
+**A definition is not a cached value.** Yielding the same `Config` twice runs its lookup and decoding twice, even when the provider reads a fixed snapshot. To validate once per application graph and share the result, build a [configuration service](#designing-the-startup-contract).
+
+In `Config.all`, any absent child makes the group absent unless another child fails validation or source loading. An outer default therefore replaces the whole group, even when some fields were supplied; an outer `option` returns `None`. Put defaults on individual fields to retain supplied values. Use a schema-level struct when a partially supplied group must fail. `Config.unwrap` combines nested records of `Config` values recursively; use `Config.nested` to change the provider path, not just the result's shape.
 
 ```ts
 import { Config, Effect } from "effect"
@@ -26,8 +28,8 @@ const CompServiceConfig = Config.all({
 
 const program = Effect.gen(function*() {
   const cfg = yield* CompServiceConfig   // a Config IS an Effect — just yield* it
-  yield* Effect.log(`Connecting to HRIS at ${cfg.hrisUrl}, cycle ${cfg.meritCycle}`)
-  // cfg.payrollApiKey is Redacted<string> — safe to pass around, never logs plaintext
+  yield* Effect.log(`Connecting to HRIS for cycle ${cfg.meritCycle}`)
+  // Keep cfg.payrollApiKey wrapped until the adapter needs it.
 })
 ```
 
@@ -35,18 +37,18 @@ Use for anything sourced from the environment — API endpoints, feature flags, 
 
 ### Built-in constructors
 
-Every constructor takes an optional key name and is a shortcut for `Config.schema(someSchema, name)`. **Prefer these over hand-written parsers**: each setting then carries its unit and its bounds in the config definition. The accept/reject column was probed directly against the schemas each constructor uses.
+The constructors below take an optional key name and are shortcuts for `Config.schema(someSchema, name)`. **Prefer these over hand-written parsers**: each setting then carries its unit and its bounds in the config definition.
 
 | Constructor | Yields | Accepts / rejects |
 | --- | --- | --- |
-| `Config.String`, `Config.NonEmptyString` | `string` | Any text. Blank values are already treated as missing by the built-in providers. |
+| `Config.String`, `Config.NonEmptyString` | `string` | An empty string is normally absent. If the provider preserves it, `String` accepts it and `NonEmptyString` rejects it. Neither rejects whitespace alone. |
 | `Config.Number` | `number` | Also accepts `NaN` and `Infinity` — **use `Config.Finite` for numeric settings**. |
 | `Config.Finite` | finite `number` | `1.5`, `1e3`; rejects `NaN`, `Infinity`. |
-| `Config.Int` | integer | `8`, `-3`; rejects `1.5`. Add a range with `Config.schema(Schema.Int.check(...), name)`. |
+| `Config.Int` | safe integer | `8`, `-3`; rejects `1.5` and `9007199254740992`. Add a range with `Config.schema(Schema.Int.check(...), name)`. |
 | `Config.Port` | integer 1–65535 | Rejects `0`, `65536`, `80.5`. |
 | `Config.Boolean` | `boolean` | Exactly `true` `false` `yes` `no` `on` `off` `1` `0` `y` `n`, **case-sensitive** — `TRUE` fails. |
 | `Config.Duration` | `Duration` | Whatever `Duration.fromInput` parses from text: `"5 seconds"`, `"250 millis"`, `"Infinity"`. Rejects `"5s"` and a bare `"1500"`; **accepts negative spans**, so bound it with a check. |
-| `Config.ByteSize` | [`ByteSize`](../data/functional-toolkit#bytesize) | `"10 MiB"` (powers of 1,024), `"10MB"` (powers of 1,000), `"1.5 GiB"`; rejects a bare `"512"`. |
+| `Config.ByteSize` (unstable) | [`ByteSize`](../data/functional-toolkit#bytesize) | `"10 MiB"` (powers of 1,024), `"10MB"` (powers of 1,000), `"1.5 GiB"`; rejects a bare `"512"`. |
 | `Config.URL` | `URL` | Absolute URLs only; `hris.example.com` fails. |
 | `Config.Date` | `Date` | Rejects text that produces an invalid `Date`. |
 | `Config.LogLevel` | `LogLevel` | `All` `Fatal` `Error` `Warn` `Info` `Debug` `Trace` `None`, case-sensitive. |
@@ -126,6 +128,8 @@ A setting has four possible states, and only one of them may fall back:
 | **Present but malformed** | **Fail. Never fall back** — a typo in production must not silently become the default. |
 | Source unreadable (`SourceError`) | Fail, unless an explicit outage policy exists. |
 
+**Absence means the requested representation is missing.** `Config.schema` tries decoding `undefined` first; a successful decode (even to `undefined`) counts as present, as does an explicit empty container of the right kind. A scalar reader given only a container, such as `Config.Port("PORT")` against `{ PORT: {} }`, can use its default. A *scalar* `"eighty"` is present and fails validation. For unions each encoded `StringTree` member is materialized separately.
+
 The three fallback tools differ in exactly this respect:
 
 | Tool | Falls back when | `PORT=eighty` |
@@ -135,20 +139,23 @@ The three fallback tools differ in exactly this respect:
 | `Config.orElse(() => other)` | **Any pure `ConfigError`**, including a malformed value or an unreadable source. A cause that mixes a `ConfigError` with a defect or interruption is not recovered — the mixed cause propagates. | the fallback |
 
 ```ts
-import { Config } from "effect"
+import { Config, Option } from "effect"
 
-// PORT=eighty fails at startup; an unset or blank PORT becomes 3000.
+// PORT=eighty fails at startup; an unset or empty PORT becomes 3000.
 const port = Config.Port("PORT").pipe(Config.withDefault(3000))
 
-// Reserve Config.orElse for a deliberate alternative source, such as a renamed key.
-// It still masks a malformed PORT whenever HTTP_PORT is set, so remove it once the rename is done.
+// During a rename, consult HTTP_PORT only if PORT is absent, not malformed.
 const portWithLegacyKey = Config.Port("PORT").pipe(
-  Config.orElse(() => Config.Port("HTTP_PORT")),
+  Config.option,
+  Config.flatMap(Option.match({
+    onNone: () => Config.Port("HTTP_PORT"),
+    onSome: (value) => Config.succeed(value)
+  })),
   Config.withDefault(3000)
 )
 ```
 
-`Config.orElse(() => Config.succeed(3000))` would turn `PORT=eighty` into `3000` and hide a broken deployment. Blank is absent, but whitespace is not: `PORT=" "` is a present, malformed value. An explicit `false` or `0` is a present value too and survives `withDefault`.
+`Config.orElse(() => Config.Port("HTTP_PORT"))` followed by `withDefault(3000)` would turn `PORT=eighty` into `3000` even when the legacy key is missing. Also, **defaults bypass decoding**: `Config.Port("PORT").pipe(Config.withDefault(0))` returns `0` for a missing key even though the port schema rejects an explicit `0`. Use an already valid default.
 
 `Config.flatMap(self, f)` reads one key to decide how to read the next: `ConfigEnv.pipe(Config.flatMap((env) => env === "dev" ? DevHostConfig : ProdHostConfig))` picks a different, stricter sub-`Config` once the environment tag itself has been validated. `Config.fail(sourceOrSchemaError)` builds a `Config<never>` that always fails with the given `SourceError`/`SchemaError` — reach for it inside `Config.orElse` to re-raise a specific, informative error instead of silently falling through to an unrelated key.
 
@@ -160,7 +167,7 @@ The source a `Config` reads from. Default: process environment. It is a `Context
 
 Key constructors: `ConfigProvider.fromUnknown(obj)` — synchronous provider from any JSON-compatible object (ideal for tests). `ConfigProvider.fromEnv()` — reads `process.env` (runtime default). `ConfigProvider.fromDir()` — reads a directory tree (k8s secrets), requires `Path` and `FileSystem` in context. `ConfigProvider.layer(provider)` — inject a provider as a `Layer`. `ConfigProvider.orElse(primary, fallback)` — chain two providers.
 
-All built-in providers treat a literal empty string as missing by default, so `Config.option` and `Config.withDefault` work for blank environment variables. Pass `{ preserveEmptyStrings: true }` to `fromEnv`, `fromEnvRecord`, `fromUnknown`, `fromDotEnv`, or `fromDir` when blank is a meaningful value. `fromEnvRecord(record)` is the deterministic environment-style provider for restricted runtimes where reading global `process.env` is unavailable or undesirable. It captures discoverable keys and array lengths when constructed, while reads of those already-known keys observe later value changes; keys added afterward do not appear in parent discovery.
+Built-in providers treat `""` as missing by default. Set `preserveEmptyStrings: true` when empty text matters. `fromUnknown` also treats `null` and `undefined` as absent. `fromEnvRecord(record)` captures discoverable keys and array lengths when constructed, but direct leaf lookups consult the record itself. A key added later can resolve by name without appearing in parent discovery. Pass a copy for a fixed snapshot.
 
 ```ts
 import { Config, ConfigProvider, Effect } from "effect"
@@ -185,7 +192,7 @@ const testProvider = ConfigProvider.fromUnknown({
 const tested = program.pipe(Effect.provide(ConfigProvider.layer(testProvider)))
 ```
 
-Note: `ConfigProvider.fromDotEnv()` returns an `Effect<ConfigProvider, PlatformError, FileSystem>` — it is an effectful constructor, not a plain value — because it performs file I/O. Pass it to `ConfigProvider.layer(effect)` to use as a layer.
+**File-backed providers are unstable and differ in when they do I/O.** `ConfigProvider.fromDotEnv()` returns an `Effect<ConfigProvider, PlatformError, FileSystem>`: building the provider reads the file once, so an unreadable file can fail `ConfigProvider.layer(effect)` before any setting is requested. `fromDir({ rootPath })` captures `Path` and `FileSystem` at construction but reads on lookup. Missing paths are absent; a read failure can surface as a `SourceError` inside `ConfigError`. File contents are trimmed even with `preserveEmptyStrings: true`.
 
 Use when config must come from somewhere other than env vars, or to inject a fixed in-memory provider in tests.
 
@@ -255,6 +262,7 @@ export const OverridesInFront = ConfigProvider.layerAdd(
 | `ConfigProvider.mapInput(f)` | The general path transform behind the two above. Transforms compose in application order, and on an `orElse` chain they apply to every operand. |
 | `ConfigProvider.make(get)` | A provider over a custom store. Return `undefined` for a missing path, build values with `makeValue(string)`, and fail with `SourceError` **only** when the source cannot be read — a source failure must not look like absence. |
 
+- **Fallback is per path, not a deep merge.** With `{ DB: { HOST: "primary" } }` ahead of `{ DB: { PORT: 5432 } }`, a struct declaring both fields can resolve `DB.PORT` from the fallback. A `Config.Record` discovering keys at `DB` sees only `HOST`, because the primary already supplied that container.
 - **Keep key mapping in one place** (`constantCase`, `nested`, `mapInput` on the provider) so an operator can predict the external name of every setting.
 - **A provider fallback and a `Config` default are different decisions.** The first is a lower-priority *source*; the second is a semantic default in the typed contract. Do not fold them into one expression.
 - **A provider Layer reaches only what is built or run beneath it.** `Layer.mergeAll(Hris.layer, ConfigLive)` compiles, yet `Hris.layer` still reads the default environment provider, because `ConfigProvider` is a reference and never appears in `R`. Wire it as `Hris.layer.pipe(Layer.provide(ConfigLive))`, or provide `ConfigLive` last (outermost) at the program edge.
@@ -325,17 +333,17 @@ Inventory each setting: external name, type and constraints, required or not, wh
 - **Some settings must never have a silent default**: credentials, public bind addresses and exposure, production origins and CORS lists, destructive modes, durability switches, authentication, and telemetry destinations. Never ship placeholder credentials.
 - **Select live versus fake infrastructure from an explicit mode** (`Config.Literals(["live", "sandbox"], "MODE")`), not from whether a token happens to be present.
 - **Decode every supplied field, even in a disabled branch.** A disabled feature with a malformed endpoint is a deployment error, not something to skip.
-- **Do not treat `""`, whitespace, `"false"`, `0`, and absence as equivalent.** The built-in providers make only the empty string mean "missing"; everything else is a present value.
+- **Do not treat `""`, whitespace, `"false"`, `0`, and absence as equivalent.** Environment lookups preserve whitespace: `PORT=" "` fails rather than defaulting. `false` and `0` survive a default whenever the schema accepts them.
 
 ### Install configuration before anything that depends on it
 
 Order the startup: providers, then precedence and key mapping, then the typed application config and its cross-field checks, then configured clients, pools, and servers, then readiness.
 
-- **A configuration failure must cause zero resource acquisitions**, a non-zero exit, no readiness signal, and a diagnostic that names the path and the expected form. Layers merged side by side build concurrently, so a pool that does *not* depend on the typed config can open before a sibling's config error arrives (probed). Make resource Layers depend on the typed config service, as `HrisConnections` does above, and the ordering is structural.
+- **Reject bad configuration before opening application resources.** A file or remote provider may itself need I/O, but a bad `WORKERS` value should start no pools or listeners. `Layer.merge` builds peers concurrently, so a pool can open before a sibling's config error arrives. Make the pool depend on `AppConfig` as above. Report the path and expected form, fail startup, and never publish readiness.
 - **Keep validation lazy.** Decode inside the Layer that builds the app and validate options inside Effect-returning constructors; throwing at module load runs before any provider is installed and cannot be tested through a provider.
 - **Do not re-read static config per request, and do not wrap individual consumers in their own provider Layers** — that repeats decoding and blurs precedence. Decode once; hand each adapter the typed subset it owns rather than one giant object.
 - **Sanitize custom diagnostics before logging `ConfigError`.** `Config` parses without `reportInput`, so ordinary schema diagnostics omit rejected input. Custom schema messages and provider `SourceError` messages can still embed secrets. Test rendered errors with secret canaries rather than treating this default as a blanket log-safety guarantee.
-- **Reloadable settings are a stateful service, not a second read.** They need an owner (a watcher or poller with a scope), validate-then-atomically-publish, an explicit last-known-good or fail-closed choice, and tests. [`Resource`](services-context-layers#resource) and [`LayerRef`](services-context-layers#layerref) are the building blocks.
+- **Reload needs a live source and an ownership policy.** Reading the same environment snapshot again does not reload it. [`Resource`](services-context-layers#resource) keeps the previous snapshot on failed refresh; [`LayerRef`](services-context-layers#layerref) retires a client before rebuilding it and keeps prior borrowers alive. Neither can change a value a service already captured at construction.
 
 ### Testing the contract
 
@@ -398,7 +406,7 @@ const alsoMatches = Equal.equals(token, Redacted.make("bootstrap-abc")) // true:
 const wiped = Redacted.wipeUnsafe(token) // true; Redacted.value(token) now throws
 ```
 
-`Redacted.wipeUnsafe` removes the hidden value from the internal registry; a later `Redacted.value` throws `Unable to get redacted value` (with the label appended when there is one). Use it after exchanging a bootstrap token, and only when no other holder of the same `Redacted` instance still needs it.
+`Redacted.wipeUnsafe` removes the hidden value from the internal registry; a later `Redacted.value` throws `Unable to get redacted value` (with the label appended when there is one). Labels are public. Wiping affects **every holder of that wrapper**, not previously extracted strings, other wrappers, or the source provider. Never wipe an application-wide config value at the end of an individual request.
 
 ### Secrets that arrive through a schema
 
@@ -438,7 +446,7 @@ Official guides: [Redacted](https://effect.website/docs/v4/data-types/redacted) 
 
 `effect/Redactable` — stable
 
-The protocol behind `Redacted`. Implement `Redactable` on your own types to customize their representation for consumers that invoke Effect's redaction protocol. The implementing method receives the current fiber's `Context` and returns a replacement value. This symbol alone is not a native `JSON.stringify`, `String`, or console-inspection hook. `Redacted` is the built-in implementer and also supplies safe serialization/inspection hooks.
+Implement `Redactable` on your own types to customize their representation for consumers that invoke the protocol. The method receives the current fiber's `Context` (an empty one outside a fiber) and returns a replacement value. `Redactable.redact` leaves non-implementers unchanged. It does not walk an object tree. `Redacted` masks itself through its own string, JSON, and inspection hooks, **not** this symbol.
 
 The symbol to implement is `Redactable.symbolRedactable` (exported as a named constant, not as `Redactable.symbol`). The method receives a `Context.Context<never>`.
 
@@ -469,4 +477,4 @@ const safeRepresentation = Redactable.redact(cred)
 
 Use when domain types need a custom redacted representation. TypeScript `private` does not hide a property at runtime; storing a raw string there would expose it through native JSON serialization, regardless of the redaction symbol. Keep secret fields `Redacted`, and test every serializer/logger you actually use.
 
-> **Tip:** The combo to internalize: read secrets with `Config.Redacted("PAYROLL_API_KEY")` → they arrive as `Redacted<string>` → they stay sealed through your whole program → you only `Redacted.value` them at the exact moment you hand them to `PayrollClient`. The key never touches a log line by accident.
+> **Tip:** Read `Config.Redacted("PAYROLL_API_KEY")`, pass the wrapper through the application, and call `Redacted.value` only where `PayrollClient` requires a string. The wrapper cannot protect a raw token echoed in an SDK error, request header, or diagnostic after that point.

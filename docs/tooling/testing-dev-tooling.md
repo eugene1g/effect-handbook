@@ -1,6 +1,6 @@
 # Testing & Dev Tooling
 
-Effect's test services make time, console output, randomness, and dependencies deterministic; `@effect/vitest` integrates those services with a test runner. The repository's documentation tools then compile and validate examples so docs can be treated like code rather than inert prose.
+`@effect/vitest` gives `it.effect` a virtual clock, captured console, and scoped cleanup. It does not freeze JavaScript timers, seed randomness, or replace your database. Choose the boundary you need to control, then install the missing services explicitly.
 
 > **Official companions:** Browse the release-matched authored [AI documentation source](https://github.com/Effect-TS/effect/tree/effect%404.2.1/ai-docs/src) for executable examples across Effect. [`LLMS.md`](https://github.com/Effect-TS/effect/blob/effect%404.2.1/LLMS.md) is its generated single-file aggregate and begins with Effect's coding conventions.
 
@@ -13,7 +13,7 @@ Effect's test services make time, console output, randomness, and dependencies d
 | A delay, timeout, retry spacing, or TTL behaves as specified | [`TestClock`](#testclock) inside `it.effect` | that a real driver, socket, or OS timer honors the same timing |
 | A program writes the expected `Console.*` output | [`TestConsole`](#testconsole) | anything about `Effect.log*` records — capture those with a test `Logger` |
 | A prompt or interactive command reads the expected keys and displays the expected text | [`TestTerminal`](#testterminal) | that a real terminal renders the ANSI output the same way |
-| A rule holds for every valid input | [`Arbitrary`](#arbitrary) via `it.effect.prop` | rejection of malformed wire input — generators produce valid decoded values |
+| A rule survives a sample of valid inputs | [`Arbitrary`](#arbitrary) via `it.effect.prop` | a proof for every input, or rejection of malformed wire input |
 | A codec decodes, encodes, and round-trips | [`TestSchema`](#testschema) | cross-field business rules the schema does not state |
 | Orchestration, typed failures, interruption, cleanup | `it.effect` plus replacement Layers | the real adapter's behavior — a fake is not an adapter |
 | An adapter works against a real dependency | `layer(L, { excludeTestServices: true })` or `it.live` | that the packaged entry point starts, serves, and shuts down |
@@ -24,9 +24,9 @@ Effect's test services make time, console output, randomness, and dependencies d
 
 `effect/testing/TestClock` — stable
 
-A virtual clock that replaces the real clock inside Effect. `TestClock.adjust("1 hour")` fast-forwards time: every fiber sleeping until that point wakes immediately in scheduled order. Tests that would take minutes in wall time complete in milliseconds.
+A virtual `Clock` for testing a delay, timeout, retry, or schedule without waiting out the interval.
 
-**Mental model.** Every fiber calling `Effect.sleep` (or anything built on it: schedules, retries with backoff, timeouts) suspends and queues itself against a virtual timestamp. `TestClock.adjust` / `TestClock.setTime` advances the timeline; all fibers scheduled before the new mark run in order. The live clock is entirely absent.
+**Mental model.** A positive `Effect.sleep` registers a deadline. `TestClock.adjust` advances by a duration; `TestClock.setTime` takes an absolute Unix timestamp in milliseconds. Moving forward wakes registered sleepers in deadline order, **including** the target instant. Neither operation advances `Date.now()`, `setTimeout`, a driver’s own timeout, or an external service.
 
 > **Tip:** Because a sleeping fiber semantically blocks, you must fork the work first, then advance the clock, then join. Advancing after joining a sleeping fiber will deadlock.
 
@@ -34,18 +34,18 @@ Key APIs: TestClock.adjust(duration), TestClock.setTime(timestamp), TestClock.wi
 
 `clock.stateUnsafe()` on the service (reach it with `TestClock.testClockWith`) returns a fresh snapshot `{ timestamp, sleeps }`, with each pending sleep's deadline listed soonest first. Use it to assert that a fiber *has registered* its sleep before advancing, or to explain a hanging test; it is a diagnostic read, not a synchronization primitive.
 
-`@effect/vitest` automatically provides `TestClock.layer()` (plus `TestConsole.layer`) inside every `it.effect` block. Use `it.live` for the real clock.
+Top-level `it.effect` provides `TestClock.layer()` plus `TestConsole.layer`. Use `it.live` for the real clock, or choose the clock for an entire [shared Layer](#sharing-a-layer-across-tests).
 
 Semantics worth knowing before a test hangs:
 
 | Fact | Consequence |
 | --- | --- |
-| **Virtual time starts at `0`**, the Unix epoch. | `Clock.currentTimeMillis` and `DateTime.now` read 1970 until you call `setTime`; pin the date whenever a calendar rule is under test. |
+| **A fresh clock starts at `0`**, the Unix epoch. | Pin the date for calendar rules. Setting wall time backwards does not rewind the monotonic clock or undo work. |
 | **With `TestClock.layer`, `adjust` and `setTime` track a woken fiber's scheduled continuations and child work until it suspends**, then inspect the next sleep. Standalone `make` does not install this tracking scheduler. | Multi-hop sleeps are included in the same advance, but tracking stops after live `warningDelay` with a busy warning; later sleeps can then register relative to the advanced time. This is not an external-callback or initial-readiness barrier: synchronize on a signal instead of counting turns — see [Drive time instead of waiting](../deep-dives/testing-an-effect-application#drive-time-instead-of-waiting). |
 | **A zero or negative sleep returns immediately.** | It never becomes a scheduled wake-up, so there is nothing to adjust past. |
-| **A sleep that nobody advances logs a warning** after `warningDelay` of *live* time (default `"1 second"`). | The message "A test is using time, but is not advancing the test clock" means a missing `adjust`, not a slow test. It and the busy-fiber warning are written to the live console even while `TestConsole` captures ordinary output. Tune it with `TestClock.layer({ warningDelay })`. |
+| **Before the first advance**, sleeping starts a one-shot warning timer (`warningDelay`, default `"1 second"` of live time). | Check for a missing advance if it fires. Silence after an earlier `adjust` does **not** mean the test is making progress. Both this and the busy-fiber warning use the live console, even with `TestConsole`. |
 | **Adjustments keep nanosecond precision**, including after very large jumps. | `Clock.currentTimeNanos` is exact: a `"365 days"` adjust followed by `1.5` ms reads `31536000001500000n`. |
-| **`TestClock.withLive(effect)`** runs one effect on the real clock. | Use it for a wall-clock guard around a join (`Effect.timeoutOption`) or for a real fixture's readiness wait inside an otherwise virtual test. |
+| **`TestClock.withLive(effect)`** swaps only the `Clock` for that effect. | Put a wall-clock timeout around a join or a fixture's readiness wait. It does not wake a child already asleep on the virtual clock. |
 
 ```ts
 import { assert, describe, it } from "@effect/vitest"
@@ -67,8 +67,9 @@ describe("TestClock — vesting & merit-cycle scenarios", () => {
         )
       )
 
-      // No real time passes — jump the virtual clock to just past the cliff.
-      yield* TestClock.adjust("365 days")
+      yield* TestClock.adjust("364 days")
+      assert.strictEqual(yield* Ref.get(vestedRef), 0)
+      yield* TestClock.adjust("1 day")
 
       const result = yield* Fiber.join(vestingFiber)
       const vested = yield* Ref.get(vestedRef)
@@ -83,7 +84,7 @@ describe("TestClock — vesting & merit-cycle scenarios", () => {
     Effect.gen(function*() {
       const attempts = yield* Ref.make(0)
 
-      // Retry up to 8 seconds of cumulative backoff (exponential from 1 s).
+      // Stop scheduling once elapsed time reaches 8 s. A delay can overshoot it.
       const policy = Schedule.exponential("1 second").pipe(
         Schedule.upTo({ duration: "8 seconds" })
       )
@@ -100,8 +101,10 @@ describe("TestClock — vesting & merit-cycle scenarios", () => {
         Effect.forkChild
       )
 
-      // Each advance triggers the next scheduled retry attempt.
-      yield* TestClock.adjust("1 second")  // attempt 2
+      yield* TestClock.adjust("999 millis")
+      assert.strictEqual(yield* Ref.get(attempts), 1)
+      yield* TestClock.adjust("1 milli") // attempt 2
+      assert.strictEqual(yield* Ref.get(attempts), 2)
       yield* TestClock.adjust("2 seconds") // attempt 3 — succeeds
 
       const budget = yield* Fiber.join(fiber)
@@ -240,7 +243,7 @@ it.effect("captures comp-service audit logs for assertions", () =>
     const logs = yield* TestConsole.logLines
     const errors = yield* TestConsole.errorLines
 
-    // Two Console.log calls — three arguments total (flat).
+    // Two Console.log calls — four arguments total (flat).
     assert.deepStrictEqual(logs, [
       "raise applied", { employeeId: "E42", delta: 4200 },
       "budget remaining", { pool: "eng", remaining: 95800 }
@@ -307,7 +310,7 @@ Use when the claim is "this interactive flow asks for these values and returns t
 
 Effect's native, **Schema-first** property-testing engine. It is not a fast-check bridge: `effect/testing/FastCheck`, `Schema.toArbitrary`, and the `fastCheck` options in `@effect/vitest` do not exist, and the `effect` package does not depend on fast-check.
 
-**Mental model.** You do not assemble generators from primitives. You describe the domain once as a `Schema` and derive the generator from it with `Arbitrary.schema(schema)`; checks such as `isBetween` and `isPattern` become *constructive* constraints rather than rejection filters. Generated values are the schema's decoded `Type`. The small combinator set — `map`, `filter`, `filterMap`, `flatMap` (dependent generation), `all` (tuples, iterables, records), and `Constant` — composes derived arbitraries without introducing a second catalog of primitive constructors.
+**Mental model.** `Arbitrary.schema(schema)` generates the decoded `Type`, not the wire representation. Bounds such as `isBetween` and supported `isPattern` expressions guide construction. Unsupported patterns still filter candidates and can exhaust the discard budget. Compose generators with `map`, `filter`, `filterMap`, `flatMap` (dependent generation), `all` (tuples, iterables, records), `array`, and `Constant`.
 
 ```ts
 import { Arbitrary, Effect, Schema } from "effect"
@@ -329,7 +332,7 @@ const check = Arbitrary.checkEffect(
   raiseArb,
   ({ currentSalary, raisePercent }) => {
     const newSalary = currentSalary * (1 + raisePercent)
-    return newSalary >= currentSalary && newSalary <= currentSalary * 1.15 + 1
+    return newSalary >= currentSalary && newSalary <= currentSalary * 1.15
   },
   { runs: 200, seed: 42 }
 )
@@ -341,7 +344,7 @@ const report = Effect.gen(function*() {
     case "Passed":
       return `ok after ${result.runs} runs`
     case "Falsified":
-      // shrunkInput is the smallest failing value found; replay reproduces it exactly.
+      // Keep the counterexample, not just its version-sensitive replay token.
       return `failed for ${JSON.stringify(result.shrunkInput)} — replay: ${result.replay}`
     case "Exhausted":
       return `too many discards (seed ${result.seed}); loosen the filter or make it constructive`
@@ -353,7 +356,9 @@ const report = Effect.gen(function*() {
 const _ = [samples, report]
 ```
 
-`checkEffect` accepts a pure predicate or an Effectful property. Returning `false` and failing the Effect are both shrinkable falsifications (a typed failure is preserved in `Falsified.failure`); **defects and interruption are not converted** and continue through the returned Effect. `Arbitrary.formatCheckFailure(result)` renders a non-passing result for a custom reporter. Everything is bounded: `maxDiscards` caps rejected candidates (reported as `Exhausted`, or `SampleError` when sampling), and `maxShrinks` caps the shrink search, returning the best input found so far. `Exhausted` and `SampleError` carry the effective `seed` (pass it back to reproduce the run) and a `diagnostics` array of generation limits met along the way — today `UnsupportedPattern` entries naming a regex that could not guide construction and its schema `path` — which `formatCheckFailure` prints.
+`checkEffect` accepts a pure predicate or an Effectful property. Returning `false` and failing the Effect are both shrinkable falsifications (a typed failure is preserved in `Falsified.failure`); **defects and interruption are not converted** and continue through the returned Effect. `Arbitrary.formatCheckFailure(result)` renders a non-passing check result for a custom reporter.
+
+The built-in defaults are `runs: 100` for checks, `count: 10` for samples, and `size: 10` for both. `maxDiscards` defaults to the larger of 100 and ten times the requested runs or samples. Exceed it and a check **returns** `Exhausted`, whereas sampling **fails** with `SampleError`. Both carry the effective `seed` and `diagnostics` (including `UnsupportedPattern` with the regex and schema path). `maxShrinks` defaults to 100 candidates; shrinking finds a simpler failure, not necessarily the global minimum. None of these limits times out a stuck property.
 
 Generation is **size-scaled**. `size` is a local complexity budget that a check grows toward as runs complete, and at the default an *unconstrained* `Schema.Int` stays within roughly ±100 and an unconstrained `Schema.String` within about ten characters. Explicit Schema bounds are always honored regardless of size. So if a bug only appears for large values, say so in the schema (`isBetween`, `isMinLength`) or raise `size` — more `runs` alone will not reach it.
 
@@ -433,17 +438,17 @@ const _ = Effect.map(rejectionSticks, (result) => result._tag)
 
 ### What a derived generator cannot test
 
-A derived arbitrary produces **valid decoded `Type` values**. That makes it the right input for invariants and useless for three other claims, each of which needs hand-written cases:
+A derived arbitrary produces **valid decoded `Type` values**. That makes it the right input for invariants, but the schema alone cannot supply every case you need:
 
 | Claim | Why generation cannot show it | What to write instead |
 | --- | --- | --- |
 | Malformed input is rejected with the right issue | every generated value already satisfies the schema | named encoded fixtures: bad brand pattern, impossible timestamp, wrong tag, missing required key |
-| An omitted key takes its decoding default | generated values are decoded, so the key is always present | one encoded fixture per default, asserted with [`TestSchema`](#testschema) `.decoding()` |
-| A rule spanning several fields holds | the generator only knows what the schema states | put the rule in a schema `check`, or derive dependent values with `Arbitrary.flatMap` as above |
+| An omitted key takes its decoding default | a decoded value does not tell you whether the caller omitted that field | one encoded fixture per default, asserted with [`TestSchema`](#testschema) `.decoding()` |
+| A calculation respects a cross-field rule | generating two independent fields does not establish a relationship between them | derive dependent **inputs** with `Arbitrary.flatMap` if needed; assert the rule on **outputs** rather than filtering violations away |
 
 Record the seed and the shrunk counterexample from any failure, then keep that input as a permanent example-based test: a regression example survives an engine upgrade, a replay token might not. The round-trip law worth asserting for a codec, and why `decode(encode(x)) === x` is the wrong one, lives in [Schema — From External Input to Domain and Back](../deep-dives/schema-from-external-input-to-domain-and-back).
 
-Inside `@effect/vitest`, use `it.prop`, `it.effect.prop`, or `it.live.prop`. Inputs may be Schemas, native Arbitraries, or a mix — they are combined with `Arbitrary.all` — and non-passing results become test failures that print the shrunk input and replay token:
+Inside `@effect/vitest`, use `it.prop`, `it.effect.prop`, or `it.live.prop`. Inputs may be Schemas, native Arbitraries, or a mix — they are combined with `Arbitrary.all`. Non-passing results fail the test; falsifications include the shrunk input and replay token:
 
 ```ts
 import { assert, it } from "@effect/vitest"
@@ -453,15 +458,16 @@ import { Effect, Schema } from "effect"
 // CompBand: min 80 000, max 200 000. Raise capped at 15%.
 const SalarySchema = Schema.Finite.check(Schema.isBetween({ minimum: 80_000, maximum: 200_000 }))
 const RaisePctSchema = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 0.15 }))
+const applyRaise = (salary: number, pct: number) => Math.min(200_000, salary * (1 + pct))
 
 it.effect.prop(
   "computed raise always lands within the CompBand",
   [SalarySchema, RaisePctSchema],
   ([currentSalary, raisePct]) =>
     Effect.gen(function*() {
-      const newSalary = currentSalary * (1 + raisePct)
-      assert.isTrue(newSalary >= 80_000, "below band minimum")
-      assert.isTrue(newSalary <= 200_000 * 1.15, "above band maximum with raise")
+      const newSalary = applyRaise(currentSalary, raisePct)
+      assert.isTrue(newSalary >= currentSalary, "pay decreased")
+      assert.isTrue(newSalary <= 200_000, "above band maximum")
     }),
   // Native check options live under `arbitrary` (formerly `fastCheck: { numRuns }`).
   { arbitrary: { runs: 500, seed: 42 } }
@@ -469,12 +475,12 @@ it.effect.prop(
 
 // Named-key variant — destructure from an object record.
 it.effect.prop(
-  "merit increase preserves ordering: higher rating yields higher raise",
-  { base: Schema.Finite.check(Schema.isBetween({ minimum: 50_000, maximum: 150_000 })) },
+  "higher rating yields higher pay when neither raise hits the ceiling",
+  { base: Schema.Finite.check(Schema.isBetween({ minimum: 80_000, maximum: 150_000 })) },
   ({ base }) =>
     Effect.gen(function*() {
-      const meetsRaise = base * 1.03
-      const exceedsRaise = base * 1.07
+      const meetsRaise = applyRaise(base, 0.03)
+      const exceedsRaise = applyRaise(base, 0.07)
       assert.isTrue(exceedsRaise > meetsRaise)
     })
 )
@@ -514,16 +520,15 @@ await dec.succeed("exceeds", "exceeds")
 await dec.succeed("meets")            // identity when expected equals input
 await dec.fail(42, 'Expected "exceeds" | "meets" | "below"')
 
-// --- encoding a NumberFromString salary representation ---
+// --- encoding a FiniteFromString salary representation ---
 const SalaryFromString = Schema.FiniteFromString
 const enc = new TestSchema.Asserts(SalaryFromString).encoding()
 await enc.succeed(95000, "95000")
+await enc.succeed(-0, "-0") // this codec preserves the sign
 
-// --- round-trip property test: encode → decode is lossless ---
-// FiniteFromString alone is not: -0 encodes to "0" and decodes to 0, and the
-// property check finds it. Salaries are positive, so constrain the domain first.
-const PositiveSalaryFromString = SalaryFromString.check(Schema.isGreaterThan(0))
-await new TestSchema.Asserts(PositiveSalaryFromString).verifyRoundTrip()
+// Round-trip the codec, then check the domain's separate positivity rule.
+await new TestSchema.Asserts(SalaryFromString).verifyRoundTrip({ seed: 42 })
+await new TestSchema.Asserts(Salary).decoding().fail(0, "salary must be positive")
 
 // --- arbitrary generation sanity check ---
 new TestSchema.Asserts(PerformanceRating).arbitrary().verifyGeneration()
@@ -531,7 +536,7 @@ new TestSchema.Asserts(PerformanceRating).arbitrary().verifyGeneration()
 // both verifiers accept Arbitrary.CheckOptions, e.g. { seed: 1, runs: 20 }
 ```
 
-When the schema's decoder requires a service, pass a `Context.Key` and its implementation to `.decoding().provide(key, impl)` to inject the service into the decoding context before running assertions.
+`verifyGeneration()` is synchronous and defaults to 20 cases. `verifyRoundTrip()` uses the ordinary `checkEffect` defaults. When the decoder needs a service, use `.decoding().provide(key, impl)` or provide the service to the Effect variant in your test.
 
 The static `TestSchema.Asserts.ast.fields.equals(a, b)` and `TestSchema.Asserts.ast.elements.equals(a, b)` compare the *ASTs* of two struct-field records or two tuple-element lists with `deepStrictEqual`. Use them to prove that a schema-building helper — a field mapper, a `pick`/`omit` wrapper, a generated model — yields the same definition as the hand-written schema. The field comparison walks every own key, including symbol and non-enumerable keys, and compares by AST rather than by schema instance: two separately constructed but equivalent field schemas are equal, while differing ASTs or distinct symbol keys are not.
 
@@ -550,8 +555,8 @@ The official Effect test runner adapter for Vitest. It requires Vitest 5 (`>=5.0
 - `it.effect` — runs an Effect, provides TestClock + TestConsole, opens a fresh Scope per test.
 - `it.live` — same but uses real runtime services (no TestClock substitution).
 - `it.prop` / `it.effect.prop` / `it.live.prop` — property-based tests driven by the native [`Arbitrary`](#arbitrary) runner; inputs are Schemas, native Arbitraries, or a mix, with check options under `{ arbitrary: { runs, seed, … } }`.
-- `layer(L)` — builds a layer once for a block of tests, sharing state across them, tears down in `afterAll`; `{ buildPerTest: true }` builds it once per test instead.
-- `beforeAll` / `beforeEach` — Vitest's hooks, re-exported so a callback may return an Effect: it is run with a `Scope` that closes after the suite (`beforeAll`) or when the test finishes (`beforeEach`). The Effect must not require other services.
+- `layer(L)` — shares a Layer across a block; `{ buildPerTest: true }` isolates its state instead. See [Sharing a layer across tests](#sharing-a-layer-across-tests) for when it closes.
+- `beforeAll` / `beforeEach` — these hooks accept an Effect with a `Scope` that closes after the suite (`beforeAll`) or test (`beforeEach`). They do not automatically provide the test services or your block's Layer. Supply any other requirements yourself.
 - `assert` — Vitest's Chai-style `assert`, re-exported with the rest of `vitest` (`assert.strictEqual`, `assert.deepStrictEqual`, `assert.isTrue`, …); repo convention prefers this over Vitest's `expect`.
 - `@effect/vitest/utils` — structural helpers built on Node's `assert` and Effect's `Equal`: `assertEquals` (`Equal.equals` with a diff), `assertSome` / `assertNone`, `assertSuccess` / `assertFailure` for `Result`, and `assertExitSuccess` / `assertExitFailure(exit, cause)` for `Exit`.
 - `makeMethods(it)` — rebuilds `it.effect` / `it.live` / `it.prop` / `layer` on top of a Vitest test API extended with fixtures, so fixture values flow into Effect tests too.
@@ -580,7 +585,7 @@ Runner behavior that affects what a result means:
 | Behavior | Detail |
 | --- | --- |
 | **A failing test logs before it throws.** | Each entry of `Cause.prettyErrors` is written with `Effect.logError`, then the `Exit` is rethrown to Vitest. Treat that text as a diagnostic, never as an assertion target. |
-| **A Vitest timeout interrupts the fiber.** | The test's abort signal is passed to the runner, so the Effect is interrupted, its finalizers run, and the runner waits for them before the test finishes; a defect raised by a finalizer during that cancellation is reported alongside the timeout. A synchronous callback that never returns cannot be preempted. |
+| **A Vitest timeout requests interruption.** | The adapter passes the abort signal to the runner and registers a test-finished hook to await cleanup on cancellation. Finalizer defects are logged. A timeout cannot preempt synchronous code or force uninterruptible cleanup to finish. |
 | **A synchronous `it.prop` callback returns a boolean or `void`.** | `false` (or a throw) falsifies the property; `true` and `undefined` pass. Returning an Effect or a Promise is rejected rather than silently passing — use `it.effect.prop` for Effect callbacks. |
 | **`it.effect` and `it.live` both open a `Scope` per test.** | Scoped acquisitions made in the body are released when the test ends; wrapping the body in another `Effect.scoped` changes the lifetime under test. |
 | **Returning an Effect from plain `it(...)` runs nothing.** | Vitest receives an object that is not a promise and reports the test green — even for `Effect.fail`. Always use `it.effect`; the [`floatingEffectInVitest`](#effect-language-service-effect-tsgo) diagnostic catches the slip. |
@@ -593,13 +598,13 @@ Tester modifiers (`it.effect.*` and `it.live.*`):
 | `.only`, `.skip` | focus or park a test locally | never commit `.only` |
 | `.skipIf(condition)`, `.runIf(condition)` | gate on an environment fact | a silently skipped lane is reported green with zero evidence; make required infrastructure fail loudly instead |
 | `.fails` | passes only when the Effect fails | asserts *that* it fails, not *how*; prefer an `Exit` assertion |
-| `it.flakyTest(effect, timeout?)` | reruns a scoped Effect up to 10 more times within `timeout` (default 30 seconds), retrying on any failure including a defect, then dies | it hides nondeterminism instead of removing it; acceptable only for genuine external eventual consistency |
+| `it.flakyTest(effect, timeout?)` | retries a scoped Effect up to 10 more times, even on defects, then dies on exhaustion | checks elapsed schedule time between attempts (default 30 seconds); it does not time out an attempt. Prefer a bounded retry of the specific transient condition |
 
 ### Basic test shapes
 
 ```ts
 import { assert, describe, it } from "@effect/vitest"
-import { Effect, Fiber, Ref, Schedule } from "effect"
+import { Clock, Effect, Fiber } from "effect"
 import { TestClock } from "effect/testing"
 
 describe("comp-service: it.effect basics", () => {
@@ -612,22 +617,21 @@ describe("comp-service: it.effect basics", () => {
       assert.deepStrictEqual(names, ["Ada Lovelace", "Grace Hopper"])
     }))
 
-  // Parameterized: it.effect.each accepts an array of cases.
+  // Parameterized: keep the expected pay independent of the calculation.
+  const multipliers = { exceeds: 1.07, meets: 1.03, below: 1 }
   it.effect.each([
-    { rating: "exceeds", multiplier: 1.07 },
-    { rating: "meets",   multiplier: 1.03 },
-    { rating: "below",   multiplier: 1.00 }
-  ])("merit multiplier for rating %#", ({ rating, multiplier }) =>
-    Effect.gen(function*() {
-      const raise = (base: number) => base * multiplier
-      assert.strictEqual(raise(100_000), 100_000 * multiplier)
+    { rating: "exceeds" as const, expected: 107_000 },
+    { rating: "meets" as const, expected: 103_000 },
+    { rating: "below" as const, expected: 100_000 }
+  ])("merit multiplier for rating %#", ({ rating, expected }) =>
+    Effect.sync(() => {
+      assert.strictEqual(100_000 * multipliers[rating], expected)
     }))
 
-  // it.live — uses real clock; useful for smoke-testing actual I/O timing.
-  it.live("passes a minimal real-time smoke test", () =>
+  // A live timestamp, not a timing guarantee about the host scheduler.
+  it.live("uses a wall clock rather than the test epoch", () =>
     Effect.gen(function*() {
-      yield* Effect.sleep(1) // 1 ms of real sleep
-      assert.isTrue(true)
+      assert.isAbove(yield* Clock.currentTimeMillis, 0)
     }))
 
   // Time-based test — TestClock is already active inside it.effect.
@@ -744,37 +748,30 @@ class RaiseLog extends Context.Service<RaiseLog, {
 
 // One layer instance shared across all tests — torn down in afterAll.
 layer(RaiseLog.layerTest)("RaiseLog", (it) => {
-  it.effect("starts with an empty audit log", () =>
+  it.effect("appends a raise without replacing earlier entries", () =>
     Effect.gen(function*() {
       const log = yield* RaiseLog
-      assert.deepStrictEqual(yield* log.entries, [])
-    }))
-
-  it.effect("records a raise and accumulates across tests (shared state)", () =>
-    Effect.gen(function*() {
-      const log = yield* RaiseLog
+      yield* log.record("E19", 1_500)
+      const before = yield* log.entries
       yield* log.record("E42", 4_200)
-      const entries = yield* log.entries
-      assert.strictEqual(entries.length, 1)
-      const first = entries[0]
-      assert.isDefined(first)
-      assert.strictEqual(first.employeeId, "E42")
+      assert.deepStrictEqual(yield* log.entries, [...before, { employeeId: "E42", amount: 4_200 }])
     }))
 
-  // Nest a second layer that depends on the outer one.
+  // Add a service while retaining the outer one.
   it.layer(
     Layer.effect(MeritCycle, Effect.succeed({ cycleYear: 2025 }))
   )("nested merit-cycle layer", (it) => {
     it.effect("has access to both the raise log and the cycle context", () =>
       Effect.gen(function*() {
         const log = yield* RaiseLog
+        assert.strictEqual((yield* MeritCycle).cycleYear, 2025)
         assert.isDefined(log.record)
       }))
   })
 })
 ```
 
-> **Warning:** Tests inside a `layer(...)` block see the same service instance and its accumulated state. This is intentional for integration tests but dangerous if isolation is expected. For isolated state per test, pass `{ buildPerTest: true }`, provide the layer inside each `it.effect` body with `Effect.provide`, or use a `Ref` reset in `beforeEach`.
+> **Warning:** A shared block shares **its clock and captured console too**. One test's `adjust` changes the next test's starting time, and `logLines` can include earlier output. A fresh test Scope does not reset any of them. Use `{ buildPerTest: true }` at the outer boundary or provide the Layer inside a top-level `it.effect` for isolation.
 
 `layer(L, options?)` accepts five options:
 
@@ -788,9 +785,11 @@ layer(RaiseLog.layerTest)("RaiseLog", (it) => {
 
 Three consequences follow from how the helper is built:
 
-- **The shared Layer is constructed on the virtual clock.** By default `layer(L)` builds `L` with the test services provided, so a fixture that sleeps, polls for readiness, or applies an `Effect.timeout` while it *acquires* waits on a clock nobody advances, and the block hangs until the hook timeout. A Layer that only allocates in-memory state is unaffected.
+- **The shared Layer is constructed on the virtual clock.** A positive `Effect.sleep` during acquisition waits for an advance that the test body cannot make yet. Likewise, a virtual `Effect.timeout` cannot rescue a stalled real connection. Driver-native timeouts still use real time.
 - **The `it` handed to the block has no `live` tester.** It offers `effect`, `prop`, `flakyTest`, and `layer`. Choose the clock for the whole block with `excludeTestServices`, or for one effect with `TestClock.withLive`.
-- **A shared Layer that fails to build in a named block fails the suite, not the tests.** The construction error is converted with `Effect.orDie` inside the block's setup hook; Vitest then reports one failed suite and marks the block's tests as *skipped*. Read the suite failure — a per-test count alone shows nothing red. An anonymous `layer(L)((it) => …)` block builds lazily around its first test instead, so each of its tests fails with the same build error.
+- **A top-level named block builds in `beforeAll` and closes in `afterAll`.** Build failure can leave the suite failed but its tests skipped. An anonymous `layer(L)((it) => …)` builds lazily in `aroundEach` and caches the result, including failure. It can close after the last test; nested suites, retries, and repeats defer closure to `afterAll`.
+
+**Contextual — supply the real `PayrollDbFixture` Layer:**
 
 ```ts
 import { assert, layer } from "@effect/vitest"
@@ -826,6 +825,8 @@ layer(PayrollDbFixture, { excludeTestServices: true, timeout: "60 seconds" })(
 
 ### Property-based tests with `it.effect.prop`
 
+The adapter scopes **each evaluation**, including shrinking. A shared `layer` still supplies the same services across cases. Unlike standalone `Arbitrary.checkEffect`, the adapter turns a non-interrupting failure cause, including a thrown assertion, into a shrinkable failure. Interruption still propagates.
+
 ```ts
 import { assert, it } from "@effect/vitest"
 import { Effect, Schema } from "effect"
@@ -860,14 +861,15 @@ it.effect.prop(
 )
 ```
 
-Use for all Effect tests. Start with `it.effect`, graduate to `layer(...)` when integration state needs sharing, and use `it.effect.prop` whenever the claim is "this holds for all inputs."
+Start with `it.effect`, use `layer(...)` when integration state needs sharing, and use `it.effect.prop` to look for counterexamples across a domain. The arithmetic checks here say nothing about a production calculation unless the test actually calls it.
 
 ### In-memory test runtimes shipped with Effect
 
-Several modules ship their own test harness. Each removes one piece of infrastructure and keeps the rest of the pipeline real, which defines exactly what a green result covers.
+Pick a harness by the boundary it actually crosses. Most stay in memory; `NodeHttpServer.layerTest` deliberately opens a real socket.
 
 | Harness | Keeps real | Replaces | Does not prove |
 | --- | --- | --- | --- |
+| [`GraphQLClient.layerTest`](../interfaces/graphql#graphqlclient) (experimental) | application calls to typed operations | operation implementations, middleware, codecs, and transport | that the server accepts the query or that its response decodes |
 | [`HttpApiTest.groups`](../interfaces/http-api#httpapitest) (unstable) | request encoding, routing, middleware, response encoding, client decoding | the HTTP server and socket | that a server binds a port, negotiates TLS, or releases the port on shutdown |
 | [`RpcTest.makeClient`](../interfaces/rpc#rpctest) (unstable) | client and server protocol machinery: streams, acknowledgements, interrupts, headers, middleware | transport **and serialization** | that payloads survive a real codec and wire |
 | `NodeHttpServer.layerTest` | a real HTTP server on an ephemeral port plus a client pointed at it | the fixed address | deployment concerns: proxies, TLS, production configuration |
@@ -883,7 +885,7 @@ Several modules ship their own test harness. Each removes one piece of infrastru
 
 `@effect/tsgo` — external package ([Effect-TS/tsgo](https://github.com/Effect-TS/tsgo)), versioned separately from `effect`; this handbook validates with `0.74.2`
 
-A build of TypeScript-Go with the Effect language service embedded. It reports Effect-specific mistakes — a floating Effect, an unprovided requirement, error handling on an Effect that cannot fail, two copies of `effect` in one program — as diagnostics, and offers quick fixes and refactors for them. The same rules run in the editor, in `tsc`, and in a dedicated CLI, which is what makes them usable in CI and by coding agents: the feedback arrives before any test runs.
+A wrapper for TypeScript-Go and TSRS builds with the Effect language service embedded. It can flag a dropped Effect, an unprovided service, or an unreachable error handler before tests run. A plugin entry alone does **not** add these checks to stock `tsc`.
 
 **Mental model.** The rules live in the compiler, not in a lint plugin bolted on afterwards. You register one `tsconfig.json` plugin entry (its name is `@effect/language-service`, for every front end), and then choose where the diagnostics surface.
 
@@ -894,7 +896,9 @@ npx @effect/tsgo setup
 npx @effect/tsgo setup --help
 ```
 
-`@effect/tsgo` needs a native TypeScript 7 install beside it (`typescript` 7, or an alias such as `@typescript/native`). The plugin entry looks like this — the three `tsc` options are the ones this handbook's validation project sets, and `diagnosticSeverity` is the per-rule knob:
+For CI or a read-only package store, run `effect-tsgo tsc --noEmit -p tsconfig.json` or `effect-tsgo tsrs --noEmit` directly. These commands require neither a separate compiler install nor a patch. Pin a supported build explicitly (for example `effect-tsgo tsc@7.0.2`) if the fallback to the latest supported build is undesirable. Use `effect-tsgo patch` only when another tool must launch the installed binary: it **rewrites files in `node_modules`** and needs a compatible install (for TypeScript, native `typescript` 7 or an alias such as `@typescript/native`).
+
+Configure the plugin in `tsconfig.json`; `diagnosticSeverity` controls individual rules:
 
 ```json
 {
@@ -914,10 +918,10 @@ npx @effect/tsgo setup --help
 
 | Surface | How | Notes |
 | --- | --- | --- |
-| Editor | make the editor use `effect-tsgo` as its TypeScript language server | **Use it instead of plain `tsgo`, not beside it** — two servers duplicate diagnostics and slow the editor. Adds quick fixes, hovers, and refactors such as `asyncAwaitToGen` and `layerMagic`. |
+| Editor | launch `effect-tsgo tsc --lsp --stdio` where the editor accepts a server command | **Use it instead of plain `tsgo`, not beside it** — two servers duplicate diagnostics and slow the editor. Adds quick fixes, hovers, and refactors such as `asyncAwaitToGen` and `layerMagic`. |
 | `tsc` | `effect-tsgo patch`, usually from a `prepare` script | Patches the installed native TypeScript so ordinary `tsc` runs emit Effect diagnostics as TypeScript diagnostics. An **unpatched** `tsc` stays silent about them. Exit-code impact is set by `ignoreEffectSuggestionsInTscExitCode` (default `true`), `ignoreEffectWarningsInTscExitCode` (`false`), and `ignoreEffectErrorsInTscExitCode` (`false`). |
-| Dedicated CLI | `effect-tsgo diagnostics --project tsconfig.json --strict --format text` | Needs no patch. `--strict` makes emitted warnings fail the command; it does not enable disabled rules or change severities. `--format` is `json`, `pretty`, `text`, or `github-actions`; `--file` checks one file. This is the command that validates every example in this handbook. |
-| Oxlint | `effect-tsgo patch --oxlint` | Experimental type-aware lint integration; this also patches TypeScript by default (`--no-typescript` opts out). Presets ship under `@effect/tsgo/oxlint-presets`: `recommended`, `strict`, `correctness`, `antipattern`, `effect-native`, `style`, and opt-in `maintainers`. Use compatible Oxlint/tsgolint versions from the release README. |
+| Dedicated CLI | `effect-tsgo diagnostics --project tsconfig.json --strict --format text` | Needs no patch. `--strict` makes emitted warnings fail the command; it does not enable disabled rules or change severities. `--format` is `json`, `pretty`, `text`, or `github-actions`; `--file` checks one file. Run alongside ordinary TypeScript checks, as the handbook does. |
+| Oxlint / Vite+ | `effect-tsgo oxlint --type-aware` or `effect-tsgo vp check` | Runs the installed tool with Effect-enabled bindings. Check compatible versions in the release README. `effect-tsgo patch --oxlint` also patches TypeScript by default (`--no-typescript` opts out); only patching augments Oxlint's config types. |
 
 The application-facing groups below cover correctness, anti-pattern, Effect-native, and style; maintainer rules are separately opt-in. **Many rules are not errors until you raise them** — most style and Effect-native rules default to `suggestion` or `off`, and `effect-tsgo config` opens an interactive configuration editor. The ones below map directly onto failures described elsewhere in this handbook:
 
@@ -942,7 +946,7 @@ Use when you want the mistakes in [Troubleshooting & Anti-Patterns](../troublesh
 
 `@effect/docgen` — package
 
-An opinionated documentation generator (Node 22.19.0 or later) for Effect-style TypeScript libraries. The `docgen` CLI reads source modules and JSDoc, enforces configurable description/example/`@since` policies, typechecks and runs `@example` blocks, and emits Markdown/site material. It is zero-config by default (`src` → `docs`) or configured with `docgen.json` and its bundled `schema.json`.
+The `docgen` CLI (Node 22.19.0 or later) reads source modules and JSDoc, checks documentation policies, and emits documentation (`src` → `docs` by default). It type-checks extracted TypeScript examples but **does not execute them by default**. `skip-type-checking` in fence metadata excludes that fence from extraction. Enable `runExamples` only for examples safe to execute in the build environment:
 
 ```json
 {
@@ -952,11 +956,12 @@ An opinionated documentation generator (Node 22.19.0 or later) for Effect-style 
   "exclude": ["src/internal/**/*.ts"],
   "enforceDescriptions": true,
   "enforceExamples": true,
-  "enforceVersion": true
+  "enforceVersion": true,
+  "runExamples": true
 }
 ```
 
-Install with `pnpm add -D @effect/docgen` and run `docgen`. Supported documentation controls include `@category`, `@example`, `@since`, `@deprecated`, `@internal`, and `@ignore`; parser/example compiler options can point at strict project configs.
+Check the peers before installing: `@effect/docgen` requires `tsx >=4.19.3 <5` and `typescript >=5.8.2 <7`. If your app uses TypeScript 7, give the documentation tool its own compatible workspace package. Run `docgen` there. Supported documentation controls include `@category`, `@example`, `@since`, `@deprecated`, `@internal`, and `@ignore`; parser/example compiler options can point at strict project configs.
 
 ## @effect/doctest
 
@@ -984,11 +989,11 @@ export default defineConfig({
 })
 ```
 
-The assertion transform handles a complete expression statement or a single initialized `const`; it does not implicitly await promises, run Effects, or consume iterators. Do those operations explicitly. `@effect/doctest` requires Vitest 5 and Vite 8.1.5+.
+The assertion transform handles a complete expression statement or a single initialized `const`; it does not implicitly await promises, run Effects, or consume iterators. Do those operations explicitly. Files selected through `includeSource` supply examples; the plugin does **not** execute their enclosing source modules. Keep native in-source tests out of those files and type-check examples separately. `@effect/doctest` requires Vitest 5 and Vite `>=8.1.5 <9`.
 
 **Other repository tools.**
 
-- **@effect/openapi-generator** — Public tool. Given an OpenAPI spec file, generates Effect Schema type definitions, typed HTTP clients, or full `HttpApi` module skeletons. CLI: `openapigen --spec api.yaml`. Accepts JSON Patch files to pre-process the spec before generation; reports warnings to stderr. Output goes to stdout. Programmatic use goes through the `OpenApiGenerator` service, whose required `format` option selects `httpclient`, `httpclient-type-only`, or `httpapi` output. **Migration:** the `OpenApiTransformer` module was removed; generated `HttpApi` groups name endpoints without the group prefix (`balance.read` becomes `read`, the OpenAPI operation id stays qualified); and regenerated clients take numeric, boolean, and array path parameters directly instead of strings.
+- **@effect/openapi-generator** — Run `openapigen --spec api.yaml` to generate Effect Schema definitions, typed HTTP clients, or `HttpApi` modules. It accepts JSON Patch files to adjust the spec before generation, prints warnings to stderr and writes code to stdout. Import the `OpenApiGenerator` service from `@effect/openapi-generator/OpenApiGenerator`; there is no root import. Its required `format` option selects `httpclient`, `httpclient-type-only`, or `httpapi` output. **Migration:** the `OpenApiTransformer` module was removed; generated `HttpApi` groups name endpoints without the group prefix (`balance.read` becomes `read`, the OpenAPI operation id stays qualified); and regenerated clients take numeric, boolean, and array path parameters directly instead of strings.
 
 - **@effect/ai-codegen** — Code-generation framework used internally to produce AI provider bindings (OpenAI, Anthropic, etc.) inside `packages/ai`. Wraps `@effect/openapi-generator` with provider-specific discovery, patching, and post-processing. Not intended for external use. CLI: `effect-ai-codegen`.
 
@@ -996,7 +1001,7 @@ The assertion transform handles a complete expression statement or a single init
 
 - **@effect/jsdocs** — JSDoc extraction and analysis toolkit. Parses Effect source files with the TypeScript compiler, validates JSDoc blocks against Effect house style (required tags, example shape, `@since`, etc.), emits structured `JSDocResult` objects. Used by CI to enforce documentation quality. CLI: `effect-jsdocs`.
 
-- **@effect/bundle** — Bundle-size testing infrastructure. Provides CLI commands for building fixture packages with Rollup, measuring tree-shaken output sizes, and comparing against a reporter. Prevents accidental bundle size regressions when publishing new Effect versions. CLI: `effect-bundle`.
+- **@effect/bundle** — Internal CLI for measuring and visualizing tree-shaken Rollup bundles. `effect-bundle compare --base-dir <checkout>` writes a comparison report; a report alone does not enforce a size budget.
 
 ## @effect/dprint
 

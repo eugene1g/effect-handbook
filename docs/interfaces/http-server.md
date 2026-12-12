@@ -1,6 +1,6 @@
 # HTTP Server
 
-**Mental shift:** a router is a Layer, a handler is an Effect, and middleware is a function from one app-effect to another. Build routes as Layers, merge them, serve with a platform-specific server Layer. Most production apps use the separate [HttpApi topic](http-api); this layer is right for webhooks, health checks, file exports, and anything without a schema contract.
+Register routes with Layers, handle each request with an Effect, and wrap that Effect with middleware. `HttpRouter.serve` connects the routes to a platform listener; `HttpRouter.toWebHandler` lets a Fetch-style host own the listener instead. Use these routes directly for webhooks, health checks or file exports. Choose [HttpApi](http-api) when the same contract should drive validation, client methods and OpenAPI.
 
 ## FindMyWay
 
@@ -45,7 +45,7 @@ For a layer-backed handler, retain the returned `dispose` function and await it 
 
 **The app runs uninterruptibly unless it opts in.** `toHandled`, and therefore `toWebHandler`, `HttpServer.serve`, and the Node, Bun, and Deno adapters, run the app, its middleware, and the response send in an uninterruptible region. A client disconnect, an aborted `request.signal`, or a server shutdown requests interruption immediately, but it takes effect only once the app has produced its response — unless the app makes itself interruptible. `HttpRouter` routes (and therefore every `HttpApi` handler) are interruptible unless added with `uninterruptible: true`; a bare app passed to `HttpEffect.toWebHandler` or `HttpServer.serve` needs `Effect.interruptible(app)`.
 
-Aborting after headers have returned interrupts the transferred response-body scope, even if nobody keeps pulling the body, so its resources are released; request abort listeners are removed when the request fiber ends. This is cancellation, not rollback of work already committed.
+For a Web handler returning an Effect stream, aborting after headers interrupts the transferred body even if nobody keeps pulling. A raw Web stream does **not** transfer the request scope. In tests, read or cancel the Web response body before disposing the handler; merely awaiting `handler(request)` can leave stream resources live. Cancellation does not roll back committed work.
 
 ## HttpIncomingMessage
 
@@ -53,13 +53,13 @@ Aborting after headers have returned interrupts the transferred response-body sc
 
 The shared body/headers model implemented by server requests and client responses: `headers`, optional `remoteAddress`, and effectful `json`, `text`, `urlParamsBody`, `arrayBuffer`, and byte `stream` accessors. `schemaBodyJson`, `schemaBodyUrlParams`, and `schemaHeaders` decode either side through `Schema`; the underlying body error is unioned with `SchemaError`.
 
-`HttpIncomingMessage.MaxBodySize` is the fiber-scoped limit for collected bodies. `inspect` renders an incoming message without exposing sensitive headers. Prefer the more specific `HttpServerRequest` and `HttpClientResponse` helpers in ordinary handlers; use this interface for code that intentionally accepts either.
+`HttpIncomingMessage.MaxBodySize` is a fiber-local limit honored by buffered server request readers and the multipart parser. It does not cap a plain `request.stream` or a Fetch client's response. `inspect` leaves the body unread and redacts headers selected by `Headers.CurrentRedactedNames`. Prefer `HttpServerRequest` and `HttpClientResponse` helpers unless your code accepts either.
 
 ## HttpPlatform
 
 `effect/http/HttpPlatform` — unstable
 
-The host service behind local-file/Web-File responses and compression. Node, Bun, Deno, and Web layers implement `platform`, `fileResponse`, `fileWebResponse`, and a compressor supporting `gzip`, `deflate`, `br`, and optionally `zstd`. Most application code calls `HttpServerResponse.file` or `HttpMiddleware.compression` rather than this service directly.
+The host service behind local-file/Web-File responses and compression. It exposes `platform`, `fileResponse`, `fileWebResponse`, and `compression`. `HttpMiddleware.compression` prefers `br`, `gzip`, then `deflate` among supported encodings and skips known lengths below 1024 bytes by default. The Web compressor supports only `gzip` and `deflate`; `zstd` needs both an explicit opt-in and host support.
 
 A file response's `Content-Type` is, in order: the `contentType` option or an explicit `content-type` header, then a non-empty `File.type` (Web files), then a type inferred from the file extension — a `.csv` file with no explicit content type answers `text/csv` on the core and Node layers. `HttpServerResponse.file` has no `contentLength` option; the length always comes from the file and the requested range.
 
@@ -78,7 +78,9 @@ Compression negotiates `Accept-Encoding`, adds `Vary`, and skips statuses/bodies
 
 `effect/http/HttpStaticServer` — unstable
 
-A safe static-file application built over `FileSystem`, `Path`, and `HttpPlatform`. `make({ root, index?, spa?, cacheControl?, mimeTypes? })` returns an HTTP app; `layer({ ..., prefix? })` mounts GET routes in `HttpRouter`. It confines paths below the configured root, resolves directory indexes, derives MIME types, supports byte ranges and 206/416 responses, and handles conditional requests: `If-Match` / `If-Unmodified-Since` failures answer `412` before cache validation and ranges, ETag/last-modified matches answer `304` (keeping `Content-Location`, `Date`, `Expires`, and `Vary`; `If-None-Match` is parsed as a list of quoted entity tags, so a tag that itself contains a comma still matches), and HTTP dates are read as UTC. A directory URL without a trailing slash is redirected with `301` to the slash form (query and router prefix preserved), so clients that do not follow redirects must request the canonical URL.
+`make({ root, index?, spa?, cacheControl?, mimeTypes? })` is an Effect requiring `FileSystem`, `Path`, and `HttpPlatform` that yields an HTTP app. `layer({ ..., prefix? })` mounts GET routes in `HttpRouter`. It checks decoded paths lexically with `Path.resolveWithin`, not by resolving symlinks; serve a trusted directory tree. A directory URL without a trailing slash redirects with `301` to the slash form (query and router prefix preserved). The default index is `index.html`.
+
+Preconditions come before cache validation and ranges: `If-Match` / `If-Unmodified-Since` failures answer `412`, ETag/last-modified matches answer `304` (keeping `Content-Location`, `Date`, `Expires`, and `Vary`), and HTTP dates are read as UTC. `If-None-Match` is parsed as a list of quoted entity tags, so a tag containing a comma still matches.
 
 ```ts
 import { HttpStaticServer } from "effect/http"
@@ -92,7 +94,7 @@ const Assets = HttpStaticServer.layer({
 
 A `Range` header is honored only on `GET` and only for a single `bytes=` range (open-ended `bytes=500-` and suffix `bytes=-500` forms included). A malformed or multi-range header falls back to the full `200` response; a start at or beyond the file size gets `416` with `Content-Range: bytes */<size>`; and offsets are parsed as exact integers, so ranges stay correct past `Number.MAX_SAFE_INTEGER`.
 
-Set `spa: true` for eligible navigation requests to fall back to the index; it does not indiscriminately rewrite every missing asset. Provide the host aggregate/HTTP platform layers at the application edge.
+With `spa: true` and an index configured, a missing extensionless path whose `Accept` contains `text/html` falls back to the root index. A missing `/app.js` still fails. Provide real filesystem and HTTP platform layers at the application edge.
 
 ## HttpTraceContext
 
@@ -120,7 +122,7 @@ export const whoIsCalling = Effect.gen(function*() {
 
 The callback-driven incremental `multipart/form-data` parser used by platform adapters. `make(config)` returns `{ write(chunk), end() }`; callbacks receive field values, file chunks (ending with `null`), completion, or structured errors. Limits cover parts, total bytes, per-part bytes, and field bytes. Helpers include `defaultIsFile` and charset-aware `decodeField`.
 
-Errors distinguish invalid boundaries/dispositions, malformed headers, a reached limit, and an unexpected end. Exceeding the part-count, part-size, or field-size limit stops parsing and terminates every active file callback with failure; an unexpected end-of-body also terminates active files instead of leaving consumers hung. High-level applications should use `Multipart` and `HttpServerRequest`; `MultipartParser`, plus its public `HeadersParser` and `Search` submodules, is for host adapters and custom streaming sinks.
+Errors distinguish invalid boundaries/dispositions, malformed headers, a reached limit, and an unexpected end. A limit breach or unexpected end stops parsing and terminates an active file callback with `null`. That sentinel alone does **not** mean success: observe `onError` and `onDone` for the parser outcome. High-level applications should use `Multipart` and `HttpServerRequest`; `MultipartParser`, plus its public `HeadersParser` and `Search` submodules, is for host adapters and custom streaming sinks.
 
 ## HttpRouter
 
@@ -130,11 +132,11 @@ Request router expressed as Layers. `HttpRouter.add(method, path, handler)` prod
 
 **Mental model.** Each route is a Layer that registers itself on an `HttpRouter`. Route dependencies flow through Layer composition — no global app object; the router *is* the wiring.
 
-The method is `"*"` or one of `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, and `QUERY` — the safe, idempotent HTTP method that carries its query in the request body (read it with `request.json` or a schema body decoder, as for `POST`). `HttpRouter.route` accepts any `HttpMethod`.
+`HttpRouter.add` accepts `"*"`, `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, and `QUERY` (a read with a body). `HttpRouter.route` accepts any `HttpMethod`. An unmatched `HEAD` falls back to `GET`: the handler can still run even though the host omits its response body. A path parameter over the default `maxParamLength` of 100 can prevent a route matching at all (`404`), before any schema validation (`400`).
 
 `HttpRouter.addAll(routes, { prefix: "/internal" })` mounts a batch under a prefix. Inside a prefixed route `request.url` has the prefix removed (`request.originalUrl` keeps it), and `router.prefixed("/v1").prefixed("/comp")` nests outer-first, serving `/v1/comp/...`.
 
-Prefix removal counts matched URL segments, including parameterized prefixes, rather than slicing by the pattern's character length. Slash normalization preserves the query string. Prefer `HttpRouter.params` and `ParsedSearchParams` over reparsing `request.url` with assumptions about the original mount path.
+Prefix removal counts matched URL segments, including parameterized prefixes, rather than slicing by the pattern's character length. Slash normalization preserves the query string. Use `HttpRouter.schemaPathParams` for path values alone. `HttpRouter.schemaParams` merges query and path, with the path winning: `/employees/42?id=99` supplies `id: "42"`. Use `HttpServerRequest.schemaSearchParams` for the query alone.
 
 For typed route middleware, `HttpRouter.middleware` tracks services it provides, errors it handles, errors it may add, and requirements that remain. Its `.layer` supplies both provided request services and handlers for the declared `handles` errors. Global middleware errors remain visible in the error channel returned by `HttpRouter.toHttpEffect`; they are not silently erased.
 
@@ -144,7 +146,9 @@ For typed route middleware, `HttpRouter.middleware` tracks services it provides,
 
 A wildcard route `/files/*` also serves the bare prefix `/files`, unless `/files` has its own route, which takes precedence whatever the registration order. Path parameters are recorded as sent in server spans and logs; mark secret ones with `redactedParams` — `HttpRouter.add("GET", "/hooks/:id/:secret", handler, { redactedParams: ["secret"] })` (`"*"` names the wildcard) — and `HttpMiddleware.tracer` and `logger` record `/hooks/123/REDACTED` instead. Requests that never match the route (404s, CORS preflights answered by global middleware) and the `request` on errors the handler raises keep the path as sent.
 
-> **Warning:** **Every entrypoint builds its own router in a forked layer memo map.** `HttpRouter.serve(appLayer)` always builds a *new* `HttpRouter`, even when `HttpRouter.layer` was already built outside it, so a route registered on a router built outside `serve` — for example a route layer provided to `serve`'s result instead of passed in its argument — is never mounted (probed: `404`). Inside `appLayer`, `HttpRouter.layer` resolves to the server's own router, so a route layer that provides `HttpRouter.layer` itself is still served. Pass routes in the argument of `serve` (as in the example below). The same rule governs every entrypoint — `serve`, `toWebHandler`, `toHttpEffect` — so **layers first built inside one entrypoint are private to it**: a stateful service built there is not shared with a sibling entrypoint or the surrounding application, and building the same service inside two entrypoints can construct it twice depending on build order. Provide services that must be shared outside an entrypoint higher up, outside `serve`'s argument, so every entrypoint's forked memo map reuses the already-built instance instead of rebuilding it. This also governs composing RPC over HTTP: put the RPC protocol and its handler layer in the app passed to `serve`, for example `HttpRouter.serve(RpcLayer.pipe(Layer.provideMerge(RpcServer.layerProtocolHttp({ path: "/rpc" }))))`, not behind a separately-provided router.
+> **Warning:** **Pass routes to `serve`, not to its result.** `serve` and `toHttpEffect` fork the Layer memo map with a fresh router. Registering on an outside router leaves the new server answering `404`. Put RPC routes inside too: `HttpRouter.serve(RpcLayer.pipe(Layer.provideMerge(RpcServer.layerProtocolHttp({ path: "/rpc" }))))`.
+
+Services first built inside those forks are private to them. Build a shared pool outside `serve` so sibling servers reuse the same instance. `toWebHandler` instead creates a fresh memo map by default and passes an explicit `memoMap` through unchanged. Don't reuse that map across Web handlers expecting isolated routers.
 
 ```ts
 import { NodeHttpServer, NodeRuntime } from "@effect/platform-node"
@@ -195,7 +199,7 @@ const ServerLayer = HttpRouter.serve(AllRoutes).pipe(
 Layer.launch(ServerLayer).pipe(NodeRuntime.runMain)
 ```
 
-> **Note:** **Serverless, same routes.** Swap to `HttpRouter.toWebHandler(AllRoutes.pipe(Layer.provide(HttpServer.layerServices)))` for `{ handler, ready, dispose }` — a `(Request) => Promise<Response>` for Cloudflare Workers, Vercel, Deno, or tests, plus `ready()` to await the layer build before taking traffic. Route definitions unchanged.
+> **Note:** **Serverless, same routes.** `HttpRouter.toWebHandler(AllRoutes.pipe(Layer.provide(HttpServer.layerServices)))` returns `{ handler, ready, dispose }`. Await `ready()` before taking traffic and `dispose()` on teardown. `HttpServer.layerServices` supplies a **no-op filesystem**: use a real host implementation for static files or persisted multipart uploads.
 
 **Reach for it when** you want hand-rolled routes — webhooks, health endpoints, file exports — without a full schema-described API.
 
@@ -216,10 +220,10 @@ Every request runs in a fiber the server owns, inside a request `Scope`. When th
 | Escape | What is lost |
 | --- | --- |
 | `Effect.runPromise(...)` or a second runtime inside a handler | the inner run has no parent; a disconnect cannot reach it |
-| `Effect.forkDetach`, or a fork into a longer-lived scope | the work outlives the request on purpose — fine for a durable hand-off, a leak otherwise |
+| `Effect.forkDetach`, or a fork into a longer-lived scope | the work can outlive the request but not a process crash; persist the hand-off if it must be durable |
 | `await`-ing a promise that ignores the `AbortSignal` passed by `Effect.tryPromise` | the fiber is interrupted but the I/O keeps running |
 
-A streaming response keeps the request `Scope` open until the body ends, which is also what makes disconnect cancellation *provable*: a completed response, or an Effect you interrupt by hand, says nothing about sockets. The proof needs the response to be open when the client leaves.
+An Effect stream response keeps the request `Scope` open through body consumption. To test disconnect cancellation, leave the response open when the client leaves: a completed response, or an Effect you interrupt by hand, says nothing about sockets.
 
 ```ts
 import { NodeHttpServer } from "@effect/platform-node"
@@ -279,7 +283,7 @@ Run the normal-completion case as a separate test (a finite stream, a client tha
 - **Let the OS pick the port in tests** (listen on `0`, then take the real port from `HttpServer.address`), because a hard-coded port breaks as soon as test files run in parallel.
 - **Prove release at the OS level.** Build the server Layer into a `Scope` you hold, show that binding a plain `node:net` server to the same host and port fails with `EADDRINUSE`, close the `Scope`, and show that the same bind now succeeds. A finalizer flag, or a bind to a *different* ephemeral port, is not evidence that the listener is gone.
 - **A constructor that returns a live server and requires `Scope` must not close that `Scope` itself** — the caller owns the lifetime.
-- **Shutdown is graceful by default on Node, Bun, and Deno.** Closing the serve scope stops accepting connections and gives in-flight requests up to `gracefulShutdownTimeout` (20 seconds unless set) to finish; a request still running after that is interrupted and answered with `503` (probed on Node). An uninterruptible handler is not cut short: shutdown waits for it to finish even after the timeout. On Node, connected WebSockets are sent a `1001` (Going Away) close frame as soon as shutdown starts, other upgraded connections are ended, and any still open when the timeout expires are destroyed; Bun likewise force-closes the connections left at the timeout, so an unread request body cannot hold shutdown open. `disablePreemptiveShutdown: true` removes the grace period, and on Node then destroys upgraded connections right after closing them, so a close frame may not reach the peer — prefer a short timeout when clients need it. Size your orchestrator's termination grace period above the timeout, and see [owning lifetimes, startup, readiness, and shutdown](../deep-dives/owning-lifetimes-startup-readiness-and-shutdown) and the [graceful entrypoint recipe](../recipes/graceful-entrypoint-and-shutdown).
+- **Shutdown is graceful by default on Node, Bun, and Deno.** Closing the serve scope stops accepting connections and gives in-flight requests up to `gracefulShutdownTimeout` (20 seconds unless set) to finish. Interruption after that can produce `503` only while the host can still send a response; it cannot replace headers already sent. An uninterruptible handler can delay shutdown beyond the timeout. On Node, connected WebSockets are sent a `1001` (Going Away) close frame as soon as shutdown starts, other upgraded connections are ended, and any still open when the timeout expires are destroyed; Bun likewise force-closes connections left at the timeout. `disablePreemptiveShutdown: true` removes the grace period, and on Node then destroys upgraded connections right after closing them, so a close frame may not reach the peer. Size your orchestrator's termination grace period above the timeout; see [owning lifetimes, startup, readiness, and shutdown](../deep-dives/owning-lifetimes-startup-readiness-and-shutdown) and the [graceful entrypoint recipe](../recipes/graceful-entrypoint-and-shutdown).
 
 `NodeHttpServer.make` / `layer` / `layerConfig` also accept `Http2.createServer` and `Http2.createSecureServer` (including `allowHTTP1`): HTTP/2 requests hide pseudo-headers, `toURL` uses `:scheme` and `:authority`, and connection-specific response headers are dropped. `NodeHttpServerRequest.toIncomingMessage` / `toServerResponse` then return a union of the HTTP/1 and HTTP/2 objects, so narrow before using HTTP/1-only members. Request headers are converted to `Headers`, so `Headers.CurrentRedactedNames` applies when they are logged.
 
@@ -306,7 +310,7 @@ const RaiseRoute = HttpRouter.add(
   "POST",
   "/raises",
   Effect.gen(function*() {
-    // Decode + validate the JSON body. Bad input -> typed SchemaError.
+    // Body read / JSON parse -> HttpServerError; schema mismatch -> SchemaError.
     // schemaBodyJson reads the request from context; it is not curried over it.
     const raise = yield* HttpServerRequest.schemaBodyJson(RaiseRequest)
     return yield* HttpServerResponse.json({ recorded: raise.employeeId }, { status: 201 })
@@ -384,7 +388,7 @@ The `tracer` middleware redacts the URL in the failure it records for a `5xx`, a
 
 `HttpMiddleware.decompression({ maxDecompressedSize? })` lazily decompresses `gzip` and zlib-format `deflate` through global `DecompressionStream`; raw deflate is not accepted. Stacked encodings are undone in reverse order and `identity` members ignored. Unsupported codings return `415` with `Accept-Encoding: gzip, deflate` without running the app.
 
-The replacement request's body accessors (including `stream` and multipart) see decompressed bytes, and its headers omit `Content-Encoding` and `Content-Length`. Malformed data fails the body read with `RequestParseError` (multipart: `MultipartError`, reason `Parse`). The size limit applies to decompressed bytes through **every** accessor: explicit `maxDecompressedSize`, otherwise `HttpIncomingMessage.MaxBodySize`, otherwise 10 MiB. Exceeding it fails with `RequestParseError` (multipart: reason `BodyTooLarge`). Keep ingress compressed-byte limits too: neither bound substitutes for the other.
+The replacement request's body accessors (including `stream` and multipart) see decompressed bytes, and its headers omit `Content-Encoding` and `Content-Length`. Malformed data fails the body read with `HttpServerError` wrapping `RequestParseError` (multipart: `MultipartError`, reason `Parse`). The size limit applies to decompressed bytes through **every** accessor: explicit `maxDecompressedSize`, otherwise `HttpIncomingMessage.MaxBodySize`, otherwise 10 MiB. Exceeding it fails the read with reason `BodyTooLarge`. Keep ingress compressed-byte limits too: neither bound substitutes for the other.
 
 `request.source` remains compressed. `HttpServerRequest.toWeb` returns that original source when it is already a Web Request; on Node it builds from the decompressed view. Do not pass the source to a downstream parser expecting the replacement headers/body. This is independent of [response compression](#httpplatform).
 
@@ -422,7 +426,9 @@ export const Cors = HttpRouter.cors({
 
 ### Rate limiting requests
 
-`HttpMiddleware.rateLimit({ limiter, limit, window, key, algorithm?, tokens?, exceededResponse? })` spends `tokens` (default `1`) from a [`RateLimiter`](../tooling/persistence#ratelimiter) under the key `key(request)` returns before running the app. Over quota, the app is skipped and the request gets an empty `429`, or whatever `exceededResponse(exceeded, request)` builds — it may also fail, for example with a declared `429` error inside an `HttpApiMiddleware`. Every response, including one rendered from an error, carries `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` (seconds, rounded up); a rejection also carries `Retry-After` with the wait until the request would be allowed (probed). With several `rateLimit` rules on one route, the headers describe the rule with the fewest remaining tokens.
+`HttpMiddleware.rateLimit({ limiter, limit, window, key, algorithm?, tokens?, exceededResponse? })` spends `tokens` (default `1`) from a [`RateLimiter`](../tooling/persistence#ratelimiter) under `key(request)` before running the app. The default algorithm is `"fixed-window"`. Over quota, the app is skipped and the request gets an empty `429`, or whatever `exceededResponse(exceeded, request)` builds — it may also fail, for example with a declared `429` error inside an `HttpApiMiddleware`.
+
+The middleware adds `RateLimit-Limit` and `RateLimit-Remaining`, even to responses rendered from downstream errors. Finite waits also produce `RateLimit-Reset` (seconds, rounded up) and, on rejection, `Retry-After`; an infinite wait omits both time headers. With multiple rules the fewest remaining tokens wins, with ties going to the last applied header update.
 
 - **`key` is the whole store key.** Prefix it per rule (`login:`, `export:`), or two rules share one counter.
 - **Store and `key` failures are not answered with a `429`.** They stay in the error channel (`RateLimiterError`, or your key's error), so decide what an unavailable store means: fail closed with a `503`, or open.
@@ -452,21 +458,21 @@ Several server limits are **unbounded until you set them**. Decide each one expl
 
 | Concern | Default | Set it with |
 | --- | --- | --- |
-| Collected request body (`text`, `json`, `arrayBuffer`, buffered multipart total) | **no limit** | `HttpIncomingMessage.MaxBodySize` (a `ByteSize`), provided as a Layer or per route; an over-limit buffered or decompressed body fails with a `BodyTooLarge` `RequestParseError` answered `413` (probed on Node, which drains the body so the response reaches the client; Bun, Deno, and `toWebHandler` enforce it too) |
+| Collected request body (`text`, `json`, `arrayBuffer`) and multipart total | **no limit** | `HttpIncomingMessage.MaxBodySize` (a `ByteSize`), provided as a Layer or per route. Exceeding it yields `413` via `RequestParseError` or `MultipartError`. [Decompression](#decompressing-incoming-bodies) adds its own default cap. |
 | Multipart part count / file size | **no limit** | `Multipart.MaxParts`, `Multipart.MaxFileSize`, or per endpoint with `HttpApiSchema.asMultipart({ maxParts, maxFileSize, maxTotalSize })` |
 | Multipart text field size | 10 MiB | `Multipart.MaxFieldSize` |
 | Path parameter length, trailing-slash, case, `;`, and percent-decoding rules | normalizing router defaults | `HttpRouter.serve(app, { routerConfig })`, or `FindMyWay.strictConfig` for literal matching |
 | Requests per client or principal | **no limit** | [`HttpMiddleware.rateLimit`](#rate-limiting-requests) |
 | Inbound WebSocket buffer | 64 KiB on Node; **no limit** on Bun and Deno | `websocket: { highWaterMark }` on the server Layer |
-| CORS origins | `*` | `HttpRouter.cors({ allowedOrigins, credentials })` |
+| CORS origins | no CORS middleware; `HttpRouter.cors()` opts into `*` | `HttpRouter.cors({ allowedOrigins, credentials })` |
 | Headers hidden from logs and spans | `authorization`, `cookie`, `set-cookie`, `x-api-key` | `Headers.CurrentRedactedNames` |
 | Graceful shutdown window (Node, Bun, Deno) | 20 seconds | `gracefulShutdownTimeout` on the server Layer |
 
-Beyond what the library models, write down: header-size, connection-count, and keep-alive limits on the host (`node:http` server options, or the proxy in front); connect, header, idle, total, and drain timeouts (`Effect.timeout` per route for the total; the rest belong to the host or proxy); response size and streaming limits for exports; TLS termination; and **proxy trust** — `HttpMiddleware.xForwardedHeaders({ trustedProxies })` (see [HttpMiddleware](#httpmiddleware)) applies forwarded headers only for connections from proxies you name.
+Set header-size, connection-count, keep-alive and drain limits on the host or proxy. `Effect.timeout` around a handler bounds the interruptible work to produce the response, not a stream consumed after it returns. Give long exports their own byte and time limits. Decide where TLS terminates and configure [trusted proxies](#httpmiddleware) explicitly.
 
 For cookie-authenticated browsers: set `httpOnly`, `secure`, an explicit `sameSite`, and a narrow `path`; and because CORS does not stop a cross-site form post, protect every state-changing route with a CSRF defense (a same-site cookie policy plus an `Origin` check or a per-session token). WebSocket upgrades are not covered by CORS at all — check `Origin` in the upgrade handler.
 
-For uploads: treat the client's filename and MIME type as untrusted labels (derive the type with [Mime](#mime), generate your own storage name), bound concurrent uploads, and let the request `Scope` own temporary files — `schemaBodyForm` persists files into a scoped temp directory that is removed when the request ends, so copy what you keep before responding. Fixture rules for tests that use real listeners, ports, and temp directories are in [Testing an Effect application](../deep-dives/testing-an-effect-application).
+For uploads: treat the client's filename and MIME type as untrusted labels ([Mime](#mime) maps extensions, not file contents). Validate the actual format, generate a storage name and bound concurrent uploads. `schemaBodyForm` persists multipart files into a temporary directory removed when the request scope closes, so copy what you keep before responding. Fixture rules for tests that use real listeners, ports, and temp directories are in [Testing an Effect application](../deep-dives/testing-an-effect-application).
 
 **Reach for it when** you need cross-cutting behavior — auth, timing, request IDs, CORS — without repeating it per handler.
 
@@ -474,7 +480,7 @@ For uploads: treat the client's filename and MIME type as untrusted labels (deri
 
 `effect/http/HttpBody` — unstable
 
-Unified body representation shared by client requests and server responses. The higher-level constructors (e.g. `HttpServerResponse.json`, `HttpClientRequest.bodyText`) usually build these for you, but the module provides explicit control: `HttpBody.text`, `json`/`jsonUnsafe`, `jsonSchema` (encode through a Schema), `uint8Array`, `urlParams`, `formData`/`formDataRecord`, `stream`, `file`. Construction failures surface as `HttpBodyError`, which `HttpBody.isHttpBodyError` guards an unknown error down to.
+Shared body representation for requests and responses. Higher-level constructors like `HttpServerResponse.json` usually build these for you. `HttpBody.json` and `jsonSchema` report encoding failures as `HttpBodyError` (guard with `HttpBody.isHttpBodyError`); `jsonUnsafe` can throw. `file` requires `FileSystem` and can fail with `PlatformError` before returning a stream body. A stream can still fail during transmission. Other constructors include `text`, `uint8Array`, `urlParams`, `formData`/`formDataRecord`, and `stream`.
 
 **Reach for it when** building a body by hand — streaming batches, multipart uploads, or schema-encoded JSON — rather than via a verb helper.
 
@@ -512,7 +518,7 @@ export const RedactedHeaders = Layer.succeed(Headers.CurrentRedactedNames)([
 ])
 ```
 
-`Content-Length` values are parsed strictly across the HTTP modules: a malformed or unsafe value is ignored rather than coerced into a number.
+When building a stream body from a Web response, `HttpServerResponse.fromWeb` ignores malformed or unsafe `Content-Length` values. A declared length is not a substitute for enforcing a byte limit while reading.
 
 Typed date and `Retry-After` values: `Headers.parseHttpDate` / `formatHttpDate` read all three RFC 9110 date forms as UTC and write IMF-fixdate; `Headers.parseRetryAfter` accepts whole non-negative seconds or an HTTP date and returns a `RetryAfter` (a `Duration` or a `DateTime.Utc`), and `Headers.retryAfterDelay(value, now)` never returns a negative delay. Parse failures are `HeaderParseError`. `Schema.DateTimeUtcFromHttpDate` and `Schema.RetryAfterFromString` expose the same parsing for `HttpApi` headers.
 
@@ -556,7 +562,7 @@ export const loggedOut = Cookies.expireCookieUnsafe(session, "session", { path: 
 Cookies.getValue(loggedOut, "session") // Option.some("")
 ```
 
-The safe constructors validate the cookie name, value, domain, and path and return `CookiesError`; reserve `*Unsafe` forms for already-trusted values. The error's tag is `"CookiesError"`, so recover with `Effect.catchTag("CookiesError", ...)` and branch on `error.reason._tag` (`InvalidCookieName`, `InvalidCookieValue`, `InvalidCookieDomain`, `InvalidCookiePath`, …); `Cookies.isCookiesError` guards an unknown error down to this type. `fromSetCookie` skips any `Set-Cookie` header whose name is not a valid RFC 6265 token instead of storing it. On the server use `HttpServerResponse.setCookie`; on the client, a `Ref<ReadonlyArray<Cookies.Cookie>>` wired via [`HttpClient.withCookiesRef`](http-client#httpclient) gives a persistent session.
+`Cookies.set` validates the name, value, domain and path and returns a `Result` with `CookiesError` on failure; `*Unsafe` variants can throw. `HttpServerResponse.setCookie` lifts the result into an Effect, so there you can use `Effect.catchTag("CookiesError", ...)` and branch on `error.reason._tag` (`InvalidCookieName`, `InvalidCookieValue`, `InvalidCookieDomain`, `InvalidCookiePath`, …). `fromSetCookie` skips headers with invalid cookie names. For a session across requests, pass a `Ref<ReadonlyArray<Cookies.Cookie>>` to [`HttpClient.withCookiesRef`](http-client#httpclient); use a separate jar per user.
 
 For a client-side jar, `Cookies.mergeIntoArray(stored, url, cookies, now)` stores response cookies scoped to the response URL, and `Cookies.toRequestCookieHeader(stored, url, now)` selects the unexpired cookies matching a request's host, path, and scheme; `HttpClient.withCookiesRef` is built on both. Parsing follows RFC 6265: spaces around a name and value are trimmed, and a malformed `Max-Age` is ignored rather than read by numeric prefix.
 
@@ -633,9 +639,9 @@ UrlParams.toString(params) // "dept=ENG&dept=SALES&page=2&dept=OPS"
 
 `effect/http/Multipart` — unstable
 
-Streaming `multipart/form-data` parsing. Distinguishes `Field` (text) from `File` parts; can persist uploads to disk (`PersistedFile`). Exposes Schemas (`FilesSchema`, `SingleFileSchema`, `PersistedFileSchema`) for typed decoding. Safety limits — `MaxParts`, `MaxFileSize`, `MaxFieldSize`, `FieldMimeTypes` — are `Context.Reference`s tunable per route; only `MaxFieldSize` has a finite default (see the [edge policy checklist](#edge-policy-checklist)). Failures: `MultipartError`, which `Multipart.isMultipartError` guards an unknown error down to. `Multipart.isPart` accepts every branded part including `PersistedFile`; `Multipart.isStreamPart` is true only for a text `Field` or a streamed `File`, which is the guard a streaming consumer wants. A request body that fails while a file part is streaming fails that file's stream instead of leaving its consumer waiting, and persisting a file passes a `MultipartError` from the body through unchanged instead of re-wrapping it as an `InternalError` reason. Parts are emitted to the consumer as soon as they're parsed rather than held back until more input arrives, so a slow part behind a fast one doesn't stall the ones already decoded.
+`Multipart.isStreamPart` narrows to a text `Field` or a streamed `File`. `Multipart.isPart` also accepts `PersistedFile` on disk. Decode persisted files with `FilesSchema`, `SingleFileSchema` or `PersistedFileSchema`. Of the per-route limits `MaxParts`, `MaxFileSize` and `MaxFieldSize`, only the last has a finite default (see the [edge policy checklist](#edge-policy-checklist)). The parser emits parts as they arrive. A body failure during a file part fails the file's stream too; persistence preserves a `MultipartError` from the body rather than re-wrapping it as an internal error.
 
-**Mental model.** An upload is a stream of parts, not a blob. Typically used via `HttpServerRequest.schemaBodyForm(schema)` or `schemaBodyMultipart(schema)` — Multipart + Schema handle parsing and validation together.
+For a streaming sink, pull `request.multipartStream` sequentially and consume each file's `content` before moving to the next part. `contentEffect` buffers the whole file. For a validated form, `HttpServerRequest.schemaBodyForm(schema)` or `schemaBodyMultipart(schema)` persists files into the request scope. `FieldMimeTypes` controls classification, not size: by default `application/json` parts are fields. `MultipartError` renders parse failures as `400`, limit breaches as `413` and internal failures as `500`.
 
 ```ts
 import { Effect, Schema } from "effect"
@@ -653,7 +659,8 @@ const UploadRoute = HttpRouter.add(
   Effect.gen(function*() {
     // schemaBodyForm reads the request from context; it is not curried over it.
     const form = yield* HttpServerRequest.schemaBodyForm(MeritUploadForm)
-    return yield* HttpServerResponse.json({ cycle: form.cycle, path: form.file.path })
+    // Validate or import form.file.path here; it expires with the request scope.
+    return yield* HttpServerResponse.json({ cycle: form.cycle, filename: form.file.name })
   })
 )
 ```
@@ -664,7 +671,7 @@ const UploadRoute = HttpRouter.add(
 
 `effect/http/HttpServerError` — unstable
 
-Server tagged error family: `RequestParseError` (schema decode failed), `RouteNotFound`, `InternalError`, `ResponseError`, `ServeError` (listener couldn't bind). The framework maps these to sensible status codes (parse error → 400, an over-limit body → 413, missing route → 404); `causeResponse` turns a failure cause into a response. Error messages include only the request method and path, never query values or URL credentials, so they are safe in span errors and logs; the full request is still on the error.
+Catch `HttpServerError` and inspect `reason._tag`: `RequestParseError` (body read or parse failure, normally `400`, `BodyTooLarge` → `413`), `RouteNotFound` (`404`), `InternalError`, or `ResponseError`. A schema mismatch after a successful read is a separate `SchemaError`, and a listener startup failure is `ServeError`. `causeResponse` turns a cause into a response. The formatted request omits query values and URL credentials, but paths, descriptions, causes and the original request can still contain sensitive data.
 
 **Reach for it when** you want to override how parse or not-found failures are rendered, or react to a bind failure on startup.
 
@@ -672,7 +679,7 @@ Server tagged error family: `RequestParseError` (schema decode failed), `RouteNo
 
 `effect/http/HttpServerRespondable` — unstable
 
-Interface that lets any value describe how it becomes a response. Implement the `HttpServerRespondable` symbol on a class (e.g. a tagged error) and the router converts it to an `HttpServerResponse` automatically — a handler can fail with a domain error and have it rendered without a manual mapping step. `toResponse`/`toResponseOrElse` perform the conversion. Two plain failures get a default too: a `Schema.SchemaError` (such as one from `HttpServerRequest.schemaBodyJson`) is answered `400`, and a `Cause.NoSuchElementError` `404`. Both are treated as client errors, so the server does not report them to an `ErrorReporter`: they describe a bad request, not a server fault.
+Implement `[HttpServerRespondable.symbol]()` on a domain error to return an Effect producing its response. `toResponse`/`toResponseOrElse` perform the conversion. Two plain **typed failures** also get defaults: `Schema.SchemaError` → `400` and `Cause.NoSuchElementError` → `404`, neither reported as a server fault. This applies regardless of where the failure originated: translate a malformed database row before it is mistaken for bad client input. Defects don't get those two shortcuts; a defect implementing the response protocol can still render itself.
 
 **Reach for it when** you want domain errors or DTOs to render themselves as responses instead of per-error response code.
 
@@ -680,7 +687,7 @@ Interface that lets any value describe how it becomes a response. Implement the 
 
 `effect/http/Etag` — unstable
 
-ETag generation for caching and conditional requests. `Etag.Generator` service produces strong or weak tags from file info; provide `Etag.layer` (strong) or `Etag.layerWeak` (weak) and the static-file machinery uses it to support `If-None-Match` and 304 responses.
+`Etag.Generator` supports conditional requests such as `If-None-Match` and `304` responses. `Etag.layer` (strong) and `Etag.layerWeak` (weak) both use size and modification time, not a content hash. Use the strong form only when every byte change reliably changes that metadata.
 
 **Reach for it when** serving files or cacheable resources and wanting conditional-request support without hand-rolling hashes.
 
@@ -688,16 +695,16 @@ ETag generation for caching and conditional requests. `Etag.Generator` service p
 
 `effect/http/Template` — unstable
 
-Effectful tagged-template literal for building HTML (or any string) where interpolations can themselves be Effects, `Option`s, or Streams. `Template.make` resolves embedded effects (concurrently) and produces `Effect<string>`; `Template.stream` produces `Stream<string>` for progressive rendering. Pair with `HttpServerResponse.html`/`htmlStream` for streaming server-side rendering.
+`Template.make` accepts primitive values, `Option`s and Effects, resolves Effects concurrently and assembles one string in template order. `Template.stream` also accepts Streams for progressive rendering. Neither escapes HTML: escape untrusted strings for their insertion context before using `HttpServerResponse.html` or `htmlStream`.
 
 ```ts
 import { Effect } from "effect"
 import { HttpServerResponse, Template } from "effect/http"
 
-// Render a comp summary page, resolving the employee name async inside the markup.
-const renderCompPage = (employeeName: Effect.Effect<string>) =>
+// Resolve a numeric count inside the markup.
+const renderCompPage = (employeeCount: Effect.Effect<number>) =>
   Effect.gen(function*() {
-    const html = yield* Template.make`<h1>Comp plan for ${employeeName}</h1>`
+    const html = yield* Template.make`<h1>Comp plan for ${employeeCount} employees</h1>`
     return HttpServerResponse.html(html)
   })
 ```

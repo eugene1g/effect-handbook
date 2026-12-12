@@ -7,11 +7,11 @@ An Effect application does not become durable by moving a fiber to another machi
 
 This guide follows one business operation—applying an approved compensation change—up the ladder. Each rung adds a specific guarantee and a specific operational cost. Stop at the lowest rung that meets the failure model.
 
-All workflow, persistence, event-log, and cluster APIs in this guide are tagged `@stability unstable`. Pin the version and re-audit before upgrading — event-log payloads and cluster runner traffic are `SchemaBinary`-encoded on the wire and in storage, so a future change to that encoding makes an upgrade a deployment event rather than a dependency bump.
+These workflow, persistence, event-log and cluster modules are unstable. Pin the version and test **stored records** separately from **live traffic**. Event payloads use `SchemaBinary` in the journal; runner traffic defaults to `SchemaBinary` on the wire, but `SqlMessageStorage` stores JSON-encoded payloads and exits. Changing runner serialization does not migrate old rows.
 
 ![Diagram: the durability ladder, from in-memory state through Persistence, EventLog, and Workflow to Cluster entities, with the need that justifies each step up](/diagrams/durability-ladder.svg)
 
-_Climb only as far as the guarantee requires: each rung keeps more across restarts and nodes, and costs more to operate._
+_These are choices, not prerequisites. The diagram groups history with persisted data; the walkthrough tackles jobs and workflows before history. You can use an event log without a workflow, or an entity without either._
 
 ## Begin with the failure boundary
 
@@ -38,11 +38,11 @@ input -> durable state -> claim -> external effect -> result persisted -> acknow
        a crash in any of these gaps must leave the invariant intact
 ```
 
-If domain state and delivery state live in **different stores**, assume there is no atomic commit between them unless a verified protocol closes the gap: an outbox/inbox, a uniqueness constraint, a compare-and-set, or a fencing token checked by the sink.
+If domain state and delivery state live in **different stores**, assume there is no atomic commit between them. An outbox commits the business change and the intent to deliver in **one** database; a relay can still send twice. An inbox or unique command id at the destination makes that duplicate harmless. A version check solves a different problem: rejecting an older write after a newer one.
 
 ### Classify every outcome of an external write
 
-An attempt at an external write ends in one of three ways, and only two of them are safe to act on automatically.
+On confirmed success, record the result. When a write appears to fail, distinguish three cases:
 
 | Outcome | How you know | What to do |
 | --- | --- | --- |
@@ -50,7 +50,7 @@ An attempt at an external write ends in one of three ways, and only two of them 
 | Failed with a **known** answer after dispatch | The sink replied with a definite rejection. | Record it; retry only if the rejection is transient. |
 | **Unknown** after dispatch | Timeout, interruption, a dropped connection, or a process death after the request left. | Never replay blindly. Re-send only with the same idempotency key, or query the sink's status API; otherwise park it for an operator. |
 
-Two more rules fall out of the table. **Acknowledge only after the effect and its result are both persisted**, which is what makes delivery at-least-once rather than at-most-once. **Count attempts durably and persist exhaustion** (a dead-letter state), and keep defects and interruption out of ordinary business retry: a defect is a bug to surface, and an interrupt is cancellation, not a failure to try again.
+Separate **accepted** (intent durably stored) from **applied** (outcome confirmed and recorded). Count attempts durably and persist exhaustion. A defect needs investigation. An interrupt may mean cancellation, a worker shutting down or a shard moving; it is not evidence that payroll rejected the raise.
 
 ### Label each guarantee by its evidence
 
@@ -60,7 +60,7 @@ When you write down what the system promises, tag every line: **library-proved**
 
 Start with normal services, `Effect`, `Layer`, `Ref`, `Queue`, fibers, schedules, and scopes. They provide typed composition, concurrency, cancellation, and resource safety inside one running process. They do not survive process loss.
 
-**Runnable.** This is the correct baseline when an HTTP caller can retry and the destination deduplicates the command.
+**Contextual.** Provide the `Payroll` service before running. This is enough when the caller can retry and payroll deduplicates the command.
 
 ```ts
 import { Context, Effect, Schema } from "effect"
@@ -94,7 +94,7 @@ const applyApprovedRaise = (input: {
 
 If the process dies, an in-memory `Queue`, `Ref`, cache, scheduled fiber, or retry state disappears. Do not describe those as durable because they are wrapped in a `Layer`.
 
-Rung zero still has a rollback tool: a release function receives the closing `Exit`, so a sequence of `Effect.acquireRelease` steps inside one `Effect.scoped` can undo partial work in reverse order when — and only when — the scope closes with a failure. That is an in-process compensating transaction; see [Failure, Retry, Fallback, and Interruption](failure-retry-fallback-and-interruption). It does not survive process death, because a kill runs no finalizers. The durable counterpart is `Workflow.withCompensation` on rung three.
+`Effect.acquireRelease` registers cleanup after successful acquisition. In an ordinary sequential scope, releases run in reverse order on **both** success and failure. Check the closing `Exit` in the release function to compensate only on failure. This cannot survive process death: a kill runs no finalizers. See [Failure, Retry, Fallback, and Interruption](failure-retry-fallback-and-interruption) and compare `Workflow.withCompensation` on rung three.
 
 ## Rung one: persist data or completed results
 
@@ -113,7 +113,7 @@ Know what this rung is *not*. A persisted cache stores `Exit` values, so it **ca
 
 ## Rung two: persist independent jobs
 
-Use `PersistedQueue` when the durable unit is an independent FIFO job. Producers can supply an id to suppress duplicate enqueueing. Consumers `take` work, acknowledge it on success, and retry failures up to the configured attempt limit.
+Use `PersistedQueue` when the durable unit is an independent job. Producers can supply an id to suppress duplicate enqueueing. Consumers `take` work, acknowledge it on success and make failures eligible for another claim up to the attempt limit. Concurrent consumers can finish out of order.
 
 **Contextual.** This snippet is complete at the Effect boundary; production wiring must provide a durable queue store and the application-specific payroll layer.
 
@@ -168,7 +168,14 @@ export const MemoryQueueLayer = PersistedQueue.layer.pipe(
 
 The custom offer id makes producer retries idempotent: de-duplication survives completion until `PersistedQueue.layerCleanup` removes the finished element (30 days by default). That is the default `deduplicate: "untilRemoved"` mode; `offer(value, { id, deduplicate: "untilExecuted" })` instead reserves the id only while the element is pending or retrying, which coalesces repeated triggers but is not an idempotency key (see [PersistedQueue](../tooling/persistence#persistedqueue)). An element that exhausts `maxAttempts` — or no longer decodes with the queue schema — is dead-lettered and kept until you drain it or set `failedTimeToLive`. None of this makes the external payroll operation atomic. Pass a stable domain key to payroll as well.
 
-`take` processes **one** claim, not an infinite worker loop. It returns the handler's value or propagates the handler error after the scoped store records the outcome; retrying the *item* is storage scheduling, not an automatic rerun inside that same call. Repeat `take` under an explicit worker lifetime and failure policy. Attempts are counted at claim time and the handler sees a 1-based count; process death consumes an attempt too. Undecodable entries are marked failed and skipped internally, so schema decode failures do not surface from `take`.
+`take` invokes your handler for **one** item. It returns the handler's value or propagates its failure after scoped settlement. If payroll fails, this example ends; another `take` is needed to retry the item. Run a worker loop with an explicit failure policy. The next claim can be any eligible job, not necessarily the one just offered.
+
+| What happened to attempt 1? | What the next consumer sees |
+| --- | --- |
+| Handler failed and attempts remain | Attempt 2 after the retry delay. `maxAttempts` (default 10, here 8) sets the limit; an exhausted `retrySchedule` repeats its final delay, not the job limit. |
+| Pure interruption and successful cleanup | The claim is released without charging an attempt: attempt 1 again. |
+| Process killed while holding a durable claim | No finalizer ran. The claim counted; after recovery the next claim is attempt 2 if budget remains. |
+| Stored job cannot decode | The item is dead-lettered; `take` skips it internally rather than returning a schema error. |
 
 `offer(value, { id, delay: "30 seconds" })` postpones only the first delivery; retries still use the queue's `retrySchedule`. A duplicate id does not change its existing delay. SQL uses the database clock and rounds delays up to seconds; Redis relies on agreement between producer and polling-worker clocks. Zero, negative, or omitted delays enqueue immediately. An infinite delay returns the id **without storing anything**, including no deduplication record: it is not a parked job. With delayed and retried work, FIFO is not a promise of global completion order.
 
@@ -178,17 +185,15 @@ Use this rung for email delivery, document rendering, imports, and other retryab
 
 ### A lease is not a fence
 
-Every durable consumer on this ladder — a queue taker, a workflow owner, a shard-holding runner — holds a **lease**: a claim that expires. A lease alone cannot stop a paused former owner (a long GC pause, a frozen VM, a partitioned node) from waking up and committing *after* a new owner took over. Inside their own stores the libraries do fence: the SQL and Redis `PersistedQueue` stores tie each settlement and lock refresh to one acquisition, so a handler whose lock lapsed cannot complete, fail, retry, or release a row that has since been re-claimed, and a cluster runner re-checks its shard lock before storing a persisted reply. But Effect's persistence, workflow, and cluster modules do not hand you a fencing token for your external sink, so the application protocol has to supply the protection:
+Suppose worker A pauses, B takes over and applies salary version 8, then A wakes and submits version 7. A lease on a queue claim or a shard did not stop A. The SQL and Redis `PersistedQueue` stores tie settlement and lock refresh to one acquisition, so A cannot settle B's claim. A cluster runner also re-checks its shard lock before storing a persisted final reply. Neither check reaches payroll:
 
-- give every protected write a **monotonic token or version** that the sink checks (compare-and-set, `WHERE version = $expected`, a uniqueness constraint on the idempotency key), and create, persist, propagate, and test that token yourself;
-- or make duplicate ownership harmless, so that both owners converging on the same idempotent write is acceptable;
-- size lease durations for the pauses you actually observe, not for the happy path.
+- For **different commands**, have payroll reject a stale version atomically, for example `UPDATE ... WHERE version = $expected`. Check the affected row count. Generate, persist and propagate the version yourself.
+- For **repeated delivery of one command**, enforce uniqueness of its idempotency key. Two distinct approval ids can both be unique and still arrive in the wrong order.
+- Size lease durations for the pauses you actually observe, not for the happy path.
 
 **Process death skips that process's finalizers.** `Effect.acquireRelease` and `Layer` teardown cannot clean up after a killed owner. `Workflow.addFinalizer` instead belongs to terminal execution: an abandoned attempt skips it, but replay can register it on a new owner and run it when the workflow eventually completes. It is neither a crash hook nor an exactly-once cleanup guarantee. Restart behavior must never depend on old-owner cleanup having run, and graceful shutdown should acknowledge only work whose outcome is already committed.
 
 ## Rung three: orchestrate a durable business process
-
-Discarding a child result does not detach the child: `{ discard: true }` still links completion wakes and parent interruption. Use `{ discard: true, detached: true }` only when the child must outlive parent cancellation, and never later wait on that detached execution from a workflow. Its completion will not wake that waiter. Failure suspension is a different policy: an execution's own `SuspendOnFailure` waits for explicit `resume` or `interrupt` rather than retrying the failed activity in the background. See [detached children and recovery](../systems/workflows-durable-execution#detached-children-and-failure-suspended-recovery).
 
 `Workflow` describes deterministic orchestration. `Activity` contains every side effect and source of nondeterminism. The workflow engine journals completed activity `Exit` values; replay returns a recorded result instead of deliberately executing that activity again.
 
@@ -245,20 +250,24 @@ declare const writePayroll: (
 
 The workflow body will run again during replay. Never read the ordinary clock, generate random values, call an external service, or mutate process state directly in it. Put that work in a named `Activity` or use a durable primitive:
 
-- `DurableClock` for a sleep that survives restarts;
+- `DurableClock` for a scheduled wake-up (the ten-minute wait above suspends; by default waits of 60 seconds or less can restart from zero after a crash);
 - `DurableDeferred` for an out-of-band approval or webhook;
-- `DurableQueue` to hand a step to separately deployed workers;
+- `DurableQueue` to hand a step to separately deployed workers and receive their typed outcome, including a handler failure;
 - compensation or finalizers when the process needs explicit cleanup semantics.
 
 The in-memory workflow engine proves contracts and control flow only. A production engine needs durable storage, and workflow changes need compatibility discipline: retain stable workflow, activity, sleep, and deferred names for in-flight executions.
 
+**Starting is different from joining.** `{ discard: true }` still links child completion wakes and parent interruption. `{ discard: true, detached: true }` omits both links for **that call**. A later ordinary `execute` with the same execution key joins the child and registers the waiter for a wake. Several parents can join one child.
+
+**Resume is not retry.** `Workflow.SuspendOnFailure` parks the execution's own failure for explicit `resume` or `interrupt`. `Activity.retry` runs its retry policy first. After exhaustion, resuming can simply replay the stored failures and park again. See [detached children and recovery](../systems/workflows-durable-execution#detached-children-and-failure-suspended-recovery).
+
 Three behaviors of the cluster-backed engine shape how you write the body:
 
-- **An owner can abandon an attempt.** If the runner that owns an execution shuts down or loses the shard, the interrupt it delivers is treated as an *abandoned run attempt*: nothing is persisted, compensations and `Workflow.addFinalizer` callbacks do **not** run, a parent workflow is not resumed, and the next owner replays the journal. An in-flight activity may therefore execute again — the same exposure as a crash, handled by the same idempotency token.
-- **Durable finalizers and owner-local finalizers are different things.** `Workflow.addFinalizer` and `withCompensation` fire when the *execution* reaches a terminal state, possibly on another machine; scope finalizers registered under `Workflow.provideScope` fire when *this owner's* scope closes, including on abandonment. Release sockets, locks, and temp files through the second kind only.
-- **Compensation is a saga action, not an undo.** It runs after a prior success, it can fail, be interrupted, or run more than once, and a body that replays registers it again. Give it its own idempotency key and record its outcome.
+- **An owner can abandon an attempt.** On runner shutdown or shard loss the abandoned attempt writes no new run result, runs no compensation or `Workflow.addFinalizer`, and does not wake its parent. Previously recorded steps remain. The next owner can repeat unfinished work.
+- **Workflow cleanup is not a status feed.** `Workflow.addFinalizer` can be registered on each replay. Earlier registrations can see a synthetic success even if the execution failed. For sockets, locks and temp files use owner-local scope finalizers under `Workflow.provideScope`; they run on graceful abandonment too.
+- **Compensation is a saga action, not an atomic rollback.** `Workflow.withCompensation` undoes a successful top-level step on terminal workflow failure. It can fail or run more than once. Give it its own idempotency key and record its outcome. A safe `interrupt` request alone is not a terminal failure: the body can still finish without suspending.
 
-Workflow entities also passivate after a fixed ten seconds of idleness under `ClusterWorkflowEngine`, so a suspended execution holds no runner slot and no process-local state; everything it needs on resume must come from the journal. The [workflow chapter](../systems/workflows-durable-execution#finalizers-compensation-and-cancellation) has the full table, including the five cancellation events to test.
+Under `ClusterWorkflowEngine` a workflow entity can passivate after ten seconds idle. Do not depend on process-local state still being present at resume. The [workflow chapter](../systems/workflows-durable-execution#finalizers-compensation-and-cancellation) covers the five cancellation events to test.
 
 ## Rung four: make immutable events authoritative
 
@@ -286,9 +295,9 @@ export const CompensationEvents = EventGroup.empty.add({
 export const CompensationEventSchema = EventLog.schema(CompensationEvents)
 ```
 
-Choose the event log when audit, offline replication, rebuildable projections, or event-sourced domain decisions are product requirements. Do not add it only to obtain background retries; `PersistedQueue` is smaller for that job. Keep event tags, primary keys, and payload schemas compatible with stored history.
+Here `employeeId` groups conflicting `RaiseApplied` facts. It does **not** deduplicate `approvalId`. Two calls to `write` produce two journal entries, even with identical payloads. A projection receiving an older salary after a newer one must resolve the conflict or it can disagree with an ordered rebuild. Choose an event log for history or replication, not simply to retry work.
 
-Journal entries and remote sync messages are `SchemaBinary`-encoded, and no compatibility reader ships for a different wire format. "Authoritative history" is only as durable as your ability to decode it: the event payload Schema is the persisted contract from the moment you write it, so changing its wire representation later needs a one-off re-encode (or a new store id with the old journal kept read-only), with clients and servers moved together.
+The `SchemaBinary` event payload must remain decodable. Test old bytes against the new schema; if incompatible, migrate them or start a new store id with the old journal kept read-only. Changing RPC transport serialization alone cannot repair a stored payload.
 
 Replication is at-least-once. The sync loop retries a failed remote write indefinitely on a capped backoff, re-authenticates and retries when the server answers `Forbidden`, and skips the remote call entirely when nothing is uncommitted; the server acknowledges writes rather than echoing them back, and the receiving side de-duplicates by entry id. A replayed remote batch that fails to decode or whose handler fails is retried rather than committed unapplied. The remote protocol and the encrypted batch format change across releases — upgrade clients and servers together (see [Event Log](../systems/event-log-event-sourcing)). Design projections so that seeing an entry twice is harmless.
 
@@ -322,9 +331,14 @@ export const Employee = Entity.make("Employee", [
 ])
 ```
 
-Entity handlers run sequentially per live instance unless a handler opts into concurrent execution. In-memory state held by an entity disappears when it is passivated or moved. Persist authoritative state elsewhere, reconstruct it on activation, or derive it from an event log. Persisted messages make delivery durable; they do not automatically make a handler's arbitrary external effects exactly once. For a volatile RPC sent with `discard: true`, success acknowledges delivery to the owning runner rather than an entity reply; delivery failures still propagate and may be retried. A persisted discard is recoverable from storage and is not coupled to the immediate notification transport result.
+Entity handlers run sequentially per live instance unless `concurrency` or `Rpc.fork` opts into overlap. Rebuild state after passivation or a move. `ApplyRaise` above saves a request with durable `MessageStorage`, not the salary. Two fresh invocations are distinct: to deduplicate retries, add `primaryKey: ({ approvalId }) => approvalId` to `Rpc.make` and protect the debit itself against redelivery before a reply commits.
 
-Persisted delivery also changes what a caller sees during a rebalance. If the entity moves or is shut down before replying, the caller simply keeps waiting and receives the reply from message storage once the next owner has processed the request; if the caller's **own** runner is shutting down, the call is *interrupted* rather than failed with `EntityNotAssignedToRunner`, because the request is already durable. Do not translate that interrupt into a domain error or a retry. A volatile send has no storage behind it and still fails fast — including with `MailboxFull` when the target runner is at its `maxResidentEntities` cap (10,000 by default), a limit that delays persisted work instead of rejecting it. An interruptible volatile request is also tied to its caller's connection: if the calling runner disconnects, the remote handler is interrupted and its mailbox slot freed, so a lost volatile call may have stopped partway. Work that must finish regardless of the caller belongs in a persisted request.
+| Situation | Volatile RPC | Persisted RPC with durable storage |
+| --- | --- | --- |
+| `discard: true` returns successfully | Normally a delivery acknowledgement, not handler success. Unassigned sends can be abandoned during teardown. | The request was stored; notification and a reply need not have completed. |
+| Shard moves | `Sharding` retries unavailability and non-assignment by default; no stored reply resolves ambiguous delivery. | A waiter can recover the next owner's reply from storage. Shutdown of its **own** runner interrupts the wait. |
+| New address at `maxResidentEntities` (default 10,000) | `MailboxFull` can surface immediately. | The message waits in storage for a free slot. |
+| Calling runner disconnects | An interruptible handler is interrupted; it may already have written. | Disconnect alone does not cancel the request. Explicit caller interruption can still send an interrupt. |
 
 **Runner wire format is a cluster-wide contract.** Runner-to-runner traffic is serialized with `SchemaBinary` by default (`serialization: "binary"` on `NodeClusterSocket.layer` / `NodeClusterHttp.layer` and the Bun and Deno equivalents); `serialization: "ndjson"` is the text-based alternative both generations of a rolling upgrade can share. A cluster cannot mix runners on different serialization settings, and a change to the RPC envelope itself (such as the optional `discard` field added to requests) changes the binary fingerprint, so runners on either side of such a release must be upgraded together. Likewise, a rollout that changes the default must pin every node to the same `serialization` option throughout the rollout and rehearse a mixed-version pair in staging first. See [Cluster & Sharding](../systems/cluster-sharding#transport-options).
 
@@ -338,7 +352,7 @@ A production raise application might use only a workflow and an idempotent payro
 
 1. An HTTP command starts `ApplyApprovedRaise` with `approvalId` as its workflow idempotency key.
 2. A named activity writes payroll with an activity-derived idempotency token.
-3. After payroll confirms, another activity appends `RaiseApplied` to the authoritative event log.
+3. After payroll confirms, another activity records `RaiseApplied`. In **one** transaction on the same `SqlClient`, insert a unique `approvalId` and append through `SqlEventJournal` only for a new id. If the activity crashes after commit, a retry verifies the existing approval matches and returns success without appending again.
 4. Projections serve reads; cluster entities are introduced only if per-employee distributed ownership is required.
 
 Do not let a queue row, workflow journal, event, and entity `Ref` all claim to be the authoritative status. Name one source of truth and treat the others as delivery state, orchestration state, projections, or caches. Record a durable handoff before acknowledging its predecessor, or use a transaction/outbox when both records share a database.
@@ -362,7 +376,7 @@ Everything above rung zero writes bytes that a *later* version of your program w
 
 **Stored records are untrusted input.** Persist an explicit envelope — protocol version, tenant, a stable operation id, a state tag, attempt metadata, a bounded payload, timestamps from a declared clock, and the fencing token if the sink needs one — and validate version, identity, and size *before* any business interpretation. A record you cannot decode is not a retryable failure: quarantine it durably where an operator can see it. `PersistedQueue` does this for you (an undecodable element is dead-lettered instead of being retried); for your own tables, do the equivalent.
 
-**Names are identities.** A store id, queue name, workflow tag, activity name, deferred name, event tag, entity type, RPC tag, and the output of every `idempotencyKey` / `primaryKey` function are all keys into live data. Renaming one orphans that data; renaming the TypeScript import does not migrate it. Build composite keys with a canonical, versioned encoder rather than by concatenating user- or model-supplied strings, where `"a:b" + "c"` and `"a" + "b:c"` collide.
+**Names are identities.** Store ids, queue names, workflow tags, activity and deferred names, event tags, entity types, RPC tags and computed keys can all address live data. Renaming a TypeScript import does not migrate it. For a pair of strings use a stable encoder such as `JSON.stringify([cycleId, employeeId])`: joining `["a:b", "c"]` and `["a", "b:c"]` with `:` produces the same `a:b:c`.
 
 | Rollout strategy | Use it when |
 | --- | --- |
@@ -382,7 +396,7 @@ Validate the chosen guarantee, not only the happy-path return value:
 2. Redeliver the same queue item, activity, or persisted RPC and prove the external state changes once.
 3. Kill the worker after the external commit but before acknowledgement; restart it and verify recovery.
 4. For workflows, suspend and resume with the production storage backend and test replay of an older execution against the new deployment.
-5. For event sourcing, rebuild a fresh projection from journal history and compare it with the live projection.
+5. For event sourcing, import newer and older salaries in reverse order, then compare an empty projection rebuilt from history with the live one. Fail the second item in a batch and check both journal and projection.
 6. For cluster entities, passivate an instance and fail over a runner; prove state reconstruction and persisted-message behavior.
 7. Test poison messages and permanent failures so retries terminate, surface diagnostics, and reach an operator-controlled recovery path.
 8. Pause an owner past its lease (freeze the process, let another take over, then thaw it) and prove the stale owner's write is rejected by the sink.

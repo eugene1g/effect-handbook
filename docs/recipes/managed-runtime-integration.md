@@ -15,7 +15,7 @@ Build the service graph once, call it from Promise-based callbacks many times, a
 - **Required Layers:** `GreetingLive` is captured by the ManagedRuntime.
 - **Lifetime and interruption:** the Layer is built lazily on first use and cached across calls. `await using` invokes `Symbol.asyncDispose` at block exit, closing the runtime scope and all Layer resources. A fiber returned by `runFork` still needs an ownership/cancellation policy.
 - **Cancellation:** the asynchronous runners take `{ signal }` as their second argument; `runSync` and `runSyncExit` accept no run options. Aborting the signal interrupts that run's fiber. The minimal file below omits it because nothing here can be cancelled — a real request handler must not. [Recipe: Request Cancellation Through a Host](./request-cancellation-through-a-host) is the runnable proof.
-- **Disposal is not a drain:** `dispose()` interrupts every fiber the runtime started and waits for them — and their finalizers — to finish, and only then releases the Layer; a second `dispose()` is a no-op; and any later run dies with `ManagedRuntime disposed`. Stop admitting work and wait for it first.
+- **Disposal is not a drain:** host-side `dispose()` interrupts active managed runs and awaits their cleanup before closing the Layer scope. Overlapping host calls wait for disposal; later calls release nothing twice. New runs die with `ManagedRuntime disposed`. Stop admission and grant a grace period first if requests should finish normally.
 
 ## Complete file
 
@@ -52,11 +52,11 @@ await hostApplication()
 console.log("runtime disposed")
 ```
 
-If the host cannot use explicit resource management, create one runtime at application startup and call `await runtime.dispose()` from the host’s shutdown hook. Do not create a runtime for every request.
+The `await using` block must span the **host lifetime**. Putting it in a function that merely registers callbacks would dispose the runtime as soon as registration returns. In that case, create one runtime at startup and call `await runtime.dispose()` from the host’s shutdown hook.
 
 ## A production-shaped bridge
 
-The complete file shows the lifetime. A real host adds four obligations around it, and each is one line: **warm** the runtime at boot, **admit** or refuse before doing work, **forward** the host's `AbortSignal`, and make shutdown **one memoized operation** that stops intake, drains with a bound, and only then disposes.
+The complete file shows the lifetime. A real host has four obligations: **warm** the runtime at boot, **admit** or refuse before doing work, **forward** the host's `AbortSignal`, and make shutdown **one memoized operation** that stops intake, drains with a bound, and only then disposes.
 
 ```ts
 import { Cause, Context, Data, Effect, Exit, ManagedRuntime } from "effect"
@@ -78,33 +78,41 @@ interface HostResponse {
 }
 
 const runtime = ManagedRuntime.make(AppLive)
-let accepting = true
+let accepting = false
+let stopping: Promise<void> | undefined
 const inFlight = new Set<Promise<unknown>>()
 
-// Warm: pay Layer acquisition at boot, so a broken deployment fails its start-up probe.
-export const onBoot = (): Promise<void> => runtime.runPromise(Effect.void)
+export const onBoot = async (): Promise<void> => {
+  try {
+    await runtime.context()
+    if (!stopping) accepting = true // shutdown may have begun while booting
+  } catch (error) {
+    await onShutdown()
+    throw error
+  }
+}
 
 export const onRequest = (input: unknown, signal: AbortSignal): Promise<HostResponse> => {
-  // Admit: refuse before any work starts. An aborted signal would still run the synchronous prefix.
-  if (!accepting) return Promise.resolve({ status: 503, body: "shutting down" })
-  if (signal.aborted) return Promise.resolve({ status: 499, body: "client closed request" })
+  if (!accepting) return Promise.resolve({ status: 503, body: "not ready" })
 
-  const response = runtime
-    // Forward: the host's abort becomes fiber interruption.
-    .runPromiseExit(Compensation.use((service) => service.approveRaise(input)), { signal })
-    .then((exit): HostResponse => {
-      if (Exit.isSuccess(exit)) return { status: 200, body: exit.value }
-      // An interrupt-only Exit says "cancelled", not by whom. The host knows: client or shutdown.
-      if (Cause.hasInterruptsOnly(exit.cause)) {
-        return signal.aborted
-          ? { status: 499, body: "client closed request" }
-          : { status: 503, body: "shutting down" }
-      }
-      const rejected = Cause.findErrorOption(exit.cause)
-      return rejected._tag === "Some"
-        ? { status: 422, body: rejected.value.reason }
-        : { status: 500, body: "internal error" }
-    })
+  // Register the Promise below before any application code can run.
+  const response = Promise.resolve().then(async (): Promise<HostResponse> => {
+    if (signal.aborted) return { status: 499, body: "client closed request" }
+    const exit = await runtime.runPromiseExit(
+      Compensation.use((service) => service.approveRaise(input)), { signal }
+    )
+    if (Exit.isSuccess(exit)) return { status: 200, body: exit.value }
+    if (Cause.hasInterruptsOnly(exit.cause)) {
+      return signal.aborted
+        ? { status: 499, body: "client closed request" }
+        : { status: 503, body: "cancelled" }
+    }
+    const [reason] = exit.cause.reasons
+    if (exit.cause.reasons.length === 1 && reason && Cause.isFailReason(reason)) {
+      return { status: 422, body: reason.error.reason }
+    }
+    return { status: 500, body: "internal error" }
+  })
   inFlight.add(response)
   return response.finally(() => inFlight.delete(response))
 }
@@ -112,14 +120,14 @@ export const onRequest = (input: unknown, signal: AbortSignal): Promise<HostResp
 const settleWithin = (work: Promise<unknown>, millis: number): Promise<void> =>
   new Promise((resolve) => {
     const timer = setTimeout(resolve, millis)
-    void work.finally(() => {
+    const finish = () => {
       clearTimeout(timer)
       resolve()
-    })
+    }
+    void work.then(finish, finish)
   })
 
 // One shutdown: hot reload and double signal handlers all get the same Promise.
-let stopping: Promise<void> | undefined
 export const onShutdown = (): Promise<void> =>
   stopping ??= (async () => {
     accepting = false // 1. stop intake, synchronously
@@ -129,8 +137,9 @@ export const onShutdown = (): Promise<void> =>
 ```
 
 - **Register before shutdown can miss it.** `inFlight.add` happens in the same synchronous turn as the admission check, so there is no window in which `onShutdown` sees an empty set while a request is starting.
-- **Choose how failures cross the boundary once.** `runPromiseExit` keeps typed failure, defect, and interruption apart; `runPromise` rejects with a squashed error and loses that distinction. Use it only when the host's contract really is "reject on anything".
-- **A failed build is permanent.** The build runs once and its failure is cached: every later run on that runtime fails the same way. Treat a failed `onBoot` as a failed start-up, not as something the next request will retry.
+- **Choose how failures cross the boundary once.** `runPromiseExit` preserves the full cause. Only a single `RaiseRejected` maps to `422` here. A mixed cause or defect needs reporting, not a business rejection. `499` is a host convention assuming the signal represents client disconnect, not proof of what caused the interruption.
+- **A failed build is cached.** A separate build fiber serves all waiters. Cancelling one request does not stop it. Retry transient errors inside the Layer or fail boot, dispose, and create a new runtime.
+- **Count what must drain.** This set tracks response construction, not streaming bodies or writes to the network. If these still use services, track them through completion too. `dispose()` awaits managed fibers, not unrelated host Promises.
 - **Size the drain below the platform's grace period** (Kubernetes `terminationGracePeriodSeconds`, a serverless shutdown hook), leaving room for `dispose()` and finalizers.
 
 The reasons behind each step, and the Effect-native equivalent built from Layer order alone, are in [Owning Lifetimes — Startup, Readiness, and Shutdown](../deep-dives/owning-lifetimes-startup-readiness-and-shutdown).

@@ -1,6 +1,6 @@
 # Cluster & Sharding
 
-Effect Cluster provides *entities*: stateful, addressable actors keyed by id, distributed across machines and reachable through typed RPC clients. A message to `dept-eng` is routed to the owning shard, the entity is spun up on demand, kept warm, and passivated when idle. Pair with durable message storage for at-least-once delivery that survives restarts.
+When two managers charge raises to `dept-eng`, **routing**, **delivery** and **state** are separate problems. Sharding routes both commands to one live department. A persisted RPC with durable message storage lets a new owner recover an unanswered command. Neither saves the department's in-memory budget: to keep that across restarts, store the balance or rebuild it from durable records.
 
 > **Note:** The spine: **Entity** defines an addressable actor and its RPC protocol. **Sharding** routes every message. **Runner**/**Runners** host shards and talk to each other. **MessageStorage** makes delivery durable. **Singleton**, **Snowflake**, **EntityProxy**, **ClusterCron**, **ShardingConfig** hang off those four. Define entities, merge their layers, provide a cluster layer.
 
@@ -16,7 +16,7 @@ Effect Cluster provides *entities*: stateful, addressable actors keyed by id, di
 
 An `Entity` gives a stable *type name* and an *RPC protocol* to a family of values addressed by id. `Entity.make("Department", [RecordRaise, GetBudget])` declares a kind called Department, keyed by string id, with those RPCs. The cluster picks a shard for each id and routes requests to the owning runner.
 
-**Mental model.** A sharded, stateful actor whose interface is an `RpcGroup`. Each live instance processes a mailbox sequentially (no locks needed), holds state in a plain `Ref`. Idle long enough and it is *passivated* — stopped, state dropped — then transparently recreated on the next message. Address an instance by id; the runtime materializes it.
+Each live instance processes requests sequentially by default. Different ids can run in parallel. Raising `concurrency` or using `Rpc.fork` allows overlap even for one id, so a separate read, check and write may race. Use an atomic `Ref.modify` for one in-memory decision or a conditional database update for a durable one. Idle instances are *passivated*: stopped, state dropped, then recreated on demand.
 
 Define the protocol with `Rpc.make`, register handlers with `entity.toLayer(...)`, get a typed client with `entity.client`. The handler builder is a normal `Effect.gen` that can allocate per-instance state and close over it.
 
@@ -31,9 +31,7 @@ const RecordRaise = Rpc.make("RecordRaise", {
   payload: { employeeId: Schema.String, amount: Schema.BigDecimal },
   success: Schema.BigDecimal // remaining budget after the raise
 })
-  // Annotate an RPC as Persisted so the message is durably stored before
-  // delivery (at-least-once). A recorded raise must survive a node crash, so
-  // without this it would be volatile and only sent over the network.
+  // With durable MessageStorage this saves the request, not the budget Ref.
   .annotate(ClusterSchema.Persisted, true)
 
 const GetBudget = Rpc.make("GetBudget", {
@@ -62,7 +60,7 @@ const DepartmentLayer = Department.toLayer(
 )
 ```
 
-`entity.client` yields a function from id to a typed RPC client. Calling `departments("dept-eng")` gives the exact methods of the protocol — payloads and results checked against Schemas.
+`entity.client` yields a function from id to a typed RPC client. Calling `departmentFor("dept-eng")` gives the exact methods of the protocol — payloads and results checked against schemas.
 
 ```ts
 import { BigDecimal, Effect } from "effect"
@@ -79,9 +77,15 @@ const program = Effect.gen(function*() {
 })
 ```
 
+**Try passivation.** The first call returns `242000`. After passivation, `GetBudget` reads `250000` again: the builder allocated a fresh `Ref`. And calling `RecordRaise` twice is two commands because this RPC has no `primaryKey`. For a real budget, key each approval as in [EntityProxy](#entityproxy) and commit its debit with its reply as in [MessageStorage](#messagestorage).
+
 > **Tip:** `toLayer` is the idiomatic path. For actor purists who want to own the message loop, `toLayerQueue` hands a `Queue.Dequeue` of request envelopes plus a `Replier` (`succeed`/`fail`/`failCause`/`complete`). Same delivery guarantees, lower-level control. Pipe the work for one request through `replier.withParentSpan(request)` so its spans nest under that request's RPC server span instead of the queue loop's; for a unary request, work run after replying may use an ended span.
 
-> **Note:** `toLayer` takes `maxIdleTime` (passivation; the `ShardingConfig.entityMaxIdleTime` default is one minute), `concurrency` (defaults to sequential per instance), `mailboxCapacity`, `mailboxMetrics` (per-entity mailbox gauge; see [ClusterMetrics](#clustermetrics)), a `defectRetryPolicy`, `disableFatalDefects`, and `spanAttributes`. By default a handler defect is *fatal to the instance*: the runtime logs it, waits according to `defectRetryPolicy`, rebuilds the instance, and re-delivers the requests that were in flight — so handlers must tolerate redelivery. The backoff is tracked per entity instance (one defecting id does not slow down its siblings) and resets once a request completes. When your `defectRetryPolicy` ends, the default schedule (500 ms growing 1.5× per attempt, capped at 10 seconds) takes over, so restarts never stop; the same policy retries a failing handler build. With `disableFatalDefects: true` only the failing call reports the defect and the instance keeps running — use that when a request may defect repeatedly. An interrupt that arrives for a request while its instance is being rebuilt is kept and applied to the rebuilt instance, so the request is interrupted rather than replayed again and the sender is not stalled (server-uninterruptible requests ignore it). Inside a handler read `Entity.CurrentAddress` (this entity's type/id/shard) and call `Entity.keepAlive(true)` to pin an instance alive while it holds a resource. The keep-alive is a persisted request, so it survives a runner restart (the entity is recovered on the next owner), and disabling then immediately re-enabling it keeps the instance pinned. A request that reaches an instance while the idle reaper is retiring it completes on that instance or its successor instead of being interrupted. `keepAlive` delegates to an `Entity.KeepAliveHandler` service (`(enabled: boolean) => Effect<void>`) when the runtime provides one, as the Cloudflare runtime does; otherwise it uses the runner's own keep-alive mechanism. For tests without transport, `Entity.makeTestClient(entity, layer)` builds an in-memory client. It honors the entity layer's `disableFatalDefects` setting: without it, one handler defect also fails the other calls pending on that entity id in the test.
+**What happens when a handler dies?** On a runner the default is fatal to the instance: log the defect, wait, rebuild and redeliver in-flight requests. A typed failure instead answers the request. `disableFatalDefects: true` reports a defect on that call without restarting the instance. Choose this only if its in-memory state remains usable.
+
+- **Backoff is per instance.** A completed request resets it. When `defectRetryPolicy` ends, the default schedule takes over (500 ms growing 1.5×, capped at 10 seconds). A finite custom policy does **not** bound restarts. Handler construction failures also retry. Interrupts received during rebuild are retained unless the request is server-uninterruptible.
+- **Lifetime.** `toLayer` accepts `maxIdleTime` (default one minute on runners), `concurrency`, `mailboxCapacity`, `mailboxMetrics` and `spanAttributes`. A request racing idle retirement can run on the instance or its successor. `Entity.CurrentAddress` identifies the current type, id and shard. `Entity.keepAlive(true)` pins an instance via a persisted request on runners, or via `Entity.KeepAliveHandler` when provided, as on Cloudflare. Re-activation after a restart still builds fresh state.
+- **Testing.** `Entity.makeTestClient(entity, layer)` builds an in-memory client without transport. It honors `disableFatalDefects`; without it one defect also fails other pending calls on that id in the test. Use a runner to test redelivery.
 
 > **Note:** Handlers resolve services from the context in which the entity is *registered* — what you provide to the `entity.toLayer(...)` layer wins. Services that were only present when `Sharding` itself was constructed remain a fallback, not an override.
 
@@ -117,7 +121,7 @@ declare const DepartmentLayer: Layer.Layer<never, never, Sharding.Sharding>
 const RunnerProgram = DepartmentLayer.pipe(Layer.provide(ClusterLayer))
 ```
 
-Service interface: `registerEntity` and `registerSingleton` (called under the hood by `Entity.toLayer` / `Singleton.make`), `makeClient` (called by `entity.client`), `getShardId`, `hasShardId`, `getSnowflake`, `isShutdown`, `getRegistrationEvents` (stream of registration events — handy to await startup), `pollStorage` to force a durable read.
+Service interface: `registerEntity` and `registerSingleton` (called under the hood by `Entity.toLayer` / `Singleton.make`), `makeClient` (called by `entity.client`), `getShardId`, `hasShardId`, `getSnowflake`, `isShutdown`, `getRegistrationEvents` (live stream of local registrations), `pollStorage` to force a durable read. Building the layer value above starts nothing until you provide it to a running program or launch it.
 
 A local send that is waiting for an entity type to register is bounded: once the shared runner-registration deadline elapses, it fails with an `Entity type ... not registered` defect instead of waiting forever, and a send to a still-unregistered dynamic entity type fails immediately once that deadline has passed.
 
@@ -155,7 +159,7 @@ const TextWireCluster = NodeClusterSocket.layer({
 
 > **Deployment warning:** the RPC request envelope that carries runner traffic gained an optional `discard` field (a discarded call now completes when the receiver acknowledges it), which changes the `"binary"` (SchemaBinary) frame fingerprint. Runners and client-only nodes on binary serialization cannot be mixed across that change; upgrade them together, and rehearse any rolling upgrade on a mixed-version pair first.
 
-For what the serialization layers do on the wire, see [RPC](../interfaces/rpc).
+This setting selects the **runner wire format**. It does not migrate the JSON-encoded payloads and exits in `SqlMessageStorage`. Test both an old stored message and a live runner pair on upgrade. For the serialization layers see [RPC](../interfaces/rpc).
 
 ### Rebalance and shutdown behavior
 
@@ -195,17 +199,21 @@ declare const env: {
 }
 
 const Counter = Entity.make("Counter", [
-  Rpc.make("Increment", { success: Schema.Number })
+  Rpc.make("Increment", {
+    payload: { hitId: Schema.String },
+    primaryKey: ({ hitId }) => hitId,
+    success: Schema.Number
+  })
 ]).annotateRpcs(ClusterSchema.Persisted, true)
 
 const CounterLayer = Counter.toLayer(Effect.gen(function*() {
-  // The entity's own SQLite storage; rows commit with its mailbox.
+  // Same SQLite database, separate commits: redelivery must not count a hit twice.
   const sql = yield* CloudflareCluster.DurableObjectSqlClient.orDie
-  yield* sql`CREATE TABLE IF NOT EXISTS hits (id INTEGER PRIMARY KEY)`.pipe(Effect.orDie)
+  yield* sql`CREATE TABLE IF NOT EXISTS hits (id TEXT PRIMARY KEY)`.pipe(Effect.orDie)
   return Counter.of({
-    Increment: () =>
+    Increment: ({ payload }) =>
       Effect.gen(function*() {
-        yield* sql`INSERT INTO hits DEFAULT VALUES`
+        yield* sql`INSERT INTO hits (id) VALUES (${payload.hitId}) ON CONFLICT (id) DO NOTHING`
         const rows = yield* sql<{ readonly n: number }>`SELECT count(*) AS n FROM hits`
         return rows[0]?.n ?? 0
       }).pipe(Effect.orDie)
@@ -234,22 +242,18 @@ const ClusterLayer = CounterLayer.pipe(
 
 `effect/cluster` — unstable
 
-Run an effect on exactly one node in the cluster, regardless of cluster size. `Singleton.make(name, effect)` returns a `Layer` that registers a background effect with Sharding. The runner owning the singleton's shard starts it; if ownership moves (node dies, rebalance) the fiber is interrupted on the old node and restarted on the new owner.
-
-**Mental model.** A leader-elected fiber without writing the election. The singleton's name hashes to a shard; whoever owns that shard runs it. One owner at a time, automatic failover, zero coordination code.
+`Singleton.make(name, effect)` registers a background effect with Sharding. Its name hashes to a shard; the owner starts the fiber. A graceful handoff interrupts it on the old node and starts it again on the new one. This coordinates **placement**, not exactly-once side effects: the next owner starts from the beginning, and a paused former owner may still write. Store progress and protect writes at the destination.
 
 ```ts
 import { Effect, Schedule } from "effect"
 import { Singleton } from "effect/cluster"
 
-// This loop runs on exactly one runner cluster-wide. It is the single source of
-// truth for whether comp is frozen; if that runner dies, another picks it up.
+// The current owner reads durable state. Broadcasting the same version again must be safe.
 const CompFreezeCoordinator = Singleton.make(
   "comp-freeze-coordinator",
   Effect.log("checking comp-freeze flag and broadcasting to departments...").pipe(
     // ... read the freeze flag, fan out to each Department entity ...
-    Effect.repeat(Schedule.spaced("30 seconds")),
-    Effect.forever
+    Effect.repeat(Schedule.spaced("30 seconds"))
   ),
   { shardGroup: "default" }
 )
@@ -257,7 +261,7 @@ const CompFreezeCoordinator = Singleton.make(
 
 > **Warning:** Failures from the effect are converted to *defects* — handle expected errors inside the effect if it should keep running. An effect that simply *completes* is held until ownership moves or the layer closes (wrap long-running work in `Effect.forever`). Registering the same name in the same shard group twice dies at registration.
 
-**Reach for it when** you need a cluster-wide daemon that runs exactly once with failover, without standing up external coordination.
+**Reach for it when** you need a cluster-wide daemon with failover and can safely restart it on a new owner.
 
 ## Runner
 
@@ -265,13 +269,13 @@ const CompFreezeCoordinator = Singleton.make(
 
 Metadata describing one process that can host shards. A `Runner` is a `Schema.Class` bundling a `RunnerAddress`, the shard `groups` it participates in, and a relative `weight` used when distributing shards.
 
-**Mental model.** A row in the cluster's membership table. Each runner's address is added to its groups' hash rings with `weight` as its slice size — a higher weight earns proportionally more shards. Structurally compared and hashed by address + weight; serializes to/from JSON for exchange between nodes.
+**Mental model.** A row in the cluster's membership table. Each runner's address is added to its groups' hash rings with `weight` as its relative share, not a precise count of shards or traffic. Structurally compared and hashed by address + weight; serializes to/from JSON for exchange between nodes.
 
 ```ts
 import { Runner, RunnerAddress } from "effect/cluster"
 
 // A runner that hosts the "default" and "merit-cycle" groups, weighted 2x so it
-// carries twice as many shards during the busy review season.
+// targets twice the share of a runner with weight 1.
 const self = Runner.make({
   address: RunnerAddress.make("10.0.0.4", 34431),
   groups: ["default", "merit-cycle"],
@@ -297,19 +301,26 @@ The node-to-node communication service. Where `Sharding` *decides* where a messa
 
 `effect/cluster` — unstable
 
-The durability boundary. `MessageStorage` is the pluggable backend that makes mailboxes *recoverable*. Saves requests, control envelopes, and replies; finds unprocessed messages for shards a runner owns; deduplicates requests by primary key; tracks reply handlers waiting on responses. Upgrades delivery from best-effort to **at-least-once that survives a crash**.
+`ClusterSchema.Persisted` selects the storage path. With durable `MessageStorage` the runner saves the request before processing, then saves its replies. A new owner reads unprocessed messages for its shards. If the old owner debited a budget but did not save a reply, the new owner may **repeat** that debit. Use a transaction or an idempotent write.
 
-**Mental model.** When an RPC is annotated `ClusterSchema.Persisted`, the message is written to storage *before* being accepted; a restarted runner reads back its shards' unprocessed messages and resumes. Replies are stored too — a duplicate request (same primary key) returns the already-computed reply instead of re-running the handler. The contract is encoded (strings and bytes) so any database can back it.
+- **noop / layerNoop** — Volatile delivery only. A `Persisted` send through runner `Sharding` without storage dies rather than falling back to volatile delivery.
+- **MemoryDriver / layerMemory** — Used by `TestRunner`. History lasts only for the store's lifetime, not necessarily the whole process.
+- **SqlMessageStorage** — Encodes envelopes and reply chunks into SQL tables, with migrations and deduplication. Verify dialect and transaction support with the deployed driver.
 
-- **noop / layerNoop** — No persistence. Volatile delivery only. Fine when every RPC is non-persisted.
-- **MemoryDriver / layerMemory** — In-memory store for tests and single-process dev. Durable within the process lifetime; the engine behind TestRunner.
-- **SqlMessageStorage** — Production choice: encodes envelopes and reply chunks into SQL tables, with migrations and dedup. Pairs with any `@effect/sql-*` client.
+**Deduplication is by identity, not payload equality.** For a keyed RPC the stored key joins entity type, entity id, RPC tag and payload primary key with `/`; use unambiguous components. A second call with the same key but a different amount can receive the **original** reply. Without a primary key each fresh invocation is distinct. `SaveResult.Duplicate` carries `originalId` and an optional `lastReceivedReply`: if work is still underway there may be no reply yet.
 
-The save path returns a `SaveResult` tagged enum — `Success` or `Duplicate` (carrying the existing reply) — for raise-request dedup.
+**Transactional replies.** On a persisted unary RPC, `.annotate(ClusterSchema.WithTransaction, true)` (default `false`) uses the storage transaction. With `SqlMessageStorage` and writes on the same `SqlClient`:
 
-**A persisted transactional reply is a commit boundary, not just a handler return.** With `ClusterSchema.WithTransaction`, successful handler writes and the success reply commit together. Typed failures and non-fatal defects are saved after rollback, so a duplicate can recover the failure reply too. Terminal replies are published only after commit or clean rollback; a transaction failure recovers a committed reply or retries the request. A failed success-reply save inside the request transaction is not retried there (a retry could autocommit the reply outside the aborted transaction, for example after a MySQL deadlock); the failed transaction replays the request instead. When a reply save commits but still reports an error (the COMMIT acknowledgement was lost), the runner finds the stored reply and lets the caller read it without replaying the request. A discarded persisted send made from inside the transaction wakes the receiving runner only after the commit, since the message is invisible to it before then. This also applies to local in-memory reply publication inside an outer transaction. Local persisted clients read replies back from storage, so a reply that arrived before handler registration is not lost. External HTTP calls and other non-transactional side effects remain outside this SQL boundary.
+| Outcome | What a retry can observe |
+| --- | --- |
+| Handler succeeds with an encodable result | The business writes and success reply commit together. A discarded persisted send inside the transaction wakes the recipient after commit. |
+| Handler succeeds but its result fails encoding | Storage can save a defect reply instead. The business writes can still commit. If invalid output must roll back the writes, check it against the reply codec inside the handler. |
+| Typed failure or non-fatal defect | Writes roll back; the runner stores the failure **after** rollback. A duplicate can retrieve that failure. |
+| Reply save or commit reports an error | Recover a stored success if commit actually happened; otherwise replay the request. Retrying just the save inside an aborted transaction could publish a false success. |
 
-**Reads are bounded and claim only what they return.** `unprocessedMessages(shardIds, { limit?, addresses? })` reads at most `limit` messages (the runner passes `ShardingConfig.unprocessedMessageBatchSize`) and can be restricted to specific entity addresses. Only the returned messages are claimed; everything else stays eligible for a later poll, which is what lets a runner at its residency cap keep serving resident entities without starving the rest. The in-memory driver applies the same ten-minute claim window as SQL, and `resetAddress` / `resetAddresses` / `resetShards` make claimed messages eligible again immediately.
+This depends on a transactional storage implementation. Stream chunks are saved and delivered immediately, even on later rollback. A handler returning a `Deferred` commits **before** the reply is saved. A volatile RPC saves no reply. A [workflow activity](workflows-durable-execution#activity) can return a failed `Exit` inside a **successful** RPC result. And external HTTP writes are never part of this SQL transaction.
+
+**Runner polls claim only what they return.** `unprocessedMessages(shardIds, { limit?, addresses? })` accepts a limit (the runner supplies `unprocessedMessageBatchSize`) and an address filter. This lets a runner at its residency cap keep serving resident entities; new addresses wait for a free slot. The in-memory driver applies the same ten-minute claim window as SQL. `resetRequests(ids)` releases individual claims without changing processed state or replies; `resetAddress`, `resetAddresses` and `resetShards` reset larger sets.
 
 **Fresh local replies skip storage reads.** A fresh persisted request owned by the local runner is answered from a reply handler registered before the request is saved. Duplicates and streams still read their replies from storage, and a dropped reply handler falls back to storage immediately.
 
@@ -360,9 +371,9 @@ const PayslipMailerLive = Layer.mergeAll(
 
 `effect/cluster` — unstable
 
-Distributed unique ids. A `Snowflake` is a branded `bigint` packed from a millisecond timestamp, a 10-bit machine id, and a 12-bit per-machine sequence. Globally unique *and* roughly time-sortable without a central coordinator.
+A `Snowflake` is a branded `bigint`: milliseconds since a 2025 epoch, a 10-bit machine id, then a 12-bit sequence. Each `Clock`-backed generator absorbs backward drift and advances its logical time after 4096 ids per millisecond. Sorting is **approximate** across generators, not a causal order or a reliable wall-clock timestamp.
 
-**Mental model.** Twitter's Snowflake scheme, Effect-native. High bits are time (since a 2025 epoch), middle bits identify the runner, low bits are a per-millisecond counter. Sort by the bigint to sort by creation time. The generator is `Clock`-backed, never moves time backward (absorbs clock drift), and rolls into the next millisecond if 4096 ids in one millisecond are exhausted.
+**Uniqueness requires coordination.** A standalone generator starts with a random machine id. `setMachineId` keeps only 10 bits, so `12` and `1036` select the same slot. Assign distinct slots and avoid reusing a slot while timestamps and counters can overlap, including on restart.
 
 ```ts
 import { Effect } from "effect"
@@ -372,10 +383,9 @@ const program = Effect.gen(function*() {
   const gen = yield* Snowflake.makeGenerator
   const raiseEventId = gen.nextUnsafe()      // a branded, sortable bigint
 
-  // Decode it back into its parts whenever you need them — e.g. to learn which
-  // runner stamped a raise event and exactly when.
+  // Decode the logical timestamp and machine slot, not a unique runner identity.
   const { timestamp, machineId, sequence } = Snowflake.toParts(raiseEventId)
-  const when = Snowflake.dateTime(raiseEventId)  // DateTime.Utc of creation
+  const when = Snowflake.dateTime(raiseEventId)  // DateTime.Utc from the id
   yield* Effect.log(`raise event ${raiseEventId} from machine ${machineId} at ${when}`)
 })
 
@@ -384,7 +394,7 @@ const program = Effect.gen(function*() {
 
 Schemas: `SnowflakeFromBigInt` (branded bigint) and `SnowflakeFromString` (decodes/encodes via string, for JSON-safe transport).
 
-**Reach for it when** you need ids that are unique across machines, sortable by time, and cheap to generate — for domain ids where a centralized sequence would be a bottleneck.
+**Reach for it when** you need cheap, roughly time-sortable ids and can coordinate the machine slots.
 
 ## EntityProxy
 
@@ -392,7 +402,7 @@ Schemas: `SnowflakeFromBigInt` (branded bigint) and `SnowflakeFromString` (decod
 
 A bridge that exposes a clustered entity to the outside world as a normal RPC service or HTTP API. `EntityProxy.toRpcGroup(entity)` derives an `RpcGroup`; `EntityProxy.toHttpApiGroup(name, entity)` derives an `HttpApiGroup`. Each entity RPC becomes a public operation whose payload gains an `entityId`, plus a fire-and-forget `...Discard` variant.
 
-Normal derived RPC and HTTP request operations include `EntityNotAssignedToRunner` in their typed error channel. The fire-and-forget `...Discard` variants deliberately do not expose that error, so use a normal request whenever assignment acknowledgement matters.
+Normal derived RPC and HTTP request operations include `EntityNotAssignedToRunner` in their typed error channel. The `...Discard` variants do not expose that error. A volatile discard normally acknowledges delivery, not handler success; during teardown an unassigned volatile discard can be abandoned without failing the caller. A persisted discard can return once stored, without waiting for assignment or a reply.
 
 **What `EntityNotAssignedToRunner` means now.** Treat it as *genuine* non-assignment — typically a volatile send that reached a runner which does not own the shard. For a **persisted** message, the transient states of a rebalance no longer surface as errors:
 
@@ -402,7 +412,9 @@ Normal derived RPC and HTTP request operations include `EntityNotAssignedToRunne
 | The **local** runner (the one hosting the caller) is shutting down | The call is **interrupted**, not failed: the request is already durable and will be served by the next owner. Do not map this interrupt to a domain error or a retry. |
 | The runner is at `maxResidentEntities` | The send succeeds; the message waits in storage for a free slot. |
 
-Volatile sends have no storage to fall back on, so they still fail fast: `EntityNotAssignedToRunner`, `RunnerUnavailable`, or `MailboxFull`.
+**Volatile does not mean fail-fast.** `Sharding` retries `RunnerUnavailable` and `EntityNotAssignedToRunner` at `sendRetryInterval` (default 100 ms). A full mailbox can fail immediately with `MailboxFull`, and non-assignment can still surface during teardown. Bound how long you are willing to wait. No stored reply resolves an ambiguous volatile send.
+
+**A lost connection is not an explicit cancellation.** A persisted request survives a runner connection dropping. Interrupting the calling fiber can instead send an `Interrupt` even for persisted work, except during transient teardown or where `ClusterSchema.Uninterruptible` suppresses it. A caller timeout is not proof the write did or did not happen.
 
 **Mental model.** The entity protocol is internal — it assumes the caller is inside the cluster. EntityProxy wraps it so an external client can hit a plain HTTP endpoint or RPC method. The generated handler (from `EntityProxyServer`) reads `entityId`, grabs the entity client, and forwards the call.
 
@@ -462,7 +474,7 @@ const QuarterlyReviewKickoff = ClusterCron.make({
 - **Read the effective schedule from `ClusterCron.CronSchedule`** (`{ cron, calculateNextRunFromPrevious, skipIfOlderThan }`, with defaults applied) — inside `execute`, or from the cron entity's protocol annotations with `Context.getOption` when inspecting registered jobs.
 - **A failed run is not retried.** In either mode, a run that fails or dies is logged as a warning and the next run is scheduled as usual. To retry typed failures, put `Effect.retry` with its own stopping policy inside `execute`. An *interrupted* run (shutdown, shard move) is still replayed by the next owner.
 - **Each run gets its own fiber and scope**: child fibers it forked are stopped and its finalizers have run before the next run is scheduled.
-- **`calculateNextRunFromPrevious: true` runs one chain per job.** Every run is processed by a single `executor` entity for the cron job, so a restart does not start a second chain: runs never overlap and missed runs catch up in order.
+- **Choose how to catch up.** By default (`calculateNextRunFromPrevious: false`) calculate the next tick from now, not each missed tick. With `true`, use the previous scheduled time: one `executor` entity processes the chain sequentially and catches up in order. `skipIfOlderThan` (default one day) skips stale work. Neither mode fences a side effect already dispatched by a failed owner.
 - **Failures scheduling the first run are logged and retried**, so a transient error at startup does not leave the cron stopped.
 
 > **Migration:** `ClusterCron` used to retry a failing run in place under `calculateNextRunFromPrevious: true` (blocking later runs until it succeeded or aged past `skipIfOlderThan`). Failed runs are now logged and skipped in both modes; add `Effect.retry` inside `execute` if the job relied on that retry.
@@ -489,7 +501,7 @@ const ConfigLayer = ShardingConfig.layer({
   entityMailboxCapacity: 4096
 })
 
-// Or load it from the environment (RUNNER_ADDRESS, SHARDS_PER_GROUP, ...).
+// Or load it from the environment (HOST, PORT, SHARDS_PER_GROUP, ...).
 const FromEnv = ShardingConfig.layerFromEnv()
 ```
 
@@ -588,13 +600,13 @@ A branded integer marking the machine component of a runner — the middle bits 
 
 Server side of the runner protocol: receives ping/notify/request/stream/envelope messages from other runners and forwards them into local `Sharding`. `layer` is the full server; `layerClientOnly` for nodes that send but do not serve.
 
-A **volatile** (non-`Persisted`) request that is interruptible is bound to the calling runner's connection: when that caller disconnects, the entity handler is interrupted and its mailbox slot is released, instead of running on for nobody. Persisted requests and `Uninterruptible` RPCs are unaffected and still run to completion, so a caller that reconnects must not assume a volatile call it lost was abandoned before its side effects.
+A **volatile** (non-`Persisted`) request that is interruptible is bound to the calling runner's connection: on disconnect, the handler is interrupted and its mailbox slot released. Persisted and server-uninterruptible requests are not cancelled by that disconnect. In neither case can the caller infer whether an external write happened.
 
 ## RunnerHealth
 
 `effect/cluster` — unstable
 
-Decides whether a runner should be treated as alive, so Sharding knows when to move its shards. `layerNoop` (always alive), `layerPing` (heartbeat-based), and `layerK8s` (reads pod readiness).
+Decides whether a runner should be treated as alive. `layerNoop` always reports healthy; `layerPing` probes via `Runners`; `layerK8s` counts ready and initializing pods and treats a failed lookup as healthy. A healthy result is not proof that a particular entity is registered or its database is reachable.
 
 ## SingleRunner
 
@@ -656,7 +668,9 @@ SQL-backed runner registration and shard-ownership: records runners, health flag
 
 > **Note:** PostgreSQL advisory shard locks are namespaced by the `SqlRunnerStorage` table prefix. Changing the prefix on a running deployment points lock keys at a different namespace; stop the whole cluster before rolling out such a change, since mixing lock schemes can allow split ownership.
 
-> **Note:** Advisory locks live on a reserved connection. While lock storage is unhealthy, the liveness probe runs on the shared pool instead of that reserved connection, so a hung reserved connection cannot stall shard-lock recovery, and failed probes are logged as warnings instead of being swallowed. With `shardLockDisableAdvisory` (row-based locks instead of advisory locks), acquisition, refresh, and bulk release all take their row locks in a consistent order to avoid lock-order deadlocks. A frozen runner loses its advisory locks after `shardLockExpiration`: on PostgreSQL 14+ the lock connection sets `idle_session_timeout`, and on MySQL it sets `wait_timeout`; both settings are restored before the connection returns to the pool. Lock refresh only confirms locks held by the current lock session, so after the lock connection is replaced, shards held by the previous session are reported lost rather than silently reacquired. On Vitess, releasing all shards no longer leaves stale lock holders behind. Locks are leases, not fencing: a paused former owner can still issue a write after takeover, so protect external writes with idempotency keys or a version check in the sink.
+Advisory locks live on a reserved connection. The liveness probe uses the shared pool while lock storage is unhealthy. A replacement lock session reports the old session's locks lost rather than silently reacquiring them. With `shardLockDisableAdvisory`, acquisition, refresh and bulk release take row locks in a consistent order.
+
+**Do not promise failover within `shardLockExpiration`.** PostgreSQL 14+ sets `idle_session_timeout`, and MySQL sets `wait_timeout`, on the reserved connection to release locks when an owner freezes. Earlier PostgreSQL lacks that setting and Vitess ignores `wait_timeout`: locks can last until disconnect. Nor does losing a lock fence external writes. Use a sink-checked version to reject stale owners, or an idempotency key when both owners are repeating the same operation.
 
 ## RunnerStorage
 
@@ -701,7 +715,7 @@ Entity RPC client and server spans are both named `<EntityType>/<tag>` (for exam
 
 `effect/cluster` — unstable
 
-Events emitted by `Sharding.getRegistrationEvents` when the local runner registers an entity (`EntityRegistered`) or singleton (`SingletonRegistered`). Await at startup to confirm entities and singletons are live, or assert on them in tests.
+`Sharding.getRegistrationEvents` streams local `EntityRegistered` and `SingletonRegistered` events. Subscribe **before** registration: past events are not replayed. Registration is not a readiness barrier for shard acquisition, instance creation or singleton execution.
 
 **Wire protocol & message shapes**
 
@@ -741,22 +755,22 @@ The handler side of EntityProxy: `layerRpcHandlers(entity)` and `layerHttpApi(ap
 
 `effect/cluster` — unstable
 
-Keeps a long-lived resource alive across routine entity restarts, tied to an entity address. `make({ acquire, idleTimeToLive })` wraps it with a close scope that survives passivation; `makeK8sPod` manages a pod. Pairs with `Entity.keepAlive`.
+`make({ acquire, idleTimeToLive })` uses a scoped `RcRef` and `Entity.keepAlive` to share a resource across requests. By default acquisition is lazy and idle time is infinite: call `close` or configure a finite timeout. `CloseScope` lets an external resource such as a pod (`makeK8sPod`) outlive ordinary entity teardown. The reference itself is process-local: it cannot transfer a socket across owners or preserve it through a crash.
 
 ## ClusterWorkflowEngine
 
 `effect/cluster` — unstable
 
-Runs durable `Workflow` executions on top of cluster sharding and message storage. Adapts `WorkflowEngine` so executions, activities, deferred completions, resumes, interrupts, and durable clock wakeups all become persisted cluster entity messages — durable, distributed orchestration for multi-step workflows. Provide its `layer` to back a workflow runtime with the cluster.
+`ClusterWorkflowEngine.layer` provides `WorkflowEngine` from **both** `Sharding` and `MessageStorage`. Runs, activities, deferred completions, interrupts and clock wake-ups use cluster messages. Resuming a suspended run can reset a stored reply for replay. The engine is only as durable as the message store.
 
 - **Its entities passivate after a fixed ten seconds.** Workflow and durable-clock entities ignore `entityMaxIdleTime`: a completed or suspended execution releases its residency slot quickly and is rebuilt from storage when its next message arrives. Do not keep process-local state in a workflow body and expect it to survive a suspension.
-- **A transient interrupt is an abandoned attempt, not a failure.** When the owning runner shuts down or loses the shard, the run stops with nothing persisted, without compensation and without resuming a parent, and replays on the next owner.
+- **A transient interrupt is an abandoned attempt, not a failure.** When the owning runner shuts down or loses the shard, the attempt produces no terminal or suspended run reply, compensation or parent wake. The next owner replays from the activity replies already stored.
 - **Deferred completions survive a handover.** A `DurableDeferred` completion that reaches a new owner before its first local run of the execution is retained for that run, and the wake-up waits until the current run's reply is persisted, so a completion racing a shard move is not lost. See [DurableDeferred](workflows-durable-execution#durabledeferred).
-- **Transient storage failures are retried, not recorded.** A `PersistenceError` while a running workflow sends an activity, reads its reply, completes a `DurableDeferred`, schedules a `DurableClock` (the wake-up time is computed once, before retrying), or starts a child workflow is retried with exponential backoff (200 ms growing 1.5×, capped at one minute, without an attempt limit) instead of becoming a workflow defect; a save that committed but was not acknowledged is deduplicated, so the activity still runs once. Reading a pending interrupt signal is retried at most three times. A `PersistenceError` from a call made outside a workflow (starting one from an HTTP handler, say) still fails that call.
+- **Storage retry depends on the caller.** A `PersistenceError` while a running workflow sends an activity, reads its reply, completes a `DurableDeferred`, schedules a `DurableClock` (wake time computed once), or starts a child is retried with exponential backoff (200 ms growing 1.5×, capped at one minute, without an attempt limit). A committed send with a lost acknowledgement can be deduplicated, not an arbitrary external write. Reading a pending interrupt signal gets at most three retries. Outside the workflow a storage failure starting a run can surface as a **defect**, not a typed workflow error.
 - **A runner that lost its shard cannot erase newer history.** Resetting a suspended activity result for a retry deletes only the exact reply it read, so a stale former owner cannot delete a result written by the new owner and run the activity again.
 - **An interrupted child wakes its parent.** When a suspended child workflow is interrupted, its parent is resumed and the parent's awaited `childWorkflow.execute(...)` call dies with a defect (`<Child>.execute: execution "<id>" was interrupted`) rather than an interrupt, so the parent completes instead of replaying; recover with `Effect.catchDefect` or `Effect.exit` if the parent should continue. An abandoned run attempt of the child does not wake the parent.
 - **Forced shard release does not wedge reacquisition.** A forced release that interrupts a resume waiting on its active run no longer blocks the shard from being reacquired.
-- **Shared and discarded children wake every parent.** Each parent that awaits a child execution is registered on it, and when the child completes all of them are woken (via `MessageStorage.requestsForAddress`). A wake that arrives before a discarded child's terminal reply is stored is deferred with `DeliverAt` until the reply is saved, so the parent's replay sees the result.
+- **Shared children wake every linked parent.** Each parent awaiting a child execution is registered on it; completion wakes all of them (via `MessageStorage.requestsForAddress`). A discarded start is linked unless `detached: true`. An early wake is deferred with `DeliverAt` until the terminal reply is saved, so the parent's replay sees the result.
 - **Replays share one workflow scope while it has no finalizers**, so a long-suspending execution does not retain memory per replay.
 - **Do not delete stored workflow messages or replies while a runner is live.** Workflow entities cache stored state until they go idle; clearing rows and reusing an idempotency key can return stale results or leave requests unanswered. In tests, use unique idempotency keys, or stop every runner sharing the store first.
 - **Residency applies to workflows too.** Each running execution occupies an entity slot, so size `maxResidentEntities` for the number of executions a runner may have active at once.

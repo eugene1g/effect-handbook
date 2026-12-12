@@ -17,7 +17,7 @@ Before choosing a combinator, answer these questions in a comment, a design note
 | What is the capacity of every buffer, and what happens when it is full? | "128 jobs; the producer suspends" — or a named loss policy with a metric |
 | Which order is contractual? | Usually only one of input, start, completion, output, or committed order (see below) |
 | Does one failure fail the batch? | Fail fast, or collect per-job outcomes |
-| What do producers, consumers, siblings, and buffers observe on failure, interruption, early completion, and shutdown? | "A producer failure fails the queue; shutdown drains for 30 s, then interrupts" |
+| What do producers, consumers, siblings, and buffers observe on failure, interruption, early completion, and shutdown? | "Fail the queue if the producer fails. On process exit, stop intake, end the queue, allow 30 s to drain, then interrupt remaining workers." |
 | Is the input finite? Is there one consumer or many? | Decides between `forEach`, `Stream`, `Queue`, and `PubSub` |
 
 If a question has no answer yet, the code will answer it by accident — typically with an unbounded buffer, a detached fiber, or a worker that waits forever.
@@ -31,7 +31,7 @@ Start with the shape of the work, not a favorite primitive.
 | A finite collection is already in memory | `Effect.forEach(items, work, { concurrency })` |
 | A source emits over time and one pipeline owns consumption | `Stream.mapEffect(work, { concurrency })` |
 | Producers and consumers have independent lifetimes | bounded `Queue` |
-| Every subscriber must see every message | `PubSub` |
+| Every live subscriber should see each message; slow readers can pace the producer | `PubSub.bounded` |
 | One shared external limit surrounds several code paths | `Semaphore` |
 | One shared limit, but tenants/keys must take fair turns at it | `PartitionedSemaphore` |
 | Each tenant/key needs its own independent limit | one `Semaphore` per key |
@@ -49,14 +49,14 @@ Do not build a queue when `Effect.forEach` already owns the finite list. A queue
 | Input | The sequence in which work was submitted | The source; a `Queue` is FIFO |
 | Start | The sequence in which jobs begin executing | A single worker, or `concurrency: 1` |
 | Completion | The sequence in which jobs finish | Nothing, once concurrency exceeds one |
-| Output | The sequence of results handed to the caller | `Effect.forEach` and `Stream.mapEffect` preserve input order in their results even while running concurrently; `Stream.mapEffect(…, { unordered: true })` trades that for throughput |
+| Output | The sequence of results handed to the caller | `Effect.forEach` and `Stream.mapEffect` preserve input order in their results even while running concurrently; `Stream.mapEffect(…, { concurrency: 8, unordered: true })` lets ready results pass a slow predecessor |
 | Committed | The sequence in which an external system observes writes | Only a serialized writer, a per-key partition, or the external system's own ordering |
 
 **Ordered output does not require serialized work, so serialize only the boundary whose order is contractual.** If raises for one employee must be applied in submission order, partition by `employeeId` and keep each partition sequential; do not reduce the whole pool to one worker. Test the promise by forcing the opposite: make the first job finish last and assert only the order you actually guarantee.
 
 ## Structured concurrency is ownership
 
-`Effect.forkChild(effect)` creates a supervised child fiber. If its parent ends, the child is interrupted; keep and join the `Fiber` when its result matters. `forkScoped` ties a fiber to an explicit surrounding Scope. `forkDetach` moves a fiber to the global scope and is therefore an exceptional choice for work that intentionally outlives its requester.
+`Effect.forkChild(effect)` attaches a child to the **current fiber**, not to the enclosing function or `Effect.gen` block. When the parent fiber exits, it interrupts unfinished children. The reverse is not automatic: a child can fail while its parent keeps working or waiting.
 
 **Name the owner before you pick the fork.** Work that must not outlive the current fiber uses `forkChild`. Work owned by the surrounding `Scope` — a Layer, a request, a test — uses `forkScoped`. Work owned by a `Scope` you were handed uses `Effect.forkIn(effect, scope)`. Work owned by the process uses `forkDetach`, and only with a documented stop path: if nobody can say who interrupts a detached fiber, it is a leak. A long-lived loop in library code should be *returned as an Effect* and forked by the caller that owns its lifetime, not started on a root fiber behind the caller's back. The full table is under [Fiber](../foundations/fibers-scopes-runtimes#fiber).
 
@@ -64,12 +64,12 @@ A fork returns a handle, not a result. `Fiber.join` re-enters the child's succes
 
 Higher-level concurrency operators already own their children:
 
-- `Effect.all` and `forEach` start bounded or unbounded children and collect results.
+- `Effect.all` and `Effect.forEach` run sequentially by default. With concurrent execution their default failure policy interrupts outstanding siblings.
 - `Stream.mapEffect` owns per-element Effects and interrupts them when the pipeline stops.
 - `race` interrupts the losing branch after the first success; `raceFirst` uses first completion.
 - Closing a Scope interrupts fibers forked into it and runs registered finalizers.
 
-Structured ownership means failure and cancellation travel in both directions. If a worker fails the pipeline, sibling work is interrupted unless you deliberately turn each job's failure into a value.
+**Watch for a blocked parent.** If the parent is suspended in `Queue.offer`, a failed worker cannot wake it just by exiting. A `Fiber.join` written *after* the offer may never run. Run producer and workers together under concurrent `Effect.all` for fail-fast cancellation, or give the pipeline its own scope and a protocol for reporting failures.
 
 > **Example status — Runnable:** for a known finite batch, this is the whole worker pool.
 
@@ -95,7 +95,7 @@ Official guide: [Fibers](https://effect.website/docs/v4/concurrency/fibers) — 
 
 ## Capacity is part of the contract
 
-A bounded Queue suspends an offer when capacity is full. That suspension is backpressure: the producer cannot outrun the memory budget chosen by the application.
+A bounded Queue suspends an offer when capacity is full. That suspension is backpressure only if the producer waits for the offer **before fetching more work**. Forking each offer independently just moves the backlog into suspended fibers.
 
 - `Queue.bounded(capacity)` suspends producers when full.
 - A dropping queue rejects new offers with `false` when full.
@@ -104,15 +104,16 @@ A bounded Queue suspends an offer when capacity is full. That suspension is back
 
 For work that must be processed, use bounded. Dropping and sliding are loss policies suitable for telemetry samples or latest-state updates, not hidden performance switches. Suspension also needs a producer that can wait: a synchronous callback calling `Queue.offerUnsafe` on a full bounded queue gets `false`, not backpressure. [Concurrency & Coordination](../concurrency/concurrency-coordination#make-loss-observable) has the full overflow table and shows how to count what a lossy queue sheds.
 
-**Structured does not mean bounded.** A perfectly supervised `Effect.forEach(employees, recalc, { concurrency: "unbounded" })` still starts one fiber, one HRIS request, and one result buffer per employee. State the active-work bound as a number and derive it from the scarce dependency it protects — pool size, vendor quota, CPU cores — never from what made a benchmark faster. Then estimate what the design can hold in memory at its worst moment:
+**Structured does not mean bounded.** A supervised `Effect.forEach(employees, recalc, { concurrency: "unbounded" })` can put one request per employee in flight. A numeric limit bounds the active calls, but a concurrent traversal still materializes the input and, unless `discard: true`, retains results. Estimate what the whole design can hold at its busiest:
 
 ```text
 peak retained memory ≈ Σ (capacity × largest item)
-  over: queue storage
+  over: source pages and pending offers
+      + queue storage and batches already taken
       + operator buffers (Stream.buffer, grouped batches)
-      + per-subscriber PubSub lag
+      + shared PubSub backlog and replay
       + in-flight handlers (concurrency × working set)
-      + sink and transport write buffers
+      + collected results, sink and transport write buffers
 ```
 
 One unbounded seam — an unbounded queue, a `Stream.callback` without `bufferSize`, `concurrency: "unbounded"` over external input — makes the whole sum unbounded. [Streaming Ingestion Without Accidental Buffering](streaming-ingestion-without-accidental-buffering) applies the same equation to a file-ingestion pipeline.
@@ -124,13 +125,13 @@ import { Effect, Fiber, Queue } from "effect"
 
 const program = Effect.gen(function*() {
   const queue = yield* Queue.bounded<number>(1)
-  const producer = yield* Queue.offerAll(queue, [1, 2]).pipe(Effect.forkChild)
+  const producer = yield* Queue.offerAll(queue, [1, 2]).pipe(
+    Effect.forkChild({ startImmediately: true })
+  )
 
-  yield* Effect.yieldNow
   console.log(producer.pollUnsafe()) // undefined: offer of 2 is backpressured
 
   const first = yield* Queue.take(queue)
-  yield* Effect.yieldNow
   const offered = yield* Fiber.join(producer)
   const second = yield* Queue.take(queue)
 
@@ -141,7 +142,7 @@ console.log(await Effect.runPromise(program))
 // { first: 1, second: 2, unoffered: [] }
 ```
 
-`offerAll` returns values that were not accepted. For a bounded queue it waits until values can be accepted; dropping queues return rejected values instead.
+`offerAll` returns the unaccepted remainder. On an open bounded queue, the producer waits while the rest of the **already traversed** iterable is pending. It need not fit all at once. Use one bounded page per offer, not `offerAll` over a whole export.
 
 ## Define a job protocol
 
@@ -179,12 +180,12 @@ If jobs must survive a crash, replace the ingress with [PersistedQueue](../tooli
 
 ## Turn a Queue into a bounded worker pipeline
 
-`Stream.fromQueue(queue)` consumes values with backpressure. `Stream.mapEffect(work, { concurrency: n })` owns at most `n` in-flight jobs. This composition is usually simpler than writing N manual infinite loops, and Stream correctly carries queue completion, failure, and cancellation.
+`Stream.fromQueue(queue)` pulls batches with `Queue.takeAll`. It can remove 128 jobs at once, freeing all 128 slots before the first handler completes. `Stream.mapEffect(work, { concurrency: 8 })` then processes at most eight at a time. The two limits are independent. Use single-item `Queue.take` loops if workers must take only what they can start immediately.
 
 > **Example status — Contextual:** `sourceJobs` may come from pagination, a file, or another service. The queue bridges its lifetime to processing.
 
 ```ts
-import { Cause, Effect, Fiber, Queue, Stream } from "effect"
+import { Cause, Effect, Queue, Stream } from "effect"
 
 declare const sourceJobs: ReadonlyArray<RecalculateEmployee>
 declare const processJob: (
@@ -194,29 +195,29 @@ declare const processJob: (
 const runWorkers = Effect.gen(function*() {
   const queue = yield* Queue.bounded<RecalculateEmployee, Cause.Done>(128)
 
-  const producer = yield* Effect.gen(function*() {
+  const produce = Effect.gen(function*() {
     yield* Queue.offerAll(queue, sourceJobs)
     yield* Queue.end(queue)
-  }).pipe(Effect.forkChild)
+  })
 
-  yield* Stream.fromQueue(queue).pipe(
+  const consume = Stream.fromQueue(queue).pipe(
     Stream.mapEffect(processJob, { concurrency: 8 }),
     Stream.runDrain
   )
 
-  yield* Fiber.join(producer)
+  yield* Effect.all([produce, consume], { concurrency: 2, discard: true })
 })
 ```
 
-`Queue.end` stops further offers but preserves buffered values. `Stream.fromQueue` drains them and ends normally when it observes `Cause.Done`. Joining the producer surfaces its completion before `runWorkers` returns.
+`Queue.end` stops further offers but preserves buffered values. `Stream.fromQueue` drains them and ends normally when it observes `Cause.Done`. The outer concurrency of two lets the producer and consumer make progress together. The inner limit of eight applies to handlers.
 
-If `processJob` fails, `Stream.runDrain` fails and interrupts remaining in-flight work. Because the producer is a child, it is also interrupted as the parent unwinds; it cannot remain blocked forever trying to offer into an abandoned queue.
+If `processJob` fails, the stream interrupts the other handlers and `Effect.all` interrupts a producer blocked on a full queue. If the producer fails before `Queue.end`, the consumer is interrupted instead. **Early success is different:** adding `Stream.take` can leave the producer blocked because `Effect.all` still waits for both successes. In that case, explicitly shut down intake when the consumer stops.
 
 ### Give each side only its half of the queue
 
 As the pipeline grows beyond one function, **put the queue's roles in the signatures: producers accept `Queue.Enqueue`, consumers accept `Queue.Dequeue`, and only the wiring code holds the full `Queue`.** `Queue.offer` requires an `Enqueue` and `Queue.take` a `Dequeue`, so the compiler rejects a worker that re-enqueues follow-up jobs behind the scheduler's back or a producer that takes work away from the workers. A `Queue` is assignable to both roles, so the wiring passes the same value twice.
 
-The reverse direction of failure needs a decision too. A consumer blocked in `take` learns nothing from a producer fiber that failed. `Queue.into(queue)` closes that gap: it ends the queue when the producer succeeds and fails the queue with the producer's cause otherwise, so the workers' stream ends with the same typed error.
+The reverse direction of failure needs a decision too. `Queue.into(queue)` ends the queue when the producer succeeds and fails the queue with the producer's cause otherwise. It returns a boolean indicating whether it initiated closure, **not** the producer's result. Read the error from the consumer. With several producers, wrap the whole group once: otherwise the first one to finish closes intake for the rest.
 
 > **Example status — Runnable:** the job source fails after two jobs; both are processed, then the failure reaches the consumer side.
 
@@ -345,7 +346,9 @@ Queue termination APIs encode different operational policies:
 | `Queue.interrupt` | rejected | drained | interruption after drain |
 | `Queue.shutdown` | rejected | discarded immediately | interruption immediately if open; preserves an existing closing cause |
 
-`Queue.end` signals that no more work will arrive; it does not wait for buffered work to finish. Consumers drain it, and `Queue.await` waits until the queue reaches its final Done state. Use `shutdown` for emergency cancellation where abandoning buffered work is intentional.
+`end`, `fail`, and `interrupt` reject **new** offers. Already suspended offers still participate in the drain unless their producers are interrupted. `Queue.interrupt` sets a terminal cause; it does not reach into a handler and cancel a job. Neither does `Queue.shutdown`.
+
+**Drained is not processed.** If a worker takes the last job and blocks on HTTP, `Queue.await` can already have succeeded. It waits for the queue's terminal state, suppressing `Cause.Done` but propagating other failures and interruption. Join the workers or await the pipeline to know the handlers finished.
 
 Treat termination as a protocol with named roles, decided when the queue is created:
 
@@ -380,11 +383,11 @@ console.log(await Effect.runPromise(program))
 
 Official guide: [Queue](https://effect.website/docs/v4/concurrency/queue) — its shutdown and `await` sections show the same interruption from the waiting fiber's side (the guide predates `Queue.end` / `Queue.fail` and the `Cause.Done` protocol in the table above).
 
-For process shutdown, stop ingress first, end or interrupt the queue according to policy, wait for the pipeline within a deadline, then let outer Scope closure interrupt anything still running. If abandoning an in-memory job would violate the product contract, the job needed durable storage before shutdown began.
+For graceful process shutdown, stop ingress, let producers finish while consumers are still running, call `Queue.end` once, then join the workers. Bound the **whole drain** with a deadline, including producers waiting on space. On expiry, `Queue.shutdown` discards the backlog; close the workers' scope or interrupt their fibers to cancel in-flight work. If abandoning a job is unacceptable, persist it before acknowledging admission.
 
 ## Track dynamic work only when it is truly dynamic
 
-`FiberSet` owns an open-ended group of fibers and removes them as they complete. It is useful when tasks arrive from callbacks or subscriptions and cannot be represented as one `forEach` call. Closing its Scope interrupts remaining members. `awaitEmpty` waits until no tasks remain but does not report their failures; `join` reports the first non-interruption failure but does not mean “all succeeded.” Race the two when either successful completion or failure must finish the group.
+`FiberSet` owns an open-ended group of fibers and removes them as they complete. Closing its Scope interrupts remaining members. `awaitEmpty` observes emptiness, not success; stop admitting tasks first. `join` reports the first non-interruption failure by default but does not cancel siblings or succeed just because the set is empty. The race below stops at the first signal; it is not proof that all tasks succeeded. For a fixed batch whose failures must reach the caller, prefer concurrent `Effect.all`.
 
 > **Example status — Contextual:** every submitted notification is supervised by the surrounding Scope.
 
@@ -408,16 +411,16 @@ const notificationRuntime = Effect.scoped(
 
 Prefer a Queue when tasks need admission capacity or ordering. A FiberSet supervises work already admitted; it is not itself a backpressure mechanism.
 
-When dynamic tasks are keyed — at most one recalculation per employee — use `FiberMap`. By default `FiberMap.run(map, key, effect)` interrupts the fiber already registered under that key and replaces it ("latest request wins"). Pass `{ onlyIfMissing: true }` to keep the running fiber and ignore the new request instead ("first request wins"). See [FiberMap](../foundations/fibers-scopes-runtimes#fibermap).
+For one **registered** task per key use `FiberMap`. By default `FiberMap.run(map, key, effect)` requests interruption of the old fiber and replaces it without waiting for its finalizers ("latest request wins"). This is not a per-key mutex. Pass `{ onlyIfMissing: true }` to keep the running fiber and ignore the new request instead. See [FiberMap](../foundations/fibers-scopes-runtimes#fibermap).
 
 ## Runnable capstone: bounded admission and bounded execution
 
-The capstone has an independently forked producer, a two-item queue, two concurrent workers, per-job typed outcomes, and counters proving that execution never exceeds the worker limit.
+The capstone has a producer, a two-item queue, two concurrent handlers, per-job typed outcomes, and counters measuring peak concurrency. The input and collected results are deliberately small.
 
 > **Example status — Runnable:** copy it into a TypeScript file and run with Node 26+.
 
 ```ts
-import { Cause, Effect, Fiber, Queue, Ref, Result, Schema, Stream } from "effect"
+import { Cause, Effect, Queue, Ref, Result, Schema, Stream } from "effect"
 
 class Job extends Schema.Class<Job>("handbook/BoundedJob")({
   id: Schema.Int,
@@ -435,27 +438,27 @@ const runPool = (jobs: ReadonlyArray<Job>, concurrency: number) =>
     const inFlight = yield* Ref.make(0)
     const maximumInFlight = yield* Ref.make(0)
 
-    const process = Effect.fn("Job.process")(function*(job: Job) {
-      const active = yield* Ref.updateAndGet(inFlight, (n) => n + 1)
-      yield* Ref.update(maximumInFlight, (current) => Math.max(current, active))
-
-      return yield* Effect.gen(function*() {
-        yield* Effect.yieldNow
-        if (job.shouldFail) {
-          return yield* new JobError({ id: job.id, reason: "declared failure" })
-        }
-        return job.id * 10
-      }).pipe(
-        Effect.ensuring(Ref.update(inFlight, (n) => n - 1))
+    const process = Effect.fn("Job.process")((job: Job) =>
+      Effect.acquireUseRelease(
+        Ref.updateAndGet(inFlight, (n) => n + 1),
+        (active) => Effect.gen(function*() {
+          yield* Ref.update(maximumInFlight, (current) => Math.max(current, active))
+          yield* Effect.yieldNow
+          if (job.shouldFail) {
+            return yield* new JobError({ id: job.id, reason: "declared failure" })
+          }
+          return job.id * 10
+        }),
+        () => Ref.update(inFlight, (n) => n - 1)
       )
-    })
+    )
 
-    const producer = yield* Effect.gen(function*() {
+    const produce = Effect.gen(function*() {
       yield* Queue.offerAll(queue, jobs)
       yield* Queue.end(queue)
-    }).pipe(Effect.forkChild)
+    })
 
-    const outcomes = yield* Stream.fromQueue(queue).pipe(
+    const consume = Stream.fromQueue(queue).pipe(
       Stream.mapEffect(
         (job) => process(job).pipe(Effect.result),
         { concurrency }
@@ -463,7 +466,7 @@ const runPool = (jobs: ReadonlyArray<Job>, concurrency: number) =>
       Stream.runCollect
     )
 
-    yield* Fiber.join(producer)
+    const [, outcomes] = yield* Effect.all([produce, consume], { concurrency: 2 })
     return {
       outcomes,
       maximumInFlight: yield* Ref.get(maximumInFlight)
@@ -479,7 +482,7 @@ const result = await Effect.runPromise(
   ], 2)
 )
 
-console.log(result.maximumInFlight) // 2
+console.log(result.maximumInFlight) // typically 2; the bound is 2, not a guarantee of overlap
 console.log(result.outcomes.map((outcome) =>
   Result.match(outcome, {
     onFailure: (error) => `failed:${error.id}`,
@@ -489,7 +492,7 @@ console.log(result.outcomes.map((outcome) =>
 // ["ok:10", "failed:2", "ok:30", "ok:40"]
 ```
 
-`Effect.result` catches only the typed `JobError` channel. A defect or interruption still terminates the pipeline. The finalizer decrements `inFlight` on every exit, so the operational counter does not leak when processing fails or is canceled.
+`Effect.result` catches only the typed `JobError` channel. A defect or interruption still terminates the pipeline. `acquireUseRelease` protects both the increment and the installation of the decrement: interruption cannot land in the gap between counting a job and arranging cleanup.
 
 ## Test backpressure, concurrency, and cleanup
 
@@ -501,19 +504,18 @@ Do not test concurrency with wall-clock sleeps. Use a bounded queue, `Deferred`/
 import { assert, it } from "@effect/vitest"
 import { Effect, Exit, Fiber, Queue } from "effect"
 
-it.effect("backpressures a producer and cancels it on shutdown", () =>
+it.effect("backpressures a producer and returns the unaccepted suffix on shutdown", () =>
   Effect.gen(function*() {
     const queue = yield* Queue.bounded<number>(1)
     const producer = yield* Queue.offerAll(queue, [1, 2, 3]).pipe(
-      Effect.forkChild
+      Effect.forkChild({ startImmediately: true })
     )
 
-    yield* Effect.yieldNow
     assert.isUndefined(producer.pollUnsafe())
     assert.strictEqual(yield* Queue.size(queue), 1)
 
     assert.strictEqual(yield* Queue.take(queue), 1)
-    yield* Effect.yieldNow
+    assert.strictEqual(yield* Queue.peek(queue), 2)
     assert.isUndefined(producer.pollUnsafe()) // 2 buffered; 3 still blocked
 
     yield* Queue.shutdown(queue)
@@ -558,7 +560,7 @@ it.effect("an interrupted taker does not steal a later job", () =>
   }))
 ```
 
-For peak-in-flight assertions, decrement the counter in `Effect.ensuring`, as the capstone does; a counter decremented only on the success path reports a false maximum as soon as one job fails. Grow a concurrent component in stages — interruption plus finalizer, then bounded fan-out with counters, then the queue drain — so that a red test points at one idea.
+To prove overlap rather than merely observe it, hold the first two jobs on a gate. Wait for both to report that they started, assert the third has not started, then open the gate. After joining, assert that `inFlight` returned to zero. Repeat with interruption while the gate is closed to test cleanup, not just the success path.
 
 ## Operational checklist
 
@@ -576,7 +578,7 @@ For peak-in-flight assertions, decrement the counter in `Effect.ensuring`, as th
 - Let defects and interruption escape per-job recovery unless the protocol explicitly owns them.
 - Share one Semaphore around the actual constrained resource.
 - Use Ref for one atomic value and STM for multi-value atomic decisions.
-- End to drain normally; interrupt to drain then cancel; shut down only to discard immediately.
+- End for normal drain; interrupt for a terminal interruption after drain; shut down to discard. Cancel active handlers separately.
 - Stop ingress before draining during process shutdown.
 - Persist jobs before admission when losing accepted work across restart is unacceptable.
 - Track open-ended work with FiberSet only after admission has been controlled.

@@ -61,7 +61,7 @@
     {
       "id": "ai.provider-neutral-service",
       "source": "docs/deep-dives/building-a-production-ai-capability.md",
-      "sha256": "0a3b1195633233303656ac001d5a0fc98f730f953d0335231bf483ec145ec34f",
+      "sha256": "33ad008c123f75a741c8cd331cd7c97d847c5797567dc6c77962208c522d0f1c",
       "disposition": "contextual",
       "fixture": "ai"
     },
@@ -117,7 +117,7 @@
     {
       "id": "reactivity.atom-invalidation-wiring",
       "source": "docs/deep-dives/reactivity-from-atoms-to-mastery.md",
-      "sha256": "8d396b59440f8b3f1732d939a0be470737bea21e2fe20999083894353dd17232",
+      "sha256": "6c2709614e9bacfde4f37aec2482431de0154e104b2d8c90d7a7f1d9ccb10799",
       "disposition": "contextual",
       "fixture": "reactivity-core"
     },
@@ -138,7 +138,7 @@
     {
       "id": "reactivity.react-suspense-mutations",
       "source": "docs/deep-dives/reactivity-from-atoms-to-mastery.md",
-      "sha256": "41720292515b06b43105a998af564331c73b47e9811614a15feabccd4cb9b989",
+      "sha256": "f6ac82c3d1631cab1199c34b19fd9c4e035f796a7024e8f2e76ab37f8d6b8ead",
       "disposition": "contextual",
       "fixture": "reactivity-core"
     },
@@ -159,14 +159,14 @@
     {
       "id": "reactivity.todo-app-ui",
       "source": "docs/deep-dives/reactivity-from-atoms-to-mastery.md",
-      "sha256": "8464bdfa0b323c38f74295cadf3a45979f8a2da114917d74de91f5997f7fbec8",
+      "sha256": "cff1f25679504118173517f6419a881648f491d1839c358e5ff2533a664f25aa",
       "disposition": "contextual",
       "fixture": "reactivity-app"
     },
     {
       "id": "reactivity.registry-testing",
       "source": "docs/deep-dives/reactivity-from-atoms-to-mastery.md",
-      "sha256": "3f5257ddca37cd1ee97f136be31773c26f3b8a8607df1e6373b0fcdc811bc654",
+      "sha256": "7954780854e4df05e5cbc5e7d2a4d5ab7cb6950a1edecde02358c328b66a08c0",
       "disposition": "contextual",
       "fixture": "reactivity-app"
     },
@@ -201,7 +201,7 @@
     {
       "id": "streaming.batched-ingestion",
       "source": "docs/deep-dives/streaming-ingestion-without-accidental-buffering.md",
-      "sha256": "796704c099ff86b52077d9dcb269d6a7779c8e8a908ca5e2daf6f2c57905d9a0",
+      "sha256": "a2892181560ae5405ff98cc1636d12f1e590d5ccc7dd7947d75e99e287d1fa36",
       "disposition": "contextual",
       "fixture": "streaming"
     },
@@ -215,7 +215,7 @@
     {
       "id": "streaming.http-source",
       "source": "docs/deep-dives/streaming-ingestion-without-accidental-buffering.md",
-      "sha256": "5616e7a7a687680b6c777eefbbeb10b386c168a2d1a0c5131a5fb7d5d879c435",
+      "sha256": "553ada8b21802696d0a3219419d62d2445ceb38407b10b3083e1c583c7c8ceb5",
       "disposition": "contextual",
       "fixture": "streaming"
     },
@@ -229,7 +229,7 @@
     {
       "id": "worker.bounded-queue-pipeline",
       "source": "docs/deep-dives/structured-concurrency-through-a-bounded-worker.md",
-      "sha256": "8a55f91b5786d864b21d05982409f7d40ae4dcb1f6e99563cb926069cdfa69dc",
+      "sha256": "1f23832b76fca3554bb622faf777d1a835319de4cbbb2549fd34be3557cfb12c",
       "disposition": "contextual",
       "fixture": "worker"
     },
@@ -285,7 +285,7 @@
     {
       "id": "effect.catch-tags-result",
       "source": "docs/foundations/core-runtime-execution.md",
-      "sha256": "0654b1084e96f06517050bf9659f90d2c62d73dc613eea9b56e1782e20de47fc",
+      "sha256": "7063f40ab22858096cdeeb7464da77ccecc8f6d3dd7757378459a4a64d94dd01",
       "disposition": "contextual",
       "fixture": "base"
     },
@@ -299,30 +299,23 @@
     {
       "id": "layer-map.department-service",
       "source": "docs/foundations/services-context-layers.md",
-      "sha256": "9810497f47facbaa3982b69d6efdf7105d7961555b713541a5377674d2de4b0b",
+      "sha256": "b65662f9f4684a421f68765fe95ee9575597463db93210abb175bd3560fd328d",
       "disposition": "contextual",
       "fixture": "base"
     },
     {
       "id": "resource.auto-refresh",
       "source": "docs/foundations/services-context-layers.md",
-      "sha256": "6e9ab3198bab418f412f7d1674646d42c5ae9bb12698acb814b790f88ee9071f",
+      "sha256": "9b397fc6096d686af021bc1db6473b7ce0507cbde907a807899930e6a5e652ba",
       "disposition": "contextual",
       "fixture": "base"
     },
     {
       "id": "effect.type-signature",
       "source": "docs/index.md",
-      "sha256": "05450a81a2be20b7064c8e68da7ef2696b77f970aa3fe400c0d93134d83c6f3e",
-      "disposition": "contextual",
-      "fixture": "base"
-    },
-    {
-      "id": "context.service-layer",
-      "source": "docs/index.md",
-      "sha256": "a261fd674784b85f545d36f8e01e6c29de8528c2f643f24d7631e8879671c63f",
-      "disposition": "contextual",
-      "fixture": "base"
+      "sha256": "63ebd16dda94682e737d9cb5e48a1309b4d14a5ffbcd969f76b3899a16580cf8",
+      "disposition": "run",
+      "runtime": "employee-level"
     },
     {
       "id": "httpapi.endpoint-contract",
@@ -474,14 +467,14 @@
     {
       "id": "observability.merit-tracing",
       "source": "docs/operations/observability.md",
-      "sha256": "da59fce3e9d86ed5c20232d72cd24a4d4c97c4b5f702a88b724bea2ae763afe4",
+      "sha256": "8decaef727dec7b8aba291a51c5a15554be6f2bdba7125d941c46e022c135c66",
       "disposition": "contextual",
       "fixture": "base"
     },
     {
       "id": "observability.runtime-metrics",
       "source": "docs/operations/observability.md",
-      "sha256": "4440cae255591344918de061be6cd047a0bd0d5cfcd23607ac791a78e90a2f70",
+      "sha256": "0ef06ce263bb05d064deb6a330b42156c3b3a99c6962b10a1e1415b9839d089d",
       "disposition": "contextual",
       "fixture": "base"
     },
@@ -565,7 +558,7 @@
     {
       "id": "troubleshooting.effect-not-run",
       "source": "docs/troubleshooting/troubleshooting-and-anti-patterns.md",
-      "sha256": "24e33c904d6ad50b45860ed5a17d5d2904210b18c0eb86af7bfa0d8e66df499d",
+      "sha256": "a4204894ccd60a7db9e1f82069270f9a7cdaf427e9f26cd61ce05644f2687998",
       "disposition": "contextual",
       "fixture": "troubleshooting"
     },
@@ -579,7 +572,7 @@
     {
       "id": "troubleshooting.failure-vs-defect",
       "source": "docs/troubleshooting/troubleshooting-and-anti-patterns.md",
-      "sha256": "4ca96c9bbf6a3a6d3a8213a19e4a0e3de806d9086152572f6909fe951893741f",
+      "sha256": "befaccc310dde2b8ab48a2969edf868ee6658f82fe1c9597927dd3002fd88688",
       "disposition": "contextual",
       "fixture": "troubleshooting"
     },
@@ -656,7 +649,7 @@
     {
       "id": "resource-safe-bounded-worker",
       "source": "docs/recipes/resource-safe-bounded-worker.md",
-      "sha256": "50029f9f9f651519242d0de6aa91b4ecea72bac543d48435f840835209e56d85",
+      "sha256": "7572b48579d40a47c5751c0df99771aaf6ac4017002dbb5d3789547d42d8819c",
       "disposition": "run",
       "runtime": "resource-safe-bounded-worker"
     },
@@ -703,6 +696,27 @@
       "runtime": "managed-runtime-integration"
     },
     {
+      "id": "ui-shared-preference",
+      "source": "docs/deep-dives/effect-ui-shared-state-and-remote-data.md",
+      "sha256": "033462e2adcbed968aa99926a13fe2f8ed00a9c4284cff81306ba86d5208b1c6",
+      "disposition": "run",
+      "runtime": "ui-shared-preference"
+    },
+    {
+      "id": "ui-rpc-account-cache",
+      "source": "docs/deep-dives/effect-ui-shared-state-and-remote-data.md",
+      "sha256": "877fb5e99bd8f872ad84d940fc442df9b1b2317c5a1288e32724a26ee9f16605",
+      "disposition": "run",
+      "runtime": "ui-rpc-account-cache"
+    },
+    {
+      "id": "ui-ticket-conflict",
+      "source": "docs/deep-dives/effect-ui-shared-state-and-remote-data.md",
+      "sha256": "47214e910aeff7492013985457bf970c6744139036686663cf56f0289926b815",
+      "disposition": "run",
+      "runtime": "ui-ticket-conflict"
+    },
+    {
       "id": "tooling.doctest.run",
       "source": "docs/tooling/testing-dev-tooling.md",
       "sha256": "85377ef5c8f4053ed861848e702d1b58e06a5a17b631d670b61df6a8cd41d7eb",
@@ -711,6 +725,22 @@
     }
   ],
   "runtimes": {
+    "employee-level": {
+      "mode": "complete",
+      "expect": ["L4", "unknown"]
+    },
+    "ui-shared-preference": {
+      "mode": "complete",
+      "expect": ["one click changed both readers"]
+    },
+    "ui-rpc-account-cache": {
+      "mode": "complete",
+      "expect": ["North:42 → South:42"]
+    },
+    "ui-ticket-conflict": {
+      "mode": "complete",
+      "expect": ["conflict at r8 → saved r9 despite read failure → confirmed r10"]
+    },
     "service-live-test-layers": {
       "mode": "complete",
       "expect": ["Hello, Ada!", "[test] Ada"]

@@ -9,7 +9,7 @@ const pageDescriptions = {
   "concurrency/concurrency-coordination.md": "Structured concurrency and coordination with fibers, queues, deferred values, semaphores, latches, and pools.",
   "concurrency/software-transactional-memory.md": "Composable atomic state and coordination with STM, transactional references, queues, maps, sets, and locks.",
   "concurrency/state-mutable-references.md": "Mutable and synchronized state using Ref, SynchronizedRef, SubscriptionRef, PubSub, and related primitives.",
-  "concurrency/streaming-channels.md": "Streams, sinks, channels, codecs, configuration parsers (TOML, YAML, INI, JSON5, JSONC), multipart parsing, and incremental data processing.",
+  "concurrency/streaming-channels.md": "Pulling chunks through streams, sinks and channels, bounding buffers, framing records, reading archives, and parsing configuration files.",
   "concurrency/scheduling-time.md": "Schedules, retries, repetition, Duration, DateTime, Clock, Cron, and time-zone-aware execution.",
   "data/data-structures.md": "Effect's immutable collections, equality, hashing, ordering, numeric types, and data-oriented utilities.",
   "data/functional-toolkit.md": "Functional composition with Function, Match, Predicate, Equivalence, Order, Optic, Brand, exact numbers such as BigDecimal and Rational, and utilities.",
@@ -55,6 +55,7 @@ const pageDescriptions = {
   "recipes/request-cancellation-through-a-host.md": "Forwarding a host's cancellation through ManagedRuntime and into a Promise adapter so abandoned requests stop their work.",
   "recipes/transactional-write-with-outbox.md": "An atomic SQL write with a transactional outbox, commit-before-deliver ordering, and honest at-least-once delivery.",
   "deep-dives/index.md": "Long-form Effect 4 guides that connect individual APIs into complete application patterns.",
+  "deep-dives/effect-ui-shared-state-and-remote-data.md": "Build and test a ticket editor with a shared provider, service-backed queries, revision-checked saves, and an account-scoped cache.",
   "deep-dives/reactivity-from-atoms-to-mastery.md": "A source-grounded journey from Atom fundamentals through invalidation, hydration, React, and a complete feature.",
   "deep-dives/testing-an-effect-application.md": "A testing strategy for typed failures, services, resources, time, concurrency, and integration boundaries.",
   "deep-dives/streaming-ingestion-without-accidental-buffering.md": "End-to-end streaming ingestion with bounded memory, backpressure, batching, resource safety, and failure handling.",
@@ -70,6 +71,8 @@ const pageDescriptions = {
 }
 
 const pageRelated = Object.freeze({
+  "systems/ui.md": ["deep-dives/effect-ui-shared-state-and-remote-data.md", "systems/reactivity-atom.md", "interfaces/rpc.md", "interfaces/http-api.md"],
+  "deep-dives/effect-ui-shared-state-and-remote-data.md": ["systems/ui.md", "foundations/services-context-layers.md", "interfaces/rpc.md", "deep-dives/reactivity-from-atoms-to-mastery.md"],
   "deep-dives/exposing-an-effect-application-over-mcp.md": ["systems/mcp.md", "systems/ai-language-models.md", "interfaces/http-server.md", "interfaces/rpc.md", "deep-dives/building-a-production-ai-capability.md"],
   "deep-dives/index.md": ["reference/choosing-effect-primitives.md", "reference/cheat-sheet-index.md"],
   "deep-dives/reactivity-from-atoms-to-mastery.md": ["systems/reactivity-atom.md", "data/schema.md", "interfaces/http-api.md", "tooling/testing-dev-tooling.md"],
@@ -104,7 +107,7 @@ export const handbookRelease = Object.freeze({
   tag: "effect@4.2.1",
   commit: "97bb35b0d030a3423dd7ddb3517adfe7a1e4592b",
   publishedAt: "2026-12-06T19:50:15.679Z",
-  auditedAt: "2026-12-07"
+  auditedAt: "2026-12-12"
 })
 
 function upstreamUrl(kind: "blob" | "tree", pathname: string): string {
@@ -261,6 +264,7 @@ export const deepDiveGroups = [
     text: "Deep Dives",
     items: [
       page("Deep Dives", "deep-dives/index.md"),
+      page("Effect UI: Shared State and Remote Data", "deep-dives/effect-ui-shared-state-and-remote-data.md"),
       page("Reactivity — From Atoms to Mastery", "deep-dives/reactivity-from-atoms-to-mastery.md"),
       page("Adopting Effect in an Existing TypeScript Codebase", "deep-dives/adopting-effect-in-an-existing-codebase.md"),
       page("Anatomy of a Real Effect Application", "deep-dives/anatomy-of-a-real-effect-application.md"),
@@ -282,6 +286,7 @@ export const siteGroups = [...handbookGroups, ...deepDiveGroups]
 export const sitePages = siteGroups.flatMap((group) => group.items)
 
 export const deepDiveAgentSummaries = Object.freeze({
+  "deep-dives/effect-ui-shared-state-and-remote-data.md": "Architecture: host shared UI preferences with Component.provide; keep the draft and its starting revision in the editor Model, remote results in Query, and the session in a Layer. A Command submits the starting revision. A successful save and a successful refetch are separate facts. Replace both session and query cache when the account changes.",
   "deep-dives/exposing-an-effect-application-over-mcp.md": "Architecture: McpServer is an external boundary over an existing Toolkit, not the agent loop; one server declares its protocol eras and serves stateless and session clients alike; the catalog is shaped with annotations, Tool.Strict, and EnabledWhen; HttpRouter middleware makes the server an OAuth resource server that derives tenant and scopes from token claims; human approval uses elicit on session eras and an HMAC-sealed InputRequired round trip on the stateless era; retried calls are idempotent; the server is tested in-process through HttpRouter.toWebHandler.",
   "deep-dives/adopting-effect-in-an-existing-codebase.md": "Architecture: audit each function for hidden failure, dependency, lifetime, and cancellation behavior; pin current behavior with characterization tests; migrate leaf-first behind an unchanged external contract; keep exactly one seam where Promise meets Effect; make adapters cancellable before adding retry or timeout policy; take early test wins with provideService.",
   "deep-dives/owning-lifetimes-startup-readiness-and-shutdown.md": "Architecture: every resource and fiber has one named owner scope; startup is a transaction that either completes or releases what it acquired; readiness and draining are explicit states separate from liveness; one shutdown operation closes intake, drains, then releases in reverse order; callback bridges into host frameworks carry cancellation and never outlive their owner.",

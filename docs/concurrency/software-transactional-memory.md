@@ -1,14 +1,14 @@
 # Software Transactional Memory
 
-> **Note:** Every transactional operation runs inside a boundary created by `Effect.tx`. There is no `Effect.atomic` and no `Effect.transaction` — just `Effect.tx(effect)`. The *outermost* `Effect.tx` opens the journal and commits (or rolls back) the whole thing; nested `Effect.tx` calls transparently join the parent transaction instead of starting a new one. To make a transaction block until some condition holds — say, until enough merit budget is free — call `Effect.txRetry`.
+Use `Effect.tx` when “subtract from the budget” and “credit the employee” must either both happen or neither happen. The **outermost** `Effect.tx` commits or rolls back the whole operation. Nested calls join it; they do not start independent transactions. To wait for enough budget rather than reject the request, read the balance and use `Effect.txRetry`.
 
 ## The mental model
 
 A transaction is an **optimistic**, **composable**, **all-or-nothing** block of reads and writes over transactional cells (`TxRef` and the collections built on it).
 
-- **Journaled, not in-place.** Reads and writes go to a per-transaction journal recording version + value of every `TxRef` touched. Other fibers never see uncommitted writes.
-- **Optimistic commit.** At commit time the runtime checks every journaled ref's `version` against the live ref. If nothing changed, it commits atomically (bumps versions, wakes waiters). If a ref changed underneath, the transaction is discarded and re-run from scratch.
-- **Retry = block until change.** `Effect.txRetry` suspends the transaction; it wakes only when one of the refs it read is committed by another fiber, then retries. Zero busy-waiting.
+- **Journaled, not in-place.** The journal records a version and value for each `TxRef` touched. Other transactions cannot see staged writes. Store immutable values: a journal cannot undo mutation of an object shared with another reader.
+- **Optimistic commit.** The runtime checks all recorded versions before committing. A conflict reruns the body from scratch. A successful write increments the version only when the value differs by `Object.is`, but even writing the same value wakes waiters. Reads alone do not wake them.
+- **Retry waits for a write, not for a true predicate.** `Effect.txRetry` abandons this attempt and waits on its journaled refs, or reruns immediately if their versions are already stale. Recheck the condition on every attempt. With no refs in the journal, there is nothing to wake the transaction.
 - **Optimistic state does not acquire locks.** Transactions over `TxRef` and its collections resolve conflicts by retrying instead of waiting while holding a lock. Effect also exposes the explicit `TxReentrantLock`; once you coordinate several such locks, ordinary lock-ordering discipline still matters and deadlock is possible.
 - **Failure discards the journal.** A typed failure, defect, or interruption that escapes the outermost `Effect.tx` abandons *every* journaled write, so "credit the allocation, then discover the pool is short" leaves both cells exactly as they were — there is no torn state to repair and no compensating write to remember.
 - **There are no savepoints.** A failure that is caught *inside* the transaction keeps the writes made before it, including writes made by a nested `Effect.tx` (which only joined the parent). Let the failure escape the outermost boundary when you want the rollback.
@@ -49,7 +49,7 @@ const program = Effect.gen(function*() {
 })
 ```
 
-`if (remaining < amount) return yield* Effect.txRetry` is the entire condition-variable mechanism — if the pool is exhausted the fiber parks and wakes when any fiber commits a change to that ref, then re-checks. Two concurrent transactions conflict: the optimistic engine retries the loser; the pool never goes negative.
+Suppose two callers both read 10,000 and try to spend 8,000. The first commits. The second cannot commit against the stale balance; it retries, sees 2,000, and waits. If nobody will replenish the pool, **fail instead of retrying**. Validate amounts as positive whole dollars before entering the transaction.
 
 > **Tip:** Most `Tx*` operations are *self-transactional*: a lone `yield* TxQueue.offer(q, rec)` runs in its own implicit one-shot transaction. Group several under one `Effect.tx` to commit them together. Constructors like `TxRef.make` return an `Effect` (use `yield*`); the `makeUnsafe` variants build synchronously outside an Effect.
 
@@ -117,7 +117,7 @@ Attempt metadata is diagnostic information, not an idempotency or durability gua
 
 The atom of STM: a single mutable cell whose reads and writes participate in a transaction. Every other `Tx*` structure is one or more `TxRef`s under the hood.
 
-**Mental model.** `Ref`, but transaction-aware. `TxRef.update` inside `Effect.tx` is atomic across *all* refs in the block, with automatic conflict retry. Reading a `TxRef` records it in the journal, enabling `txRetry` to wake the fiber when that value changes.
+**Mental model.** `Ref`, but transaction-aware. `TxRef.update` inside `Effect.tx` commits atomically with the other transactional writes in the block, with automatic conflict retry. Reading a `TxRef` records it in the journal so a subsequent committed write can wake a fiber waiting in `txRetry`, even if the value stays the same.
 
 ```ts
 import { Effect, TxRef } from "effect"
@@ -146,7 +146,7 @@ The API is deliberately small — `make`, `makeUnsafe`, `get`, `set`, `update`, 
 
 A transactional growable sequence — a `Chunk` wrapped in a `TxRef` — with `append`, `prepend`, `take`, `drop`, `slice`, `map`, `filter`, `isEmpty`/`isNonEmpty`, all transactional. `TxChunk.isTxChunk` narrows an unknown value.
 
-**Mental model.** Transactional analog of `Chunk`/array. Storage layer beneath `TxQueue`; use directly when you want ordered, indexable transactional state without queue semantics.
+**Mental model.** `TxChunk` stores the items of a `TxQueue`, but its operations have different meanings. `TxChunk.take(buffer, 3)` **keeps** the first three elements, discards the rest and returns `void`. It never waits for three elements. `get` reads the current immutable `Chunk`; `map`, `slice`, and `filter` replace it.
 
 ```ts
 import { Effect, TxChunk } from "effect"
@@ -173,7 +173,7 @@ const program = Effect.gen(function*() {
 
 Transactional key/value map: `HashMap` behind a `TxRef`, with `get`, `set`, `remove`, `modify`, `modifyAt`, plus `map`, `filter`, `reduce`, `findFirst`, `union`.
 
-**Mental model.** Transactional analog of `HashMap`. Use for shared in-memory indexes where multiple keys may need to update together atomically.
+**Mental model.** One `TxRef` backs the whole map, so even writes to different keys can conflict. `snapshot` reads the immutable `HashMap`. `modify` returns the **previous** value as an `Option` and skips absent keys; `modifyAt` receives an `Option` and can insert or remove. The transfer below assumes both keys exist and the source has enough funds. For dynamic accounts check both inside the transaction and fail on a missing account, or only one side could change.
 
 ```ts
 import { Effect, Option, TxHashMap } from "effect"
@@ -205,7 +205,7 @@ const program = Effect.gen(function*() {
 
 Transactional set of unique values with `add`, `remove`, `has`, `isEmpty`/`isNonEmpty`, and set algebra: `union`, `intersection`, `difference`, `isSubset`.
 
-**Mental model.** Transactional analog of `HashSet`. Use for shared membership state that is concurrently mutated.
+**Mental model.** `add`, `remove`, and `clear` update the existing set. `union`, `intersection`, and `difference` return new transactional sets without changing either input. Use `toHashSet` for an immutable snapshot.
 
 ```ts
 import { Effect, TxHashSet } from "effect"
@@ -227,14 +227,26 @@ const program = Effect.gen(function*() {
 
 `effect/TxQueue` — stable
 
-Transactional FIFO queue with `bounded`, `unbounded`, `dropping`, and `sliding` strategies. Interface-segregated into `TxEnqueue` (write-only) and `TxDequeue` (read-only). `isEmpty`/`isNonEmpty` check depth without blocking.
+Transactional FIFO queue with `bounded`, `unbounded`, `dropping`, and `sliding` strategies. Give producers `TxEnqueue` and consumers `TxDequeue`. The namespace is stable, but the queue handles and operations below are individually tagged **unstable**.
 
-**Mental model.** Transactional analog of `Queue`. `TxQueue.take` on an empty queue internally calls `Effect.txRetry`, blocking (by suspend-and-wake, not spin) until an item arrives. `offer` on a full bounded queue similarly blocks. Operations compose transactionally — debit the budget pool and enqueue atomically.
+**A blocked operation retries the entire transaction.** `take` retries on an empty open queue and a bounded `offer` retries when full. Use positive capacity: unlike `Queue.bounded(0)`, `TxQueue.bounded(0)` provides no rendezvous. `dropping` rejects a new item with `false`, `sliding` evicts the oldest and returns `true`. Every strategy rejects offers once closing starts. A rejection is a successful Effect: check the boolean and fail the transaction if a related debit must roll back.
 
-Batch takes have their own waiting rule: on an open queue, `takeN(queue, n)` waits until `min(n, capacity)` items are available and removes exactly that many, while `takeBetween(queue, min, max)` waits only for `min`. A closing queue can return a short final batch. Counts are normalised — a fractional count is floored, and on an open queue `NaN` or a non-positive count returns `[]` without removing anything. For non-transactional queues see [Queue](./concurrency-coordination#queue).
+**Batch size can prevent progress.** Unlike [Queue](./concurrency-coordination#queue), `TxQueue.offerAll` is one transaction. A batch of five can never fit a bounded queue of four: consumers cannot see a partial batch to make space. Offer individually as below or split into batches that fit, each in a **separate** transaction. `offerAll` returns rejected values, not a count.
+
+On an open queue `takeN(q, n)` waits for `min(n, capacity)` items and removes that many. `takeBetween(q, min, max)` does **not** cap its minimum: keep `1 <= min <= capacity` and `min <= max`. Closing can produce a short final batch. Counts are floored; `NaN` or a non-positive count gives `[]` on an open queue.
+
+| Closing an open `TxQueue` | Buffered items | What a subsequent `take` observes after the buffer empties |
+| --- | --- | --- |
+| `TxQueue.end(q)` | Drain | `Cause.Done` |
+| `TxQueue.fail(q, error)` | **Discard**, unlike `Queue.fail` | Typed failure |
+| `TxQueue.failCause(q, Cause.fail(error))` | Drain | Typed failure |
+| `TxQueue.interrupt(q)` | Drain | Interruption |
+| `TxQueue.shutdown(q)` | Discard | Interruption |
+
+`TxQueue.awaitCompletion` waits for the `Done` state and succeeds regardless of the terminal cause. `shutdown` during closing discards the remaining buffer but keeps the original cause. A blocked offer reruns on closure and sees rejection; unlike a pending `Queue.offer`, it has not reserved a place in the drain. For an empty open queue, `poll` returns `None`, `clear` returns `[]`, and `takeAll` waits for a nonempty batch.
 
 ```ts
-import { Effect, Fiber, TxQueue } from "effect"
+import { Effect, TxQueue } from "effect"
 
 const program = Effect.gen(function*() {
   // A bounded approval queue: HRBPs can only review so many at once.
@@ -261,9 +273,9 @@ const program = Effect.gen(function*() {
 
 `effect/TxPubSub` — stable
 
-Transactional publish/subscribe hub. Publishers call `publish`; each subscriber gets a scoped `TxQueue` receiving messages sent after subscription. Strategies: `bounded`, `unbounded`, `dropping`, `sliding`. Subscriptions are scope-bound — leaving the scope cleans up the subscriber queue. `size`, `isEmpty`/`isNonEmpty`, and `isFull` read the publish buffer without blocking.
+Transactional publish/subscribe hub. `subscribe` gives each subscriber a scoped `TxQueue` receiving subsequent messages; scope exit cleans it up. The queue-facing APIs `subscribe`, `acquireSubscriber`, and `releaseSubscriber` are tagged **unstable**. Prefer `subscribe` over manual acquisition and release.
 
-**Mental model.** Transactional analog of `PubSub`. Fan-out broadcast where the publish step can be part of a larger transaction.
+**Each subscriber has its own queue.** `size` reports the largest backlog, not the sum. A full bounded subscriber delays the entire publish transaction. With `dropping`, a full subscriber can miss a message **while others receive it**: `publish` returns `false` if any queue rejected it, so blindly retrying can duplicate delivery. With no subscribers an open hub returns `true` and retains nothing. `shutdown` shuts down existing subscriber queues and rejects further publishes.
 
 ```ts
 import { Effect, TxPubSub, TxQueue } from "effect"
@@ -278,7 +290,7 @@ const program = Effect.gen(function*() {
 
     yield* TxPubSub.publish(decisions, "raise-approved:E-1042")
 
-    // Each subscriber receives its own copy.
+    // Both subscribers receive the message; no deep copy is made.
     console.log(yield* TxQueue.take(payroll)) // "raise-approved:E-1042"
     console.log(yield* TxQueue.take(ledger))  // "raise-approved:E-1042"
   }))
@@ -293,7 +305,7 @@ const program = Effect.gen(function*() {
 
 Counting semaphore whose permit acquisition is transactional. `acquire`/`acquireN` block (retry) until enough permits are free; `tryAcquire` never blocks; `withPermit`/`withPermits` bracket an effect with auto-release.
 
-**Mental model.** Transactional analog of `Semaphore`. Use scoped helpers — they acquire before the effect and release on success, failure, *or* interruption, so permits are never leaked. The wait for a permit is itself interruptible: a fiber interrupted while blocked on `acquire` leaves no partially-acquired permits behind.
+**Commit acquisition before external work.** Use `withPermit` or `withPermits` outside an enclosing transaction to bracket an Effect; waiting is normally interruptible and release runs on every exit. `withPermitScoped` holds one permit until the scope closes. Wrapping the entire HTTP call in `Effect.tx` would leave the acquisition uncommitted during the call and risk repeating the request on conflict.
 
 ```ts
 import { Console, Effect, TxSemaphore } from "effect"
@@ -328,7 +340,7 @@ const program = Effect.gen(function*() {
 
 Transactional reader-writer lock that is *reentrant*: the same fiber can re-acquire a lock it already holds. Multiple readers may share the read lock; a writer gets exclusive access. Helpers: `withReadLock`, `withWriteLock`, `withLock`, plus scoped `readLock`/`writeLock`.
 
-**Mental model.** Transactional analog of a classic RW-lock. Use when optimistic retry is not the right shape — e.g., read-mostly state that many fibers read but only one rewrites, with reentrancy to prevent self-deadlock in nested calls. Waiting for a read or write lock is interruptible, so a fiber interrupted before it acquires the lock leaves no partial hold.
+**Mental model.** Reentrancy belongs to the fiber, not its children. `withLock` is an alias for `withWriteLock`. A sole reader can acquire the write lock, but two readers trying to upgrade while holding their reads can wait forever for each other. Take the write lock up front if you may need it. Waiting for a lock is normally interruptible.
 
 ```ts
 import { Effect, TxReentrantLock } from "effect"
@@ -354,7 +366,7 @@ const program = Effect.gen(function*() {
 
 Write-once transactional cell for a value produced later. `await` retries until completed; `succeed`/`fail`/`done` complete it exactly once (returning `true` on first completion, `false` thereafter); `poll` inspects without blocking.
 
-**Mental model.** Transactional analog of `Deferred` — a one-shot promise that participates in transactions. `await` is built on `Effect.txRetry`: if the cell is empty the transaction parks and wakes when filled.
+**Mental model.** `poll` returns `Option<Result<A, E>>`. `await` retries while empty, returns the completed value or fails with the stored error. A completion staged in a larger transaction becomes visible to other transactions only at commit; a rollback leaves the cell available for another attempt.
 
 ```ts
 import { Effect, Fiber, TxDeferred } from "effect"
@@ -381,7 +393,7 @@ const program = Effect.gen(function*() {
 
 Transactional priority queue ordered by an `Order`. `take` returns the smallest element by that order. Constructors (`empty`, `make`, `fromIterable`) take the `Order` up front. `offer`/`offerAll` insert in priority order (`offerAll` merges the batch in rather than re-sorting the whole queue). Also `peek`, `takeUpTo`, `removeIf`, `retainIf`, `isEmpty`/`isNonEmpty`.
 
-**Mental model.** Transactional analog of a priority queue/heap. Use for scheduling where the next item to process is the highest-priority one and atomic offer/take across coordinated state is required. `offerAll` (and `TxHashMap.fromIterable`/`setMany`/`removeMany`, `TxHashSet.fromIterable`) preserve one-shot iterables across transaction retries, so passing a generator or iterator is safe even when the transaction is retried.
+**Ties keep insertion order.** Existing items precede equally ranked incoming items; ties in an incoming batch keep their input order. `peek` and `take` retry on empty; `peekOption` and `takeOption` do not. Build `offerAll` outside a retrying body when passing a one-shot iterator: the operation captures its input once, but constructing it again on the next attempt would consume an already exhausted iterator. The same applies to `TxHashMap.fromIterable`/`setMany`/`removeMany` and `TxHashSet.fromIterable`.
 
 ```ts
 import { Effect, Order, TxPriorityQueue } from "effect"
@@ -401,30 +413,32 @@ const program = Effect.gen(function*() {
 
 `effect/TxSubscriptionRef` — stable
 
-Transactional `TxRef` that also publishes its changes. Holds a current value (`get`/`set`/`update`/`modify`) and exposes committed updates as a `Stream` via `changesStream` (or a transactional queue via `changes`), always starting with the current value.
+Transactional `TxRef` that also publishes its changes. Use `changesStream` for a stable `Stream` of snapshots, or `changes` (unstable) for a scoped transactional queue. Both start with the current value.
 
-**Mental model.** Transactional analog of `SubscriptionRef` — observable shared state. Only *committed* values are broadcast; subscribers never see mid-transaction values.
+**Publication is transactional, not coalesced.** The scoped subscription and initial snapshot are registered atomically. If a transaction sets `"approvals"` then `"frozen"`, existing subscribers receive **both** values in order after commit, even though `get` now reads `"frozen"`. Rollback publishes neither. Each subscriber queue is unbounded; for one notification per transaction, compute the final state first and write once.
 
 ```ts
-import { Effect, Stream, TxSubscriptionRef } from "effect"
+import { Effect, TxQueue, TxSubscriptionRef } from "effect"
 
-const program = Effect.gen(function*() {
-  // The merit cycle's lifecycle status, observable by dashboards.
+const program = Effect.scoped(Effect.gen(function*() {
   const status = yield* TxSubscriptionRef.make("planning")
+  const events = yield* TxSubscriptionRef.changes(status)
 
-  // Consume committed changes as a Stream (starts with current value).
-  const seen = yield* Stream.runCollect(
-    TxSubscriptionRef.changesStream(status).pipe(Stream.take(1))
-  )
-  console.log(seen) // ["planning"]
+  yield* Effect.tx(Effect.gen(function*() {
+    yield* TxSubscriptionRef.set(status, "approvals")
+    yield* TxSubscriptionRef.set(status, "frozen")
+  }))
 
-  yield* TxSubscriptionRef.set(status, "approvals")
-})
+  console.log(yield* TxQueue.takeAll(events)) // ["planning", "approvals", "frozen"]
+  console.log(yield* TxSubscriptionRef.get(status)) // "frozen"
+}))
 ```
 
-**Reach for it when** you have transactional shared state that other fibers must observe reactively, and they should only ever see consistent, committed snapshots.
+**Reach for it when** observers should receive writes only from transactions that commit.
 
 ### Putting it together: a bounded approval pipeline with a freeze signal
+
+The managers close **intake**. The reviewer signals **processing complete** only after draining and totaling the amounts. `Effect.all` already waits for the reviewer here; the deferred is useful when other fibers also need a freeze signal. If review can fail, propagate that failure to those waiters too.
 
 ```ts
 import { Cause, Console, Effect, Option, TxDeferred, TxQueue } from "effect"

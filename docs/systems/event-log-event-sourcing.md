@@ -1,8 +1,8 @@
 # EventLog & Event Sourcing
 
-Event sourcing stores immutable facts (decisions that happened) in an append-only log and derives current state by replaying them. The `effect/eventlog` modules provide schema-typed events, a durable journal, handlers that fold events into projections, and a sync protocol (optionally end-to-end encrypted) for multi-device convergence.
+Can you delete the salary table and rebuild it from recorded decisions? In event sourcing, the decisions are **facts** and the table is a **projection**. A useful test is to rebuild from an empty table and compare it with the live one, including decisions received out of order.
 
-> **Note:** **Event** + **EventGroup** define the contract: schema-typed events grouped together. **EventLog** is the runtime you write through — runs the matching handler, then commits to the journal. **EventJournal** (and **SqlEventJournal**) is the storage layer. **EventLogRemote** connects a local log to a server; **EventLogServer** (with **Encrypted**/**Unencrypted** variants, backed by **SqlEventLogServer***) is that server; **EventLogEncryption** provides end-to-end encryption; **EventLogSessionAuth** handles identity; **EventLogMessage** is the wire protocol.
+Define the facts with `Event` and `EventGroup`, register projection handlers with `EventLog`, and choose an `EventJournal` whose durability matches the cost of losing history. Replication through `EventLogRemote` and `EventLogServer` is optional. It adds another question: if two devices edit the same salary offline, what rule resolves the conflict?
 
 ## Event
 
@@ -10,7 +10,7 @@ Event sourcing stores immutable facts (decisions that happened) in an append-onl
 
 `Event.make({ tag, primaryKey, payload, success, error })` defines one kind of fact. `tag` is the stable identifier; `primaryKey` extracts the aggregate/entity id from the decoded payload; `payload`, `success`, and `error` are Schemas. The payload Schema drives the `SchemaBinary` encoding (`event.payloadSchemaBinary`) used for journal entries and replication, so the payload schema is a persisted wire contract: evolve it compatibly.
 
-An `Event` is the durable contract shared by writers, handlers, the journal, and remote replicas. `primaryKey` groups related events for projection and compaction. Events are typically created via `EventGroup.empty.add(...)` rather than `make` directly.
+**Three ids, three jobs.** The tag selects the handler. `primaryKey` groups entries of that event for conflict resolution; it is **not** an idempotency key. The journal assigns each write its own entry id. Uploading the same entry twice can be deduplicated by id; calling `write` twice for the same employee produces **two facts**. Enforce one approval per command separately, for example with a unique approval id in the transaction that appends the event.
 
 ```ts
 import { Schema } from "effect"
@@ -20,7 +20,7 @@ import { Event } from "effect/eventlog"
 const RaiseApproved = Event.make({
   tag: "RaiseApproved",
   payload: Schema.Struct({ employeeId: Schema.String, newSalary: Schema.BigDecimal }),
-  primaryKey: (p) => p.employeeId // groups all comp events for one employee
+  primaryKey: (p) => p.employeeId // groups RaiseApproved entries for this employee
 })
 ```
 
@@ -57,7 +57,7 @@ export const CompEvents = EventGroup.empty
   })
 ```
 
-> **Note:** `EventGroup.empty.addError(schema)` adds an error schema to every event in the group at once.
+> **Note:** Call `CompEvents.addError(schema)` **after** adding events. It widens the errors of events already in the group, not future additions. `EventGroup.empty.addError(schema)` therefore affects no events.
 
 Use `EventGroup` to define the full set of events a feature or aggregate can emit as one typed contract.
 
@@ -67,7 +67,17 @@ Use `EventGroup` to define the full set of events a feature or aggregate can emi
 
 The runtime service you write events through. Stitches together event groups, handlers, a journal, a local identity, optional remote replicas, and reactivity hooks. `EventLog.schema(...groups)` builds the typed writer contract; `EventLog.group(group, (handlers) => ...)` registers handlers; `EventLog.layer(schema, handlersLayer)` assembles the runtime.
 
-Writing is handler-first: `log.write({ schema, event, payload })` runs the matching handler first, and the journal entry is committed only if the handler succeeds. Handlers update projections; a failed projection means the decision is not recorded. Atomicity between projection work and journal insertion depends on the backend and services used by the handler: `SqlEventJournal` wraps the operation in the `SqlClient` transaction, whereas the IndexedDB journal runs the arbitrary handler before a separate IndexedDB write. Get a typed write function with `EventLog.makeClient(schema)` — it takes one `{ event, payload }` object — or call `log.write` on the service directly. `log.writeMany` (and `EventJournal.writeMany`) writes a batch of local events under one lock, one handler transaction, and one journal commit; within a process, clock-based entry ids are strictly ascending.
+**Local writes are handler-first.** `log.write({ schema, event, payload })` encodes the payload, runs the handler and commits the entry only on success. It returns the handler result. The typed failure is the event's error or `EventJournalError`; a missing handler or failed encoding is a defect. `yield* EventLog.makeClient(schema)` binds the schema once.
+
+`log.writeMany({ schema, events })` takes a non-empty batch, runs handlers under one journal lock and one `HandlerTransaction`, and returns results in input order. If the second handler fails, **neither entry commits**. What happens to the first handler's work?
+
+| Projection | After the failed batch |
+| --- | --- |
+| A `Ref` or `Map`, as below | The first mutation remains. `HandlerTransaction` defaults to running the effect unchanged. |
+| IndexedDB journal and arbitrary handler writes | The journal write is separate; it cannot undo the handler. |
+| `SqlEventJournal` and SQL projection using the same `SqlClient` | The journal transaction rolls both back. A payment request or email is still outside that transaction. |
+
+Keep handlers replayable. Store intent to notify separately rather than emailing someone on every rebuild.
 
 > **Migration:** The function returned by `EventLog.makeClient` used to take positional `(event, payload)` arguments; call it with `client({ event: "RaiseApproved", payload })` instead.
 
@@ -86,8 +96,10 @@ const schema = EventLog.schema(CompEvents)
 // 2. Handlers — run before the entry commits; this is where the salary projection updates.
 const handlersLayer = (salaries: Ref.Ref<ReadonlyMap<string, BigDecimal.BigDecimal>>) =>
   EventLog.group(CompEvents, (handlers) =>
-    handlers.handle("RaiseApproved", ({ payload }) =>
-      Ref.update(salaries, (m) => new Map(m).set(payload.employeeId, payload.newSalary))
+    handlers.handle("RaiseApproved", ({ payload, conflicts }) =>
+      conflicts.length > 0
+        ? Effect.void // a newer salary is already recorded
+        : Ref.update(salaries, (m) => new Map(m).set(payload.employeeId, payload.newSalary))
     )
   ).pipe(Layer.provide(EventLog.layerRegistry))
 
@@ -115,9 +127,13 @@ const program = Effect.gen(function*() {
 })
 ```
 
-> **Tip:** `EventLog.groupReactivity(group, keys)` registers reactivity invalidation keys so the `Reactivity` system can refresh queries when matching events land; invalidations are flushed once per replayed remote batch. `EventLog.groupCompaction(group, effect)` registers a compactor: during replay, entries for one primary key are folded into a single replacement entry. `EventLog.groupBatchCompaction` compacts across primary keys and makes you forward or drop undecodable entries explicitly; both give the compactor `forward(entry)` to keep an entry unchanged at its original position. `log.destroy` wipes a store.
+`EventLog.groupReactivity(group, keys)` registers query invalidations, flushed once per replayed remote batch. `EventLog.groupCompaction(group, effect)` groups decoded entries by primary key during replay. Use `forward(entry)` to keep originals or `write(tag, payload)` to emit replacements; unhandled decoded entries are dropped. `groupBatchCompaction` works across keys and requires an explicit decision for undecodable entries.
 
-**Replay is all-or-nothing per batch.** A remote batch's handlers run in one `EventLog.HandlerTransaction`; if an entry fails to decode or its handler fails, the batch fails and is retried rather than being committed without its projection. A conflict is a stored entry for the same event and primary key with a strictly greater id, and every journal orders conflicts by entry id, so replicas converge.
+**Compact before resolving conflicts only if the result is equivalent.** A compactor cannot see already stored entries. If it combines A and C into one replacement, a stored B between their ids may now be applied in the wrong order. Compare different batch splits against an uncompacted replay. [Encrypted remote snapshots](#eventlogremote) have stricter, drop-only rules.
+
+**Conflict resolution is application code.** A remote handler receives `conflicts`: already stored entries for this event and primary key with strictly greater ids, ordered by id. If salary B arrives before older salary A, unconditionally setting A would disagree with an in-order rebuild. The example ignores A in the projection but retains it in history. This implements last-write-wins by **entry id**, not necessarily effective date. For independent grants, adding both may be right instead.
+
+**A failed remote batch is retried.** A decode or handler failure prevents the batch commit; previous handler effects can repeat unless transactional. An *unregistered* tag is different: replay logs it at debug level and skips the projection, so a lagging replica can store facts it does not yet understand. Rebuild after adding the missing handler.
 
 ### Rebuilding projections with replay
 
@@ -142,8 +158,8 @@ const schema = EventLog.schema(CompEvents)
 // An in-memory projection: empty on every start, so replaying into it is safe.
 const salaries = new Map<string, BigDecimal.BigDecimal>()
 const ProjectionHandlers = EventLog.group(CompEvents, (handlers) =>
-  handlers.handle("RaiseApproved", ({ payload }) => Effect.sync(() => {
-    salaries.set(payload.employeeId, payload.newSalary)
+  handlers.handle("RaiseApproved", ({ payload, conflicts }) => Effect.sync(() => {
+    if (conflicts.length === 0) salaries.set(payload.employeeId, payload.newSalary)
   }))
 ).pipe(Layer.provide(EventLog.layerRegistry))
 
@@ -157,7 +173,7 @@ export const ClientLog = EventLogRemote.layerEncrypted.pipe(
 )
 ```
 
-Use `EventLog` for journal-backed, transactional, local-first event-sourced recording with reactive projections.
+Use `EventLog` for journal-backed, local-first recording with reactive projections. Check the transaction boundary before relying on projection and journal atomicity.
 
 ## EventRow
 
@@ -165,10 +181,11 @@ Use `EventLog` for journal-backed, transactional, local-first event-sourced reco
 
 Mutable rows that converge across replicas, built on one event per row type with `set`, `patch`, and `remove` payloads. `EventRow.make(tag, { key, schema, error? })` returns a value to pass to `EventGroup.add`; its `set(row)`, `patch(key, fields)`, and `remove(key)` return `{ event, payload }`, which spreads into `log.write`, is an item of `writeMany`, and is the argument of a `makeClient` client. `EventRow.handler(row, { set, patch, remove })` resolves newer conflicts per top-level field (last writer wins; nested values are atomic) and calls at most one storage callback; `EventRow.compaction` drops entries that newer ones shadow.
 
-- **Keys.** `key` names a required string-like field, or declares several fields (`{ fields: ["parentId", "id"], derive? }`) for a composite or derived key. Key fields cannot be patched; to move a row, remove it and set it again.
+- **Keys.** `key` names a required string, number or `Uint8Array` field, or declares fields (`{ fields: ["parentId", "id"], derive? }`) for a composite or derived key. For other value types supply a stable, collision-free `derive`. Key fields cannot be patched; to move a row, remove it and set it again.
 - **The callback contract is what makes it converge.** `set` replaces the whole row, creating it if missing; `patch` updates an existing row and does nothing if it is missing (upserting can resurrect removed rows on some replicas); `remove` is idempotent. Empty patches skip the callback but are still journaled and synced.
 - **Never compact row events with `groupCompaction` or `groupBatchCompaction`** — they run before stored conflicts are read and lose writes. Use `EventRow.compaction`.
-- **Schema evolution is constrained.** Replay decodes old entries with the current schema: new fields must accept absence (`Schema.withDecodingDefaultKey`), a type change must keep the encoded type, and renames, narrowing, a new required field, or a changed key break old entries.
+- **Schema evolution is constrained.** New fields must accept absence (`Schema.withDecodingDefaultKey`); nullable alone is insufficient and patches do not apply defaults. Keep the encoded type and derived key stable. Even widening to a union changes the binary encoding because unions are tagged. A rename needs a preserved explicit `SchemaBinary.fieldId`. Test old `set` and `patch` bytes before deploying.
+- **Conflicts stop at the row.** Removing a parent does not cancel concurrent writes to its children. For irreversible cascading deletes retain a deletion marker even for an unseen parent, include its id in child keys and ignore writes under a marked parent. Do not reuse that id.
 
 ```ts
 import { Effect, Schema } from "effect"
@@ -221,7 +238,7 @@ import { EventJournal } from "effect/eventlog"
 
 const inspect = Effect.gen(function*() {
   const journal = yield* EventJournal.EventJournal
-  const entries = yield* journal.entries // every committed comp decision, in order
+  const entries = yield* journal.entries // no portable ordering guarantee; replay uses Entry.Order
   return entries.map((e) => e.event)
 }).pipe(Effect.provide(EventJournal.layerMemory))
 ```
@@ -238,7 +255,7 @@ Use `layerMemory` for tests, `layerIndexedDb` for offline clients, or `SqlEventJ
 
 The crypto service for end-to-end-encrypted replication. Encrypts local journal entries into remote batches, decrypts incoming encrypted changes, hashes byte data, and generates event-log identities. `EventLogEncryption.layer` builds it from the `effect/crypto` `Aead`, `Digest`, and `SecureRandom` services in context (so Node apps can use the `NodeCrypto` layers); `EventLogEncryption.layerSubtle` supplies the Web Crypto layers on the `WebCrypto` reference (browsers, Node, edge).
 
-Enables syncing through a backend that never sees plaintext. Keys are derived from the local `EventLog.Identity` (public key plus redacted private-key material); the server stores ciphertext keyed by public key and only the owning devices can decrypt. `EventLog.makeIdentity` uses this service to mint a fresh identity.
+**Replication encryption is not local disk encryption.** An encrypted server sees identifiers (including entry ids) and ciphertext, not the payloads. The local journal still holds encoded plaintext. Protect its storage separately. `EventLog.makeIdentity` mints a fresh identity: preserve it securely across restarts and authorized devices, or the new identity cannot decrypt the old store. `encodeIdentityString` and `decodeIdentityString` on `EventLog` serialize that material; the encoded string is secret, not encrypted.
 
 ```ts
 import { Effect } from "effect"
@@ -268,11 +285,13 @@ Use `layerSubtle` with the encrypted remote/server pair when the sync server is 
 
 The client that connects a local event log to a remote replica. Writes local entries to a server, streams remote changes back from a given sequence number, and waits for local identity authentication. Two constructors: `EventLogRemote.makeEncrypted` / `layerEncrypted` (browser/edge, untrusted network) and `makeUnencrypted` / `layerUnencrypted` (trusted transports or tests).
 
-Runs a background sync loop: push new local entries, pull new remote ones (via `writeFromRemote`), keeping journals converging. Encrypted mode encrypts before sending and decrypts on receive using `EventLogEncryption`, skipping entries the local journal already stores. The server **acknowledges** writes instead of echoing them back to the writing connection, and a reconnect resumes from the journal's current sequence. Chunked writes keep up to four parts in flight.
+The scoped sync loop pushes local entries and imports changes via `writeFromRemote`. Encrypted mode can skip decrypting a batch when **all** its entry ids are already present. The server **acknowledges** writes instead of echoing them back to the writing connection; a reconnect resumes from the journal's current sequence. Chunked writes keep up to four parts in flight.
 
 > **Deployment warning:** The acknowledgement protocol is a breaking wire change: upgrade clients and servers together; mixed versions are unsupported.
 
-**Encrypted remote compaction.** When the encrypted server's `Storage` provides compaction (`SqlEventLogServerEncrypted.layerStorage({ compaction })` with `EventLogServerEncrypted.CompactionOptions`: `grace` 30 days, `lag` 24 hours, `stageTtl` 10 minutes, `thresholdFloor` 1,000 entries, `sweepInterval` 1 hour), the server advertises it in its hello response and an encrypted client compacts on the server's behalf — the server still never sees plaintext. `EventLogRemote.layerEncryptedWith({ compaction: false })` builds a client that never calls the compaction RPCs.
+**Encrypted remote compaction needs two opt-ins.** Enable `SqlEventLogServerEncrypted.layerStorage({ compaction })` on the server and register a `remote: true` compactor on a client. New devices can then replay a snapshot plus recent changes. Only clients can decrypt and compact: keep original entries or drop them, never synthesize replacements for a remote snapshot. Use `yield* log.compact()` to request a run now; check each result, including `Busy` and `Aborted`. Clients hold retained entries in memory; use `EventLogRemote.layerEncryptedWith({ compaction: false })` on small devices.
+
+`EventLogServerEncrypted.CompactionOptions` defaults: `grace` 30 days, `lag` 24 hours, `stageTtl` 10 minutes, `thresholdFloor` 1,000 entries, `sweepInterval` 1 hour. A bad snapshot can be rolled back only **before** its input is pruned. Do not compact away the only copy of required audit history.
 
 ```ts
 import { Layer } from "effect"
@@ -280,12 +299,12 @@ import { EventLogRemote } from "effect/eventlog"
 
 // Add an end-to-end-encrypted sync replica for the comp audit log.
 // layerEncrypted bundles the Web Crypto encryption layer internally, so you
-// only supply an RpcClient.Protocol transport (HTTP/WebSocket) and the Registry.
+// supply a connection-oriented RpcClient.Protocol (e.g. WebSocket) and the log's Registry.
 // Use layerEncryptedWith({ compaction: false }) to opt out of remote compaction.
 const SyncLayer = EventLogRemote.layerEncrypted
 ```
 
-> **Warning:** The remote authenticates before writing — see [`EventLogSessionAuth`](#eventlogsessionauth). Writes wait until the challenge/response completes, so a client can be offline for an extended session and resync cleanly on reconnect.
+> **Warning:** Building the remote requires an initial successful `Hello` and can fail with `EventLogRemoteError`. To start offline, bring up the local log independently, then attach the remote in a retried, scoped task sharing the same `Registry`. Authentication is connection-scoped: keep `Hello`, `Authenticate` and subsequent calls on the same RPC connection. Stateless requests are not interchangeable here.
 
 **Failure handling in the sync loop.**
 
@@ -293,7 +312,7 @@ const SyncLayer = EventLogRemote.layerEncrypted
 | --- | --- |
 | A remote write fails transiently (network drop, server restart) | Retried until it succeeds, on `Schedule.min([exponential(200 ms, ×1.5), spaced(10 s)])` — so the delay grows but never exceeds ten seconds. Pending local entries stay uncommitted for that remote and are sent after recovery. |
 | The change stream from the remote ends or fails | Logged, then re-subscribed on the same schedule from the next unseen remote sequence. |
-| The server answers a write or a change subscription with `Forbidden` (for example a server restart dropped the session binding) | The cached authentication is invalidated, the hello/authenticate handshake runs again, and the operation is retried — up to five times before the error surfaces as `EventLogRemoteError`. |
+| The server answers a write or a change subscription with `Forbidden` | Invalidate authentication and retry the handshake and operation up to five times. This bounds one remote operation, **not** the outer sync loop: watch for persistent authorization errors. |
 | Nothing is uncommitted for the remote | No write is attempted at all (`withRemoteUncommited` returns `Option.none()`). |
 
 Remote delivery is therefore **at-least-once**: a write that reached the server but whose acknowledgement was lost is sent again. The shipped encrypted and unencrypted servers skip entry ids they already hold, so the redelivery is harmless; a custom server built on `EventLogServer.layerRpcHandlers` must de-duplicate by entry id in its `onWrite` as well.
@@ -304,7 +323,7 @@ Use `EventLogRemote` when a client needs to sync a local event log to a central 
 
 `effect/eventlog` — unstable
 
-Server-side handlers for the event-log remote protocol. `EventLogServer.layerRpcHandlers(options)` runs the hello/authenticate challenge flow, attaches the authenticated `EventLog.Identity` to subsequent requests, accepts single or chunked writes, and streams changes back. Also provides `EventLogServer.layerAuthMiddleware` for the auth boundary.
+`EventLogServer.layerRpcHandlers(options)` runs the hello/authenticate challenge flow, checks the authenticated public key on the RPC connection, accepts single or chunked writes and streams changes back. The server does not receive the client's private `EventLog.Identity` material. `EventLogServer.layerAuthMiddleware` supplies the auth boundary.
 
 Protocol engine that the encrypted and unencrypted concrete servers build on. Accepts callbacks for binding a session key, handling `onWrite`, and producing a `changes` stream, wiring them to the `EventLogRemoteRpcs` contract. Typically not used directly — pick a variant below.
 
@@ -400,7 +419,7 @@ A SQL-backed implementation of `EventJournal` on top of a `SqlClient`. `SqlEvent
 - **Large syncs stay within parameter limits.** Batch statements are split (down to the 100 parameters Durable Object SQLite allows) while still committing each batch in one transaction.
 - **One row per imported entry.** The source remote of each imported entry is tracked on the entry instead of one row per entry per remote. Older journals migrate on first open (the remotes table is dropped; this needs a writable connection), and the first upload afterwards may resend unconfirmed entries, which the server treats as duplicates. The IndexedDB journal migrates to database version 2 the same way.
 
-Use when a persistent, restart-surviving audit journal backed by Postgres, MySQL, or SQLite is needed.
+Use for a persistent journal on PostgreSQL or SQLite. Verify the actual statements on any other dialect: a `SqlClient` alone does not imply support for the journal's `ON CONFLICT` syntax.
 
 ## SqlEventLogServerEncrypted
 

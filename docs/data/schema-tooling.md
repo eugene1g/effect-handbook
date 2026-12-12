@@ -33,7 +33,9 @@ if (SchemaAST.isObjects(ast)) {
 const title = SchemaAST.resolveTitle(Schema.String.annotate({ title: "Name" }).ast)
 ```
 
-> **Note:** Handy AST utilities: `SchemaAST.getAST(schema)` (the node), `toType`/`toEncoded`/`flip` (memoized tree rewrites that power the `Schema`-level functions of the same name), `annotate`/`appendChecks`/`replaceEncoding` (build derived nodes), and `resolveTitle`/`resolveDescription`/`resolveIdentifier` (read annotations). The node classes — `Objects`, `Arrays`, `Union`, `Literal`, `Declaration` — are exported if you need to construct one. The `SchemaAST` and `SchemaIssue` nodes and the `SchemaTransformation` models are published as **structural instance interfaces**: `new` and `instanceof` still work, but a constructor's `prototype` is not part of the TypeScript API, so name the instance interface (`SchemaAST.AST`, `SchemaTransformation.Transformation<T, E>`) in type positions. `SchemaGetter.Getter<T, E, R>` is a tagged union with no constructor at all ([SchemaGetter](#schemagetter)). `SchemaAST.Base` does not exist; accept `SchemaAST.AST` and narrow with the `is*` guards. `SchemaAST.Context.constructorDefault` holds the constructor-default `Effect` directly rather than a `SchemaAST.Link`; code that builds or reads a `Context` by hand passes or reads that `Effect`.
+**Choose a side before walking.** To build an input form, inspect `SchemaAST.toEncoded(schema.ast)` and use `SchemaAST.isOptional` on each field node. A decoding default can make a key optional there but required in `SchemaAST.toType(schema.ast)`. Read metadata with `resolve`, `resolveAt`, `resolveTitle`, `resolveDescription` or `resolveIdentifier`; for changes prefer schema-level `.annotate`, `.check` and `Schema.decodeTo`.
+
+`SchemaAST` and `SchemaIssue` nodes and `SchemaTransformation` models are **structural instance interfaces**: `new` and `instanceof` work, but the constructor's `prototype` is not part of the TypeScript API. Accept `SchemaAST.AST` and narrow with the `is*` guards. `SchemaAST.Context.constructorDefault` holds the constructor-default `Effect` directly, not a `SchemaAST.Link`. [SchemaGetter](#schemagetter) is a tagged union without a constructor.
 
 **Reach for it when** building tooling on top of schemas: custom JSON-Schema dialects, schema-driven UI generation, schema linters, or any code that reasons about a schema's structure rather than just runs it.
 
@@ -41,9 +43,9 @@ const title = SchemaAST.resolveTitle(Schema.String.annotate({ title: "Name" }).a
 
 `effect/SchemaParser` — stable
 
-The AST-walking interpreter that runs a schema against a value. The `decode*`/`encode*`/`is`/`asserts` functions on the `Schema` module are thin re-exports of `SchemaParser`. `SchemaParser.run` walks the AST once and returns `Effect<A, SchemaIssue.Issue>`; every other function is that result re-clothed in a different type.
+`SchemaParser.decodeUnknownEffect(S)` exposes a raw `SchemaIssue.Issue` on failure. `Schema.decodeUnknownEffect(S)` wraps it in `SchemaError`. Use the former inside a custom parser so you can add a path to the child issue; use the latter at an application boundary.
 
-**Mental model.** One traversal, many output skins. Reaching into `SchemaParser` directly is what custom `declare` codecs do to decode their type parameters.
+**Timing matters.** Synchronous parsing can happen when you apply the decoder, returning an already completed `Exit`. If the work itself must be deferred or repeated on each run, use `Effect.suspend(() => decode(input))`.
 
 ```ts
 import { Effect, Schema, SchemaIssue, SchemaParser } from "effect"
@@ -59,9 +61,12 @@ const Page = <A extends Schema.Top>(item: A) =>
     [item],
     ([itemCodec]) => (u, ast, options) => {
       if (!isPage(u)) return Effect.fail(new SchemaIssue.InvalidType(ast, u, options))
-      return Effect.map(
+      return Effect.mapBoth(
         SchemaParser.decodeUnknownEffect(itemCodec)(u.data, options),
-        (data) => ({ data })
+        {
+          onSuccess: (data) => ({ data }),
+          onFailure: (issue) => new SchemaIssue.Pointer(["data"], issue)
+        }
       )
     }
   )
@@ -72,7 +77,7 @@ const EmployeePage = Page(Schema.Struct({
 }))
 ```
 
-`Schema.is(schema)` (type predicate) and `Schema.asserts(schema, input)` (TypeScript assertion) both originate here.
+`Schema.is(schema)` (type predicate) and `Schema.asserts(schema, input)` (TypeScript assertion) check the **decoded side**. Neither turns a string into a date or strips extra keys from the original object. Decode and use the result when you need a projected value.
 
 ```ts
 import { Schema } from "effect"
@@ -86,7 +91,7 @@ Schema.asserts(Rating, input) // throws if not a rating; otherwise narrows
 input.toUpperCase()
 ```
 
-Parsers look up each exact AST in a shared decoder registry. By default that entry is the interpreter; [SchemaJITCompiler](#schemajitcompiler) and [SchemaAOTCompiler](#schemaaotcompiler) can install compiled entries whose optional synchronous `decode`, `is`, and `make` fast paths the parser tries first, falling back to the detailed decoder to build the issue when a fast path rejects the input. The `SchemaParser` API and its results stay the same either way.
+Parsers look up each exact AST in a shared decoder registry. By default that entry is the interpreter; [SchemaJITCompiler](#schemajitcompiler) and [SchemaAOTCompiler](#schemaaotcompiler) can install compiled entries behind the same API.
 
 **Reach for it when** writing a custom `declare` codec and needing to decode/encode inner schemas, or building a low-level tool that wants the raw `Effect<A, Issue>` traversal. Day to day, call through `Schema`.
 
@@ -96,26 +101,26 @@ Parsers look up each exact AST in a shared decoder registry. By default that ent
 
 The shared registry that maps an exact `SchemaAST.AST` to a `CompiledDecoder`: a required `decodeEffect` (complete decoding with detailed issues) plus optional `is`, `decode`, `make`, and `makeEffect` operations. The JIT and AOT compilers are both clients of this registry; `SchemaCompiler.set(ast, decoder)` is the manual entry point, and `SchemaCompiler.invalid` / `SchemaCompiler.missing` are the sentinels a fast path returns for "rejected, ask the detailed decoder" and "no value produced".
 
-**Mental model.** A cache of parser implementations keyed by AST identity, never of parse results. A fast path only has to be right about valid input; everything else is delegated to `decodeEffect`, which produces the issue.
+**Mental model.** Cache parser implementations by AST identity, not parse results. `decode` must honor parse options; `invalid` triggers `decodeEffect` to produce diagnostics. A boolean `false` from `is` needs no replay. Construction uses `make` and falls back to `makeEffect`, not decoding. Omit a fast path if replay could repeat observable work.
 
 ```ts
 import { Effect, Schema, SchemaIssue } from "effect"
 import { SchemaCompiler } from "effect/schema"
 
-const EmployeeId = Schema.String.check(Schema.isPattern(/^E\d{6}$/))
+const Draft = Schema.Literal("draft")
 
-// A hand-written fast path for a hot identifier check. The decoder is trusted to
-// implement the AST's semantics exactly; decodeEffect supplies the detailed issue.
-SchemaCompiler.set(EmployeeId.ast, {
-  decode: (input) => typeof input === "string" && /^E\d{6}$/.test(input) ? input : SchemaCompiler.invalid,
-  decodeEffect: (input) =>
-    typeof input === "string" && /^E\d{6}$/.test(input)
+// Minimal example: leave the missing-key decision to the parent and preserve
+// reportInput on failures. A present undefined is not a missing key.
+SchemaCompiler.set(Draft.ast, {
+  decode: (input) => input === "draft" ? input : SchemaCompiler.invalid,
+  decodeEffect: (input, options) =>
+    input === SchemaCompiler.missing || input === "draft"
       ? Effect.succeed(input)
-      : Effect.fail(new SchemaIssue.InvalidValue({ message: "expected an employee id" }, input))
+      : Effect.fail(new SchemaIssue.InvalidType(Draft.ast, input, options))
 })
 ```
 
-`set` replaces an earlier entry for the same AST, but parser functions that have already resolved an entry keep it. Type-side (`SchemaAST.toType`) and flipped (`SchemaAST.flip`, used for encoding) ASTs are separate keys.
+`set` replaces an earlier entry for the same AST, but parser functions that have already resolved an entry keep it. `SchemaAST.toType` and `SchemaAST.flip` (for encoding) can produce separate keys for a transformation, but can return the original node for an untransformed schema.
 
 **Reach for it when** you are writing a compiler or an integration that supplies decoders for specific ASTs. Application code normally goes through `SchemaJITCompiler` or `SchemaAOTCompiler` instead; a hand-written entry that disagrees with its schema silently changes what decodes.
 
@@ -146,7 +151,9 @@ const decodeLine = Schema.decodeUnknownSync(PayrollLine) // same API, same issue
 // import "effect/schema/SchemaJITCompiler/enable"
 ```
 
-In practice, a four-field struct decodes about three times faster with JIT enabled and produces identical results and error messages. Where dynamic function construction is blocked (a Content Security Policy without `'unsafe-eval'`, some edge runtimes), compilation fails silently and parsing stays interpreted: nothing breaks, nothing gets faster. Enable **before first use**: a parser function that has already run keeps its interpreted entry, while one created but not yet called picks up the compiled entry.
+Measure first-use cost and steady-state decoding separately, on representative valid **and invalid** inputs. Where dynamic function construction is blocked (for example, a Content Security Policy without `'unsafe-eval'`), compilation falls back to interpretation. Enable **before first use**: a parser function that has already run keeps its interpreted entry, while one created but not yet called picks up the compiled entry.
+
+Keep checks and input property getters pure and deterministic: a failed fast path can replay validation to obtain diagnostics. Do not use proxies or rely on how often a predicate runs. AOT has the same constraint.
 
 **Reach for it when** profiling shows schema decoding on a hot path (high-volume ingestion, large payload arrays) in a runtime that allows `new Function`. Leave it off otherwise; results do not change, only speed.
 
@@ -197,15 +204,15 @@ A `Getter<T, E, R>` is one direction of a conversion: takes an optional encoded 
 ```ts
 import { Effect, Option, SchemaGetter } from "effect"
 
-// Parse a pasted salary, then clamp negatives to zero: two steps, one getter.
-const salaryCents = SchemaGetter.transform((text: string) => Number(text.replaceAll(",", ""))).pipe(
-  SchemaGetter.compose(SchemaGetter.transform((cents: number) => Math.max(0, cents))),
-  SchemaGetter.map(Math.round)
+// Normalize a department code. This maps text; a schema still has to validate it.
+const department = SchemaGetter.trim().pipe(
+  SchemaGetter.compose(SchemaGetter.transform((code: string) => code.toUpperCase())),
+  SchemaGetter.map((code) => `dept:${code}`)
 )
 
 // Run a getter outside a schema (tests, tooling). The result is always an Effect of an Option.
-const decoded = SchemaGetter.run(salaryCents, Option.some("12,500"), {})
-const value = Effect.runSync(decoded) // Option.some(12500)
+const decoded = SchemaGetter.run(department, Option.some(" eng "), {})
+const value = Effect.runSync(decoded) // Option.some("dept:ENG")
 ```
 
 ```ts
@@ -232,7 +239,7 @@ const TrimmedName = Schema.String.pipe(
 )
 ```
 
-**Effectful filters.** Ordinary checks are synchronous and service-free. For "is this code still free?" validation, use a same-type transformation whose decode leg is `SchemaGetter.checkEffect(f)`. The contract: `f(value, options)` returns an Effect that **succeeds** with `undefined` / `true` to pass, or with a message string or filter issue to fail — its error channel is `never`, and services it uses are tracked in the schema's `DecodingServices`. Being effectful, it needs an Effect runner.
+**Effectful filters.** Ordinary checks are synchronous and service-free. For a preliminary availability check, use a same-type transformation whose decode leg is `SchemaGetter.checkEffect(f)`. `f(value, options)` returns an Effect that **succeeds** with `undefined` / `true` to pass, or with a message string or filter issue to fail. Its error channel is `never`; services are tracked in `DecodingServices`. Use an Effect runner to provide them. A successful lookup does not reserve the code: enforce uniqueness at write time too.
 
 ```ts
 import { Effect, Schema, SchemaGetter } from "effect"
@@ -262,24 +269,24 @@ A `Transformation<T, E>` bundles both directions of a conversion — decode (E �
 ```ts
 import { Schema, SchemaTransformation } from "effect"
 
-// Build your own two-way transformation in one shot. The HRIS stores an
-// employee's eligible departments as a comma-separated string.
-const csv = (separator: string) =>
-  Schema.String.pipe(
-    Schema.decodeTo(
-      Schema.Array(Schema.String),
-      SchemaTransformation.transform({
-        decode: (s) => s.split(separator) as ReadonlyArray<string>,
-        encode: (as) => as.join(separator)
-      })
-    )
+// The HRIS stores one or more department codes, not general CSV. Exclude
+// empty elements and commas so joining and splitting are inverses.
+const Code = Schema.String.check(Schema.isPattern(/^[a-z]+$/))
+const DepartmentIds = Schema.String.pipe(
+  Schema.decodeTo(
+    Schema.Array(Code).check(Schema.isMinLength(1)),
+    SchemaTransformation.transform({
+      decode: (text): ReadonlyArray<string> => text.split(","),
+      encode: (codes) => codes.join(",")
+    })
   )
+)
 
-const DepartmentIds = csv(",")
 Schema.decodeUnknownSync(DepartmentIds)("eng,design,ops") // ["eng", "design", "ops"]
-Schema.encodeUnknownSync(DepartmentIds)(["eng", "ops"])   // "eng,ops"
+Schema.encodeSync(DepartmentIds)(["eng", "ops"])          // "eng,ops"
+Schema.encodeOption(DepartmentIds)(["eng,ops"])           // None: not a single code
 
-// Or compose a prebuilt one (this is roughly how Schema.Capitalize is built).
+// Normalization instead: capitalize the first character on decode.
 const TitleCased = Schema.String.pipe(
   Schema.decodeTo(Schema.String.check(Schema.isCapitalized()), SchemaTransformation.capitalize())
 )
@@ -308,6 +315,8 @@ const email = Schema.decodeUnknownSync(WorkEmail)("  Ada.Lovelace@Example.COM ")
 `effect/SchemaRepresentation` — stable
 
 A compiler and persistence pipeline for schema structure. A live `Document` holds a representation root plus shared references; unlike persisted JSON, it may still contain runtime compiler callbacks and non-JSON annotation values. `toJson` is the explicit storage/transport boundary.
+
+**A representation describes the encoded shape, not the executable codec.** `Schema.toRepresentation(Schema.FiniteFromString)` describes a string. Rebuilding that representation accepts `"abc"` unchanged; it does not reproduce the conversion to a finite number. Keep the original codec for domain decoding. Passing a type argument to `Schema.make` restates your assumption about an AST, not proof of that type.
 
 **Mental model.** Lower a schema with `Schema.toRepresentation(schema)` (or its AST with `SchemaRepresentation.toRepresentation(ast)`), then choose a branch: persist with `toJson`; compile to JSON Schema with `toJsonSchemaDocument`; or pass `document.representation` and `document.references` to [Codegen](#codegen) to generate TypeScript. Multiple roots use `toRepresentations`, sharing one reference environment; `toMultiDocument` wraps a single document in that multi-root shape.
 
@@ -398,7 +407,7 @@ const Employee = Schema.Struct({
   level: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10 }))
 })
 
-const program = Schema.decodeUnknownEffect(Employee)({}, { reportInput: true, errors: "all" }).pipe(
+const program = Schema.decodeUnknownEffect(Employee)({}, { errors: "all" }).pipe(
   Effect.catchTag("SchemaError", (error) => {
     // error.issue is the structured tree; format it to { path, message }[].
     const issues = SchemaIssue.makeFormatterStandardSchemaV1()(error.issue).issues
@@ -415,6 +424,8 @@ if (Result.isFailure(result)) {
   console.log(SchemaIssue.makeFormatterDefault()(result.failure.issue))
 }
 ```
+
+**A path/message list isn't redaction.** With `reportInput: true`, a wrong-type value can appear in both the `SchemaError.message` and the Standard Schema issue's `message`. Keep it off for sensitive inputs, and avoid embedding values in custom messages.
 
 **Customize wording with formatter hooks.** `makeFormatterStandardSchemaV1` accepts a `leafHook` (terminal issues: `MissingKey`, `InvalidType`, `UnexpectedKey`, ...) and a `checkHook` (failed filters; return `undefined` to keep the `Expected ...` fallback). A hook handles the tags it cares about and delegates the rest to `SchemaIssue.defaultLeafHook` / `SchemaIssue.defaultCheckHook`, which honor `message` annotations first. This keeps wording — or translation keys — a presentation concern at the boundary instead of scattering strings through schemas, and `Schema.toStandardSchemaV1` accepts the same two hooks. The schema-side alternative is in [Custom error messages](schema-in-depth#8-custom-error-messages).
 
@@ -467,7 +478,7 @@ if (Result.isFailure(raw)) {
 }
 ```
 
-`Schema.makeEffect` is another deliberate low-level exception: it fails with a raw `SchemaIssue.Issue`, not the wrapper. High-level sync/Promise runners throw or reject `SchemaError`; parser sync/Promise adapters throw a plain `Error` whose `cause` is the raw issue.
+`Employee.makeEffect(input)` (or `SchemaParser.makeEffect(Employee)(input)`) fails with a raw `SchemaIssue.Issue`, not the wrapper. For validation failures, high-level sync/Promise decoders throw or reject `SchemaError`; parser sync/Promise adapters throw or reject a plain `Error` whose `cause` is the raw issue.
 
 > **Existing classes:** Use `Schema.instanceOf(Constructor)` when the boundary already contains instances. It checks identity only (and needs a public constructor; fall back to `Schema.declare` with an `instanceof` guard otherwise) — to validate the instance's fields too, add a `Schema.makeFilter` that runs a struct decoder such as `Schema.decodeUnknownResult(Fields)` over the instance and returns the failure's `.issue`. For a struct-on-the-wire codec, explicitly combine the struct, `Schema.decodeTo`, and a `SchemaTransformation.transform` that constructs and projects the class; or define the model with `Schema.Class` when you own it.
 
@@ -477,7 +488,7 @@ if (Result.isFailure(raw)) {
 
 `effect/JsonSchema` — stable
 
-Derive a JSON Schema document from any `Schema` and normalize/convert between JSON Schema dialects (Draft-07, Draft 2020-12, OpenAPI 3.0/3.1). `Schema.toJsonSchemaDocument` produces the document; this module handles dialect plumbing (`$ref` resolution, OpenAPI component keys, cross-dialect conversion). Annotations (`description`, `title`, custom keys via `includeAnnotationKey`) flow into output.
+`Schema.toJsonSchemaDocument` derives a Draft 2020-12 document. `JsonSchema` handles `$ref` resolution, OpenAPI component keys and conversion between dialects (Draft-07, Draft 2020-12, OpenAPI 3.0/3.1). Annotations (`description`, `title`, custom keys via `includeAnnotationKey`) flow into output. Not every runtime shape is representable: a struct with a symbol property name throws during generation.
 
 ```ts
 import { Schema } from "effect"
@@ -521,8 +532,8 @@ On the import side (`SchemaRepresentation.fromJsonSchemaDocument`), unsupported 
 
 **What the document describes.** Four rules explain most surprising output:
 
-- **It describes the `Encoded` side.** Generation goes through the canonical JSON codec, so a `FiniteFromString` field is `{ "type": "string" }` and a `Schema.Option(...)` is a union of tagged objects — never the in-memory `Type`. For the same reason `.annotate(...)` on a transformation documents the decoded side, which JSON Schema never sees; use `Schema.annotateEncoded({ description })` to reach the document. A `Schema.fromJsonString(inner)` field becomes `{ "type": "string", "contentMediaType": "application/json" }`. Because the document describes the JSON codec, a payload it accepts can still fail the plain decoder: `Schema.Number` allows the strings `"Infinity"`, `"-Infinity"`, and `"NaN"`, and `Schema.optional(S)` allows `null`, which only `Schema.toCodecJson(schema)` decodes. Validate such payloads with that codec, or use `Schema.Finite` and `Schema.optionalKey` when the published contract should be the narrower one.
-- **`identifier` creates `$ref` definitions.** The result is `{ dialect, schema, definitions }`. A schema carrying an `identifier` annotation (a class identifier counts) is hoisted into `definitions` and referenced as `{ "$ref": "#/$defs/<identifier>" }`. A recursive schema is always emitted through a definition; without an identifier the generator invents the name, so give it one. This is what controls reusable component names in OpenAPI documents and structured-output schemas.
+- **It describes the canonical JSON input.** `Schema.Option(...)` is a union of tagged objects. `Schema.Number`'s JSON codec accepts `"Infinity"`, `"-Infinity"` and `"NaN"` as well as numbers; the plain decoder does not. `FiniteFromString` emits `{ "type": "string" }`, so `"oops"` can pass a JSON Schema validator but still fail the codec. Use `Schema.annotateEncoded({ description })` to document the wire side. `Schema.fromJsonString(inner)` describes a string with `contentMediaType: "application/json"` and `contentSchema` for the contents.
+- **Inspect `definitions` before publishing.** The default reference policy hoists named nodes. An inherited identifier on a transformation can acquire an `Encoded` suffix (`Amount` → `AmountEncoded`); a slash becomes `~1` in the `$ref` path, not in the definition key. Use `annotateEncoded` for an explicit wire name. A recursive node always needs a reference; unnamed ones get generated names. `referencePolicy` can customize allocation.
 - **Checks become keywords only when they know how.** Built-in checks map to `minLength`, `pattern`, numeric bounds, `uniqueItems`, and so on. A custom `Schema.makeFilter` contributes nothing unless it carries a `toJsonSchema` annotation ([section 5 of Schema](schema#5-refinements-check-and-refine)); `{ generateDescriptions: true }` turns each check's `expected` text into a `description`.
 - **`optionalKey` and `optional` differ on the wire.** `optionalKey` only removes the property from `required`; `optional` also widens the property to allow `null`, because JSON cannot carry `undefined`.
 
@@ -542,6 +553,9 @@ const OrgNode: Schema.Codec<OrgNode> = Schema.Struct({
 const orgDoc = Schema.toJsonSchemaDocument(OrgNode)
 // orgDoc.schema      -> { "$ref": "#/$defs/OrgNode" }
 // orgDoc.definitions -> { OrgNode: { "type": "object", ... "items": { "$ref": "#/$defs/OrgNode" } } }
+
+// Sending orgDoc.schema alone would leave its reference unresolved.
+const standalone = { ...orgDoc.schema, $defs: orgDoc.definitions }
 
 // Generation always targets Draft 2020-12; other dialects are pure conversions.
 const draft07 = JsonSchema.toDocumentDraft07(orgDoc) // also toDocumentDraft04, toMultiDocumentOpenApi3_1
@@ -630,7 +644,7 @@ JsonPatch.apply(patch, before) // deep-equals `after`
 
 > **Tip:** For schema-typed values, `Schema.toDifferJsonPatch(schema)` gives you a `Differ` that diffs decoded values straight into a `JsonPatch` — handy for optimistic edits and audit logs where you want diffs of domain types, not raw JSON.
 
-**Reach for it when** syncing state across a wire and wanting minimal diffs, or when needing an auditable record of exactly how structured data changed.
+**Reach for it when** syncing state across a wire or recording how structured data changed. The diff is deterministic, not guaranteed to be the shortest possible patch.
 
 ## JsonPointer
 
@@ -677,7 +691,7 @@ export class Employee extends Model.Class<Employee>("Employee")({
 
 Employee         // select schema (the default variant)
 Employee.insert  // insert schema — no `id`; both timestamps have constructor defaults
-Employee.update  // update schema
+Employee.update  // requires name, level and baseSalary; no id; updatedAt defaults on make
 Employee.json    // outward JSON API shape — no baseSalary
 Employee.jsonCreate
 Employee.jsonUpdate
@@ -687,6 +701,8 @@ class EmployeeJson extends Schema.Class<EmployeeJson>("EmployeeJson")(Employee.j
   get displayName() { return `${this.name} (L${this.level})` }
 }
 ```
+
+`GeneratedByDb` includes `id` only in `select` and `json`. The timestamps are **constructor** defaults, not database triggers or decoding defaults. `update` is a write schema, not a partial PATCH body. `Sensitive` excludes a field from the three JSON variants; it does not redact the selected instance. Encode with `Employee.json`, not the default variant, for the public response.
 
 **Reach for it when** persisted shape, write shape, and public API shape diverge — almost any real domain entity. Natural companion to the SQL modules: `Employee.insert` is exactly the schema an insert query wants.
 
@@ -711,10 +727,10 @@ const { Class, Field, FieldExcept } = VariantSchema.make({
 class CompProfile extends Class<CompProfile>("CompProfile")({
   employeeId: Schema.Int.check(Schema.isGreaterThan(0)),
   baseSalary: Schema.BigDecimal,
-  // present everywhere, but only HRBPs see the performance rating:
+  // Only HRBPs see the performance rating.
   rating: FieldExcept(["employee"])(Schema.String),
-  // different schema per variant (e.g. employees see a masked band label):
-  bandLabel: Field({ employee: Schema.String, hrbp: Schema.String })
+  // Employees get a public label; HRBPs get a numeric band.
+  band: Field({ employee: Schema.String, hrbp: Schema.Int })
 }) {}
 
 CompProfile      // the "employee" variant (default)
@@ -729,7 +745,7 @@ CompProfile.hrbp // the "hrbp" variant, including rating
 
 Assertion helpers for testing schemas. `new TestSchema.Asserts(schema)` groups checks: decoding succeeds/fails as expected, encoding round-trips, `make` behaves, and the derived arbitrary generates valid values. `Decoding` and `Encoding` are also exported standalone.
 
-**Mental model.** A schema has three behaviors — decode, encode, construct — plus a derived generator. `arbitrary().verifyGeneration()` property-tests that everything the schema's native `Arbitrary` produces actually satisfies `Schema.is`, catching impossible constraints and broken transformations.
+**Mental model.** Test decoding, encoding and construction separately. `arbitrary().verifyGeneration()` checks generated `Type` values against `Schema.is`; it does not run your wire transformation. `verifyRoundTrip` encodes and decodes a generated value, then compares it with the original using `Schema.toEquivalence`. An equality override that compares only IDs can miss corruption of every other field.
 
 ```ts
 import { Schema } from "effect"
@@ -744,8 +760,9 @@ const EquityGrant = Schema.Struct({
 // TestSchema is unstable end to end — every member used below is too.
 const asserts = new TestSchema.Asserts(EquityGrant)
 
-// Decoding: succeed (optionally asserting the transformed output) and fail-with-message.
+// Decoding: check a valid record and the diagnostic for an omitted key.
 await asserts.decoding().succeed({ shares: 4000, vestingMonths: 48 })
+await asserts.decoding().fail({ shares: 4000 }, 'Missing key\n  at ["vestingMonths"]')
 
 // Transformations: assert the decoded value differs from the input.
 await new TestSchema.Asserts(Schema.FiniteFromString).decoding().succeed("4000", 4000)
@@ -770,7 +787,7 @@ asserts.arbitrary().verifyGeneration()
 
 **The minimum set per boundary is four cases**: one valid wire object (decoded, then encoded back), one missing required field, one bad value, and one excess property under the policy that boundary chose ([section 5 of Schema in Depth](schema-in-depth#5-parse-options-are-boundary-policy)).
 
-Two limits of derived generators shape the rest: `Arbitrary.schema` produces valid decoded `Type` values, so it can test invariants and round trips but **never rejection, key omission, or malformed wire input** — keep a handful of named *encoded* fixtures for those (and one regression fixture per representation bug). And it knows only the schema: a cross-field business rule must be a schema `check` (constructive where possible) or a residual `Arbitrary.filter`, which spends the discard budget. The round-trip law worth asserting is described in the [Schema deep dive](../deep-dives/schema-from-external-input-to-domain-and-back#test-the-contract-in-both-directions).
+`Arbitrary.schema` can omit an optional decoded key, but it won't test how an omitted **wire** key becomes a required defaulted field. Keep explicit encoded fixtures for those defaults, malformed inputs and legacy forms. To generate values satisfying additional business rules, use a schema check, a purpose-built generator or `Arbitrary.filter` (which spends the discard budget). See the [Schema deep dive](../deep-dives/schema-from-external-input-to-domain-and-back#test-the-contract-in-both-directions) for round-trip laws.
 
 Official guide: [Schema to Arbitrary](https://effect.website/docs/v4/schema/arbitrary).
 

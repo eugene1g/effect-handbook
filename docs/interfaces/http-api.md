@@ -1,14 +1,16 @@
 # HttpApi
 
-Describe the API once as data: groups of endpoints, each with Schema-typed path params, query, payload, success, and errors. Derive a server (implement handlers, get validation free), a fully typed client (method names and argument/return types mirror the definition), and OpenAPI + Swagger + Scalar docs. Rename an endpoint or change a field and every consumer fails to compile.
+Describe groups of endpoints with Schemas, implement their handlers, and derive a typed client and OpenAPI document from the same definition. Renaming an endpoint breaks callers compiled against that definition. Changing a status, tightening a check, or deploying the client and server at different times can still break the wire contract without a type error.
 
 > **Tip:** Keep the API *definition* (`HttpApi`, groups, endpoints, error schemas, middleware interfaces) in a module with **no server code**. The server implements handlers against it; clients derive from it. This lets a frontend import the exact same contract the backend serves, with zero server code crossing the boundary.
 
 > **Official example:** Effect's release-matched [`ai-docs` HttpApi server example](https://github.com/Effect-TS/effect/tree/effect%404.2.1/ai-docs/src/51_http-server) connects a schema-first contract, handlers, middleware, serving, and a generated client.
 
-![Diagram: an HttpApi request passes middleware and decoding, then the handler; invalid input is a 400, declared errors use their declared status, defects and encoding failures are 500s, and a disconnect interrupts the request fiber](/diagrams/httpapi-request-lifecycle.svg)
+![Buffered request: middleware and decoding precede the handler; invalid input normally gets 400, declared errors use their own status, and ordinary defects and success encoding failures default to 500.](/diagrams/httpapi-request-lifecycle.svg)
 
-_Invalid input fails with 400 before the handler runs and is not a server failure. A declared error uses the status declared for it; a defect or a response that cannot be encoded is a 500 reported to `ErrorReporter`; a disconnect interrupts the request fiber and runs the handler's finalizers._
+_For a matched route with a buffered body, middleware can deny the request before decoding. Invalid input normally produces `400` before the handler runs. Declared errors use their own statuses. Once a response stream starts, later failures cannot replace its status._
+
+Examples with local imports illustrate separate modules and variants of the compensation API, not a single file to concatenate. For a self-contained contract, handler and test, see [What each test ring proves](#what-each-test-ring-proves).
 
 ## HttpApiEndpoint
 
@@ -16,7 +18,9 @@ _Invalid input fails with 400 before the handler runs and is not a server failur
 
 One endpoint described as data. `HttpApiEndpoint.get(identifier, path, spec)` (and `post`, `put`, `patch`, `delete`, …) declares a route whose `params`, `query`, `payload`, `success`, and `error` are all Schemas. The `identifier` becomes the handler key and client method name and is exposed as `.identifier`; do not use `.name`, which is the native function name because endpoints are callable function objects. The path string carries `:params`.
 
-**Mental model.** A typed contract: "given these validated inputs, return this success or one of these errors." The verb decides where `payload` lives — GET uses query string, POST/PUT/PATCH and QUERY use the request body (JSON by default). Path params are strings on the wire; their Schemas must decode *from* string (use `Schema.FiniteFromString`, or bridge with `Schema.decodeTo` to a branded type). Array-valued query fields accept either one value or repeated values, so `?tag=equity` decodes like the singleton array form of `?tag=equity&tag=salary`.
+The verb decides where `payload` lives — GET uses the query string; POST, PUT, PATCH and QUERY use the body (JSON by default). `query` describes query parameters independently. Arrays accept a single value or repeated keys, so `?tag=equity` decodes to a one-element array.
+
+**Declare the type the handler needs.** By default HttpApi derives HTTP codecs for `params`, `query`, and `headers`. With `params: { id: Schema.Int }`, the client supplies `42`, the URL carries `"42"`, and the handler gets a number. An explicit codec like `Schema.FiniteFromString` also works. `disableCodecs: true` opts out of automatic codec derivation; then your schemas must already encode to the required wire representations.
 
 ```ts
 import { Schema } from "effect"
@@ -66,7 +70,7 @@ A literal suffix after a path parameter stays literal: `/merit-cycles/:id:close`
 
 A closed `params` schema (a struct without index signatures) must name every `:param` that starts a path segment, including those a group `.prefix()` adds. A missing one is a compile error at the endpoint (`"~missing path params"`) and, for paths the compiler cannot see, an `Error` thrown when the endpoint is built or prefixed (`missing path parameter ":id" in params schema`) — before, the placeholder was silently treated as literal text and the route never matched. Keys are compared on the schema's encoded side, so a renamed key must use the wire name. Omitting `params` entirely is still allowed and leaves the placeholders for a raw handler to read through `HttpRouter.RouteContext`.
 
-> **Warning:** **Put the rule on the contract, not in the handler.** A permissive endpoint schema (`id: Schema.String`) with the real pattern, range, or brand check repeated inside the handler hides the rule from the derived client, the OpenAPI document, and contract tests, and it lets invalid input reach downstream work before anything rejects it. Put checks and brands on `params`, `query`, `headers`, and `payload`; the handler then only ever sees decoded values. HttpApi answers a request that fails decoding with an empty `400` and an unmatched request `Content-Type` with `415`, both before the handler runs — [HttpApiTest](#httpapitest) shows how to prove it. Schema mechanics (checks, brands, transformations) live in [Schema](../data/schema#schema).
+> **Warning:** **Put the rule on the contract, not just in the handler.** With `id: Schema.String` and a pattern check hidden in the handler, the derived client cannot check that pattern. Put the [Schema check](../data/schema#schema) on `params` instead. A buffered request that fails decoding normally gets an empty `400`; an unsupported payload `Content-Type` gets `415`. A missing body media type defaults to `application/json`. [Streaming payloads](#streaming-request-payloads) validate as the handler reads.
 
 **Reach for it when** describing a single route's typed inputs and outputs — the atom every HttpApi is built from.
 
@@ -76,7 +80,7 @@ A closed `params` schema (a struct without index signatures) must name every `:p
 
 Named bundle of related endpoints sharing a path prefix, middleware, and OpenAPI metadata. `HttpApiGroup.make("comp").add(...endpoints)` collects endpoints; `.prefix("/comp")` mounts them; `.middleware(Authorization)` applies middleware to the group; `.annotateMerge(OpenApi.annotations(...))` adds docs. Pass `{ topLevel: true }` to flatten a group's endpoints onto the root of the derived client.
 
-**Mental model.** The unit of organization and shared policy. In the derived client, a group becomes a namespace (`client.comp.getComp()`) unless `topLevel`, in which case methods sit at the root (`client.health()`).
+The group normally becomes a client namespace (`client.comp.getComp({ params: { id: 42 } })`); `topLevel` changes that namespace, not the URL. **Order matters:** `.prefix` and `.middleware` transform the endpoints already added, not later additions. The same rule applies to groups on `HttpApi`. Add the members first or a later route can miss both the prefix and the authentication middleware.
 
 ```ts
 import { HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/http-api"
@@ -110,7 +114,7 @@ export class SystemApi extends HttpApiGroup.make("system", { topLevel: true }).a
 
 Root value tying groups into one API. `HttpApi.make("my-api").add(GroupA).add(GroupB)` builds it; `.annotateMerge(OpenApi.annotations(...))` adds top-level docs (title, version, license). This single object is what you serve, generate clients from, and produce OpenAPI specs from.
 
-**Mental model.** Table of contents and source of truth. Everything downstream — server routes, typed client, docs — is *derived* from it; the contract can't drift.
+Keep the shared API free of server-only dependencies. Build the handlers separately, and test the generated document and responses together: a handler can still return a custom HTTP response.
 
 ```ts
 import { HttpApi, OpenApi } from "effect/http-api"
@@ -228,9 +232,16 @@ const page = HttpApiSchema.withHeaders({
 
 `HttpApiSchema.status` takes a numeric code or a status literal name from [HttpStatus](http-server#httpstatus): `RaiseInput.pipe(HttpApiSchema.status("Created"))` and `HttpApiSchema.status(201)` annotate the same thing, and the name survives code review better than a bare number.
 
-`WithHeaders(bodySchema, headersSchema)` makes the success/client value a branded `{ body, headers }` pair and works for streaming success bodies too. For a domain error that should remain the handler's error type while encoding selected fields into HTTP headers, pipe it through `encodeToWithHeaders({ body, headers }, { decode, encode })`. Nesting `WithHeaders` is rejected. Explicit `content-type` or `content-length` values in the returned headers override values inferred from the body; endpoint construction also rejects ambiguous response variants sharing the same status/content type.
+Declaring JSON and CSV alternatives does **not** make the server negotiate `Accept`. The handler chooses which value to return; the client decodes the corresponding variant. Similarly, annotating a byte stream `206` does not implement range handling: a real partial response must select the requested bytes and supply the appropriate range headers (see [HttpStaticServer](http-server#httpstaticserver)).
 
-In `StreamSse({ data })` mode each event is `{ id?, event, data }`, and `data` is encoded with the schema's JSON codec before it is stringified, so `Schema.Date`, `Schema.BigInt`, or `Schema.Option` values round-trip through SSE and the OpenAPI document describes their JSON form. The `id` is optional in the TypeScript type and in the OpenAPI schema, and a decoded event without an `id` omits the key rather than carrying `id: undefined`. A custom `events` schema should declare the id as `Schema.optional(Schema.String)`, not `Schema.UndefinedOr(Schema.String)`. The server writes events through `Sse.encoder`, which strips CR and LF from `id` and `event` values (and NUL from `id`), so a handler echoing caller-supplied text into them cannot inject extra fields or events; multi-line `data` is split into `data:` lines as usual. The event name `"effect/http-api/stream/failure"` is reserved: it's how a mid-stream handler failure is encoded to the client, and defining your own `events` schema with that literal fails at endpoint-construction time. `StreamSse({ ..., keepAlive: "15 seconds" })` makes the server write a `: keepalive` comment each time the interval passes while the response is open, stopping when the event stream ends; SSE clients ignore comment lines, so idle connections survive proxies and runtimes that close silent responses.
+`WithHeaders(bodySchema, headersSchema)` makes the success/client value a branded `{ body, headers }` pair and works for streaming success bodies too. To preserve a domain error type while encoding selected fields into HTTP headers, use `encodeToWithHeaders({ body, headers }, { decode, encode })`. Explicit `content-type` or `content-length` values override body metadata. Don't nest `WithHeaders`, declare two header variants for the same status, or combine a header variant with a plain one at the same status and content type. Plain JSON variants can share a status if the decoder can distinguish them.
+
+Choose the SSE shape by what callers need:
+
+- `StreamSse({ data: Schema.BigInt })` gives both handler and client a stream of **bigints**, not envelopes. The server encodes `1n` as `data: "1"` followed by a blank line. It omits `event:` because `message` is the default. OpenAPI describes the JSON wire form.
+- `StreamSse({ events })` exposes `{ id?, event, data }` for named events and IDs. Use `Schema.optional(Schema.String)` for `id`; an absent key is omitted. `Sse.encoder` strips CR/LF from `id` and `event`, strips NUL from `id`, and splits multiline `data` into `data:` lines.
+
+`keepAlive: "15 seconds"` adds periodic `: keepalive` comments until the stream ends. The event name `"effect/http-api/stream/failure"` is reserved. A mid-stream failure is encoded there as a **Cause**, including defects, not a fresh `500` response. Map failures to public data and keep internal details out of the stream. NDJSON and raw bytes lack this failure event; if completeness matters, include a final count or marker so a clean cut between records is detectable.
 
 For code generators and other tooling that inspects declared response schemas (including those from `HttpApi.reflect`), `HttpApiSchema.getResponseEncodingSchema(schema)` returns the buffered response encoding (defaulting to JSON, and for `WithHeaders` preferring the wrapper's encoding), and `HttpApiSchema.getEncodeToWithHeadersParts(schema)` returns the declared `{ body, headers }` of an `encodeToWithHeaders` schema, or `undefined`. They read declarations, not the installed codecs: no-content schemas also report the JSON default (check `isNoContent` first), streaming and upgrade schemas are outside that contract, and a multipart encoding throws.
 
@@ -238,7 +249,9 @@ For code generators and other tooling that inspects declared response schemas (i
 
 ### Streaming request payloads
 
-An endpoint can declare `HttpApiSchema.StreamUint8Array({ maxBytes? })` or `HttpApiSchema.StreamNdjson({ schema, maxBytes?, maxElementBytes? })` as its `payload`. The handler receives a lazy `Stream` that reads the body as it pulls (a decoded element stream for NDJSON). A malformed NDJSON line fails the stream with `HttpApiSchemaError` (400); exceeding `maxBytes` or `maxElementBytes` (1 MiB by default) fails it with `HttpApiPayloadTooLarge` (413), and a `content-length` over `maxBytes` is rejected before the handler runs. `HttpApiClient` sends a `Stream` payload without buffering it, `HttpApiTest` passes it through, and `OpenApi.fromApi` marks the body with `x-effect-stream`. `StreamNdjson` also works as a success response.
+`HttpApiSchema.StreamUint8Array({ maxBytes? })` and `HttpApiSchema.StreamNdjson({ schema, maxBytes?, maxElementBytes? })` give the handler a lazy body stream. `maxBytes` has **no default**. NDJSON's `maxElementBytes` defaults to 1 MiB per UTF-8 line, excluding its terminator. A declared `Content-Length` above `maxBytes` gets `413` before the handler; otherwise limits (`HttpApiPayloadTooLarge`, `413`) and malformed lines (`HttpApiSchemaError`, `400`) surface **on pull**. These statuses apply if the failure propagates before the response starts.
+
+For a bulk import, row 100 can fail after rows 1–99 have been written. Drain and validate before committing if the operation must be atomic, or make partial progress explicit and resumable. `HttpApiClient` supplies a stream to the transport, `HttpApiTest` passes it through, and OpenAPI marks the body with `x-effect-stream`. Check [Fetch upload support](http-client#fetchhttpclient) on the deployed host. For multipart, `asMultipart` persists files in scope; `asMultipartStream` exposes [parts](http-server#multipart) instead.
 
 ```ts
 import { Schema } from "effect"
@@ -256,6 +269,8 @@ export const importPunches = HttpApiEndpoint.post("importPunches", "/punches/imp
 ### Upgrades
 
 `HttpApiSchema.Upgrade({ protocol, headers? })` declares a raw HTTP/1.1 upgrade (not WebSocket, which it rejects). Requests without matching `Connection: Upgrade` / `Upgrade` headers get `426 Upgrade Required` before the payload is decoded. The endpoint may declare a buffered payload (not a streaming one), which is read before the `101`, and may list ordinary successes next to the upgrade, for a server that declines. The handler receives an `upgrade` function rather than a socket: `upgrade()`, or `upgrade({ headers })` when `headers` are declared, which yields the `Socket`; returning a success value after calling it is a defect. The client returns `{ headers, socket }` for a `101`, and `HttpApiClient.isUpgraded(result)` tells it apart from an ordinary success. The client closes the connection if the `101` headers fail to decode or the call is interrupted while taking it. Bun and Deno servers support only WebSocket upgrades.
+
+Use an upgrade-capable transport at both ends: `FetchHttpClient` rejects an `Upgrade` request before sending it. Releasing the socket reader's scope closes the connection; releasing just the writer half-closes it. If the underlying client uses `HttpClient.withScope`, that scope must stay open too.
 
 **Migration:** handlers that read `socket` from the request now call `upgrade()`. Hand-built `HttpApiClient.Upgraded` values (for example in client mocks) must include `[HttpApiClient.UpgradedTypeId]: HttpApiClient.UpgradedTypeId`, and third-party `HttpServerRequest` implementations must add `upgradeWith`.
 
@@ -335,11 +350,12 @@ export const ApiLive = HttpApiBuilder.layer(Api).pipe(
 
 ### Status mapping is part of the contract
 
-An HTTP status is a claim about what happened. Map every member of the public error union to the status that tells the truth, and let nothing else through.
+Omit `success` for an empty `204`. An explicit success schema defaults to `200`, an unannotated error schema to `500`. Use `HttpApiSchema.status` or `httpApiStatus` to change those defaults. Match the **body** too: a JSON `NotFound` and `NotFoundNoContent` both use `404`, but only the latter models an empty response.
 
 | Situation | Status | Produced by |
 | --- | --- | --- |
-| A path, query, header, or payload value fails its Schema, or a JSON body does not parse | `400`, empty body (a `400` problem with [Problem Details](#problem-details-rfc-9457) opted in) | HttpApi, before the handler runs |
+| A path, query, header, or buffered payload value fails its Schema, or a JSON body does not parse | `400`, empty body (a `400` problem with [Problem Details](#problem-details-rfc-9457) opted in) | HttpApi, before the handler runs |
+| A body exceeds its configured limit | `413` | body reader or stream consumer; see [streaming payloads](#streaming-request-payloads) |
 | The request `Content-Type` matches no declared payload encoding | `415`, plain-text body | HttpApi, before the handler runs |
 | No route matches | `404`, empty body | `HttpRouter` |
 | Credential absent, malformed, expired, or revoked | `401` | your authentication middleware |
@@ -347,17 +363,17 @@ An HTTP status is a claim about what happened. Map every member of the public er
 | The addressed resource does not exist | `404` | a declared error |
 | State or idempotency conflict: duplicate key, stale version, raise already approved | `409` | a declared error |
 | Well-formed input that current state rejects: salary outside the level's band | `422` | a declared error |
-| A response encoding failure — the handler returned a value the declared success or error schema could not encode | `500`, empty body | HttpApi — reported to `ErrorReporter` |
-| A defect — anything the endpoint did not declare | `500`, empty body | HttpApi — reported to `ErrorReporter` |
-| The request fiber was interrupted: by a client disconnect / by the server itself | `499` / `503` | `HttpServerError.causeResponse` |
+| A buffered success body or response headers fail encoding | `500`, empty body by default | HttpApi — reported to `ErrorReporter` |
+| An ordinary unhandled defect before the response starts | `500`, empty body | default server fallback |
+| Interruption alone: client disconnect / server interruption | `499` / `503` | `HttpServerError.causeResponse`; not a guarantee a peer receives it |
 
 - **Only a query that succeeded and returned nothing is "not found".** A timeout, an exhausted pool, a permission error, or a malformed row is an infrastructure fault; rendering it as `404` or `409` makes clients act on a lie. Translate storage failures at the repository ([SqlError](sql#sqlerror)) and let the rest become `500`.
 - **Do not `Effect.die` an expected failure to shrink a union.** Convert to a defect only what no caller could act on at this edge — as the [handler example](#httpapibuilder) does for a `BandViolation` that a read cannot produce. A `BandViolation` the UI must display belongs in the endpoint's `error` list.
-- **Request decoding failures are unreported; response encoding failures are not.** An invalid path param, query value, header, or payload body fails with `400` and the cause is *not* reported to `ErrorReporter` (it's a client mistake, not a server problem). A handler that returns a value the declared success or error schema cannot encode fails with `500` and *is* reported — it is a schema contract violation on the server side. The underlying `HttpApiSchemaError` is preserved as a defect so schema-error middleware (`HttpApiMiddleware.layerSchemaErrorTransform`) can still inspect it.
-- **Defects are sanitized for you.** A defect is answered with a content-free `500`; the `Cause` goes to the server log and any configured [`ErrorReporter`](../foundations/errors-option-result#errorreporter), never to the client. Do not add a catch-all that serializes `error.message` into the body.
+- **Distinguish request and response schema failures.** `HttpApiSchemaError` for invalid input is ignored by `ErrorReporter`; kinds `Body` and `ResponseHeaders` describe server encoding faults and are reported. `HttpApiMiddleware.layerSchemaErrorTransform` can change their rendering. Encoding a failed handler's error is separate: the declared error schema takes precedence, then an [HttpServerRespondable](http-server#httpserverrespondable) error may render itself; otherwise the encoding failure becomes a defect.
+- **Do not serialize arbitrary defects.** The default empty `500` is a fallback, not a sanitizer for custom responses, respondable defects or SSE failure events. Keep private diagnostics in server-side reporting.
 - **Interruption is not a failure response.** A disconnect interrupts the request fiber (`499` is for your access log only — nobody receives it); do not catch it, retry it, or count it as an error rate.
 - **The implicit `400` is not in the contract until you declare it.** `OpenApi.fromApi` lists only declared statuses, and a derived client sees an undeclared `400` as an `HttpClientError`. Add `HttpApiError.BadRequestNoContent` to `error` wherever inputs are validated; the client then fails with a typed `BadRequest` and the document lists `400`. To answer decode failures with your own body instead, implement a middleware with `HttpApiMiddleware.layerSchemaErrorTransform(service, (schemaError, { endpoint, group }) => ...)`.
-- **A public error value is an output surface.** Every field of a declared error is serialized to clients and copied into telemetry. Give public errors a stable tag plus safe identifiers; keep `cause`, driver messages, SQL text, stack traces, and anything `Redacted` on internal errors only.
+- **A public error value is an output surface.** Its encoding determines what reaches clients; logging and reporting can expose additional fields. Keep driver messages, SQL text, stack traces and internal causes out of public schemas.
 
 When a use case fails with a union wider than the endpoint declares, translate it with an exhaustive matcher so that a new member is a compile error rather than a silent `500`:
 
@@ -426,7 +442,9 @@ export const MaintenanceRoute = HttpRouter.add("POST", "/payroll/run", () =>
 
 `effect/http-api/HttpApiSecurity` — unstable
 
-Declarative security schemes: `HttpApiSecurity.bearer` (Authorization: Bearer), `apiKey({ key, in })` (header/query/cookie), `basic` (HTTP Basic). Attach to a middleware definition; HttpApi extracts and decodes the credential from each request (handing it to middleware as a `Redacted` value) and emits the matching `securityScheme` into the OpenAPI doc so the "Authorize" button works in Swagger/Scalar.
+`HttpApiSecurity.bearer`, `http({ scheme })` for a custom HTTP scheme, `apiKey({ key, in })` (header/query/cookie) and `basic` describe how to extract credentials and document them in OpenAPI. Basic supplies a username and a redacted password; the other schemes supply a `Redacted` credential.
+
+Several schemes in **one** middleware are alternatives: a typed authentication failure tries the next scheme, but a failure from the wrapped handler is propagated, not retried. **Separate** security middlewares wrap one another, so each must allow the request through.
 
 > **Warning:** **A security scheme extracts and documents; it verifies nothing.** When the header, cookie, or query key is absent or malformed, the middleware still runs and receives an *empty* credential (`Redacted.make("")`, or an empty `username`/`password` for `basic`). Rejecting it — and checking signature, expiry, issuer, audience, and revocation — is the middleware's job.
 
@@ -584,7 +602,7 @@ export const authorize = Effect.fn("authorize")(function*(action: string, tenant
 })
 ```
 
-A handler for `POST /tenants/:tenantId/raises/:id/approve` starts with `yield* authorize("raise:approve", params.tenantId)` and declares `Forbidden` in the endpoint's `error`. A request with no `Authorization` header and an invalid `:id` gets `401`, not `400`, because **middleware wraps request decoding** — an unauthenticated caller learns nothing about your validation rules; a valid token with the wrong tenant or a missing permission gets `403`, and the handler body never runs.
+A handler for `POST /tenants/:tenantId/raises/:id/approve` starts with `yield* authorize("raise:approve", params.tenantId)` and declares `Forbidden` in the endpoint's `error`. Once the route matches, a missing credential plus a schema-invalid `:id` gets `401`, not `400`, because **middleware wraps request decoding**. With valid credentials and valid input but the wrong tenant, the handler starts and its first check fails with `403` before the mutation runs.
 
 - **Declare a middleware's error once, on the middleware.** It reaches the derived client's error channel and the OpenAPI responses of every endpoint it covers; repeating it on each endpoint is noise.
 - **Never infer authorization** from route possession, a documented security scheme, an unverified claim, a phantom type, or a cast. Audit system actors and "internal" bypass paths the same way as user calls.
@@ -599,7 +617,7 @@ A handler for `POST /tenants/:tenantId/raises/:id/approve` starts with `yield* a
 
 The server side — where handlers are implemented. `HttpApiBuilder.group(api, "comp", build)` gives a typed `handlers` object whose `.handle("name", impl)` only accepts endpoints in that group, with inputs (`params`, `query`, `payload`) already decoded and return type constrained to the endpoint's `success`/`error`. `HttpApiBuilder.layer(api, { openapiPath })` turns the implemented API into router routes (and optionally publishes the OpenAPI JSON).
 
-**Mental model.** The contract enforcer. You can't implement a nonexistent endpoint, return the wrong type, or omit one — the types prevent it. Inputs arrive validated; focus purely on business logic.
+`handleRaw` skips **payload decoding only**: middleware and declared params, headers and query still run. Use it when you need the original body, for example to verify a webhook before parsing it. Both `handle` and `handleRaw` can return a custom `HttpServerResponse` instead of a success value. That bypasses the success encoder; you own the status, media type and body, and the derived client will still expect the declared contract.
 
 For a larger group, `handlers.handleAll({ endpointId: handler, ... })` registers an exhaustively typed identifier-keyed object in one call. It avoids a long fluent chain while preserving the same duplicate/missing-handler checks.
 
@@ -705,7 +723,9 @@ A handler translates one decoded request into one use-case call and returns the 
 
 Fully typed client derived from your API definition — no codegen. `HttpApiClient.make(Api, { transformClient })` produces an object mirroring your groups and endpoints: `client.comp.getComp({ params: { id } })` returns `Effect<CompRecord, EmployeeNotFound | ...>` with request encoding, middleware, and response decoding handled. Path params, query, and payload go under named keys: `{ params: { id }, payload: { ... } }`. `transformClient` sets the base URL and adds retries by composing the underlying `HttpClient`.
 
-**Mental model.** A live, type-level reflection of the server contract. Both sides share the one `HttpApi` value — renaming an endpoint or tweaking a field breaks client types immediately. If a middleware is `requiredForClient`, its `layerClient` must be provided to inject credentials.
+If middleware declares `requiredForClient: true`, supply its client Layer when building the client. Keep the transport's non-2xx responses intact: `HttpClient.filterStatusOk` would fail on `404` before HttpApi can decode it to `EmployeeNotFound`.
+
+> **Warning:** The example uses only reads, but `transformClient` applies the retry policy to **every** method, including writes. Don't call mutations through that policy unless the server deduplicates them and the body can be replayed. For a mixed API, leave retries off the shared client and apply a bounded retry only to replay-safe calls.
 
 ```ts
 import { Context, Effect, flow, Layer, Schedule } from "effect"
@@ -764,19 +784,29 @@ Options and per-call controls worth knowing:
 | Credentials for a `requiredForClient` middleware without hand-encoding them | [`HttpApiMiddleware.layerClientSecurity`](#httpapimiddleware), or `HttpApiClient.securityEncode` inside your own `layerClient` |
 | Find an endpoint's calls in traces | each call's client span is named after the method and declared path, group prefix included (`GET /comp/employees/:id`), and records that path as `url.template` |
 
-The client decodes JSON, text, bytes, and form-urlencoded responses according to the endpoint's declared encoding. Request values are encoded through the endpoint schemas *before* anything is sent, so a value that violates a check fails locally with `SchemaError`: **a typed client cannot produce malformed wire input**, which is why boundary tests need a raw request ([HttpApiTest](#httpapitest)).
+Buffered request values are encoded before dispatch, so a failed check can produce a local `SchemaError` without calling the server. Streaming input is different: encoding an element can fail during upload. For responses the client looks up the declared status first. When there are distinct decoders at that status it selects by normalized `Content-Type`; a single decoder is used without that check.
+
+| Wire result in decoded mode | What the caller sees |
+| --- | --- |
+| Declared `404`, matching error body | Typed failure such as `EmployeeNotFound` |
+| Declared `404`, malformed error body | A cause combining `HttpClientError` (`StatusCodeError`) with the decode failure |
+| Undeclared `404` or even undeclared `200` | `HttpClientError` (`DecodeError`, `undeclared status code`) |
+| Declared JSON success, malformed JSON or wrong shape | `SchemaError` from the buffered decoder |
+| Streaming success | A stream; reading it can still fail after the call succeeds |
+
+`response-only` bypasses status and body decoding; consume or release the body yourself. `decoded-and-response` does not make a second copy of the body. For explicit ownership use `HttpApiClient.makeWith(Api, { httpClient: HttpClient.withScope(client), baseUrl })` and keep the call and body consumption inside the [same scope](http-client#response-lifetimes-and-withscope).
 
 Path parameters equal to `.` or `..` are rejected so they cannot rewrite the request path through URL normalization, and path-parameter regex constraints are not emitted into client URLs or OpenAPI paths.
 
 **Migration:** client spans used to be named after the method alone (`GET`). Update dashboards, alerts, and sampling rules to the `GET /comp/employees/:id` form or to `url.template`, or provide `HttpClient.SpanNameGenerator` with `(request) => request.method` to keep the old names ([HTTP client tracing](http-client#tracing-span-names-and-baggage)).
 
-**Reach for it when** consuming an `HttpApi` from another service or frontend and wanting a typed client that can never silently drift from the server.
+**Reach for it when** consuming an `HttpApi` from another service or frontend and wanting a typed client derived from the shared contract.
 
 ## HttpApiClientError
 
 `effect/http-api/HttpApiClientError` — unstable
 
-`HttpApiClientError.wrap(effect)` replaces the `HttpClientError` and `Schema.SchemaError` failures of an `HttpApiClient` call with one serializable `HttpApiClientError { kind, status? }`, and leaves declared endpoint and middleware errors unchanged. `kind` is the `HttpClientError` reason tag (`TransportError`, `StatusCodeError`, `DecodeError`, …) or `"SchemaError"`, and `status` is the response status when there was one. The encoded error has no URL, headers, body, or cause, so it is safe to send to a browser or embed in a server-rendered page. When an error response body also fails to decode, it keeps the `StatusCodeError` and its status.
+`HttpApiClientError.wrap(effect)` replaces `HttpClientError` and `Schema.SchemaError` failures with a serializable `HttpApiClientError { kind, status? }`. Other errors pass through unchanged. `kind` is the HTTP reason tag or `"SchemaError"`. Only an `HttpClientError` carrying a response supplies `status`: a malformed success can become `SchemaError` **without** `200`, while a malformed declared error keeps `StatusCodeError` **with** its status. The encoded wrapper omits URL, headers, body and cause; review the separate domain errors before sending those to a browser.
 
 ```ts
 import { Effect, Schema } from "effect"
@@ -801,7 +831,7 @@ Keep the full `HttpClientError` where server code logs or retries the failure; w
 
 OpenAPI 3.1 generator and annotation toolkit. `OpenApi.fromApi(api)` returns a complete spec object derived from endpoints, schemas, errors, and security. `OpenApi.annotations({ title, version, description, license, ... })` attaches metadata; services (`OpenApi.Title`, `Version`, `Servers`, `Summary`, `Deprecated`, `Exclude`, `Transform`) override anything down to a single parameter. When several security middlewares are stacked on an endpoint, the document requires all of them (one combined security requirement), matching the server; optional parameters and headers are not marked nullable, and `includeAnnotationKey` copies selected custom schema annotations (such as `x-*` vendor extensions) into the output.
 
-**Mental model.** Docs are a *projection* of the same definition — not a parallel artifact kept in sync by hand. Because the spec comes from live Schemas, request/response shapes in the docs are always correct. Results are fresh clones even when the compiler cache is hit, so mutating one returned spec does not contaminate a later `fromApi` call.
+OpenAPI describes the declared wire contract, not runtime behavior inferred from handlers. It cannot discover an undeclared status on a custom response. Results are fresh clones even when the compiler cache is hit, so mutating one returned spec does not contaminate a later `fromApi` call.
 
 ```ts
 import { OpenApi } from "effect/http-api"
@@ -819,14 +849,14 @@ Facts that decide how you use the document:
 - **Objects are closed here, open there.** `fromApi` generates object schemas with `onExcessProperty: "error"`, so struct bodies carry `additionalProperties: false`. A bare `Schema.toJsonSchemaDocument` call leaves objects open (`additionalProperties: true`) unless you pass the same option. Decoding is a separate matter: by default the server decodes with Schema's default parse options, so an unknown request property is dropped before the handler sees the payload, not rejected. To make the server enforce what the document advertises, annotate the API with [`HttpApi.ParseOptions`](#httpapi) `{ onExcessProperty: "error" }`.
 - **`QUERY` operations sit under an extension.** OpenAPI 3.1 has no `query` field, so `fromApi` emits an [`HttpApiEndpoint.query`](#httpapiendpoint) operation under `paths[path]["x-oai-additionalOperations"].QUERY`. Swagger UI, Scalar, and generators that do not read that extension will not show it; `@effect/openapi-generator` reads both the extension and OpenAPI 3.2's native `query` field.
 - **Only identified schemas become components.** A schema with an `identifier` annotation is emitted once under `components.schemas` and referenced by `$ref`; anonymous structs are inlined at each use. A `Schema.Class` named `CompRecord` appears as `CompRecordEncoded`, because the document describes the encoded side. Name the DTOs you want codegen tools to reuse.
-- **Optionality mirrors the encoded schema.** A path parameter, query parameter, or response header is marked optional in the document precisely when the corresponding field is optional on the schema's encoded side (`Schema.optional`, etc.) — the same flag that decoding uses, so the document never drifts from runtime behavior.
+- **Path parameters are always required** in OpenAPI. Query parameters and headers use the encoded field's optionality; an optional key is not the same as a required nullable value.
 - **Generation is deferred.** The `openapiPath`, Swagger, and Scalar routes build the document on the first request and memoize it, so startup stays cheap — and a generation defect (duplicate `operationId`, conflicting security scheme, invalid component key) surfaces on that first request, not at boot. Call `OpenApi.fromApi(Api)` in a test to move the failure into CI.
 - **Overrides apply last.** Endpoint-level `OpenApi.Override` and `OpenApi.Transform` annotations run after schema generation, so a transform sees — and may rewrite — the finished operation, including its generated request and response schemas.
 - **Assert semantics, not snapshots.** Check the facts a consumer depends on — path, method, parameter locations, security requirement, media types, each declared status — instead of snapshotting the whole document, whose key order and component layout are not a contract.
 
 Official guide: [Schema to JSON Schema](https://effect.website/docs/v4/schema/json-schema) — how `identifier` annotations become shared definitions (its "Generation Options" section describes an `additionalProperties` option; HttpApi uses `onExcessProperty` instead).
 
-**Reach for it when** you need an OpenAPI document for external consumers, codegen, or API gateways — guaranteed to match what you actually serve.
+**Reach for it when** you need an OpenAPI document for external consumers, codegen, or API gateways based on your declared endpoints.
 
 ## HttpApiSwagger
 
@@ -866,7 +896,7 @@ const DocsRoute = HttpApiScalar.layer(Api, { path: "/docs" })
 
 In-memory testing — no socket, no port. `HttpApiTest.groups(Api, ["comp"])` wires selected groups' handlers to a generated client through the *real* request encoding, routing, response encoding, and client decoding pipeline, then returns the typed client. Call endpoints exactly as in production and assert on results. Unselected groups get placeholder handlers that fail if called, keeping tests scoped.
 
-**Mental model.** Full HttpApi round-trip with the network removed — exercises schema validation, status mapping, and middleware for real, while staying fast and deterministic.
+Supply the selected groups' handlers, the API's middleware (including required client middleware), platform services and a `Scope`. Each call gets a child request scope. A streamed response keeps it open through body consumption; the client scope closes any unread bodies. Streaming uploads are pulled as the handler reads. The test transport does not simulate a socket disconnect or draining an unread upload.
 
 ```ts
 import { assert, it } from "@effect/vitest"
@@ -901,8 +931,8 @@ it.layer(TestServices)("Comp API", (it) => {
 | --- | --- | --- | --- |
 | 1. Compile | `tsc` over the API, the complete handler Layers, the derived client, and the root Layer | the contract, handlers, and wiring agree | any runtime behavior |
 | 2. Document | targeted assertions on `OpenApi.fromApi(Api)` | published paths, parameters, security, media types, and statuses | that the server behaves that way |
-| 3. In process | `HttpApiTest.groups` | codecs, routing, middleware, status mapping, typed errors | malformed input (the typed client cannot send it), sockets, disconnects |
-| 4. Raw wire | `HttpRouter.toWebHandler` with a hand-built `Request`, or a real listener on port `0` | malformed JSON, wrong `Content-Type`, bad headers, invalid params, streaming, disconnect, listener release | that the deployed artifact starts |
+| 3. In process | `HttpApiTest.groups` | codecs, routing, middleware, status mapping, typed errors | arbitrary wire input, sockets, disconnects |
+| 4. Raw requests | `HttpRouter.toWebHandler` with a hand-built `Request`; a real listener on port `0` for socket tests | malformed JSON, wrong `Content-Type`, bad headers, invalid params, streaming; only a listener proves disconnect and port release | that the deployed artifact starts |
 | 5. Artifact | the built bundle or container, launched as in production | packaging, config, and startup | — |
 
 A direct call to a service method is evidence about that service, not about HTTP. To show *where* validation lives, send an invalid value over the raw wire and assert both the `400` and that the dependency behind the handler was never touched:
@@ -968,4 +998,4 @@ For a secured mutation, cover every declared status, and the tenant and permissi
 
 **Reach for it when** testing handlers, schema round-trips, error mapping, or middleware — fast, faithful, without standing up a server.
 
-> **Tip:** Full arc: define endpoints with `HttpApiEndpoint`, bundle with `HttpApiGroup`, assemble with `HttpApi`; annotate HTTP facets with `HttpApiSchema` and errors with `HttpApiError`/`HttpApiSecurity`/`HttpApiMiddleware`; implement on the server with `HttpApiBuilder` and serve via `HttpRouter`; consume with the derived `HttpApiClient`; publish docs with `OpenApi` + `HttpApiSwagger`/`HttpApiScalar`; test in memory with `HttpApiTest`. One definition — every consumer in lockstep.
+> **Tip:** Define endpoints with `HttpApiEndpoint`, bundle with `HttpApiGroup`, assemble with `HttpApi`. Use `HttpApiSchema` for wire formats, `HttpApiError` for standard errors and `HttpApiSecurity` with `HttpApiMiddleware` for authentication. Implement with `HttpApiBuilder`, serve via `HttpRouter`, consume with `HttpApiClient`, publish with `OpenApi` + `HttpApiSwagger`/`HttpApiScalar`, and test in memory with `HttpApiTest`.

@@ -1,9 +1,10 @@
 # Deep Dives
 
-Long-form guides build a working mental model across related Effect APIs. They complement the concise, module-by-module handbook chapters and include larger examples, operational guidance, and design tradeoffs.
+Pick a guide by the decision you face. For example, if a save succeeds but the next read fails, should the editor clear the draft? The Effect UI guide runs that case. If you already have a React app, start with the Atom guide instead.
 
 ## Available guides
 
+- [Effect UI: Shared State and Remote Data](effect-ui-shared-state-and-remote-data) pairs a ticket editor with three executable tests. Share a preference, keep two readers on one RPC per account, and protect an edit when the server revision changes.
 - [Reactivity — From Atoms to Mastery](reactivity-from-atoms-to-mastery) — follow `Reactivity`, `Atom`, `AtomRegistry`, `AsyncResult` (including combined stale values), `AtomRef`, hydration, and React integration from the dependency graph through a complete Todos feature. It assumes the Effect/Layer basics and is designed for application developers building reactive clients or SSR UI.
 - [Adopting Effect in an Existing TypeScript Codebase](adopting-effect-in-an-existing-codebase) — audit a Promise-based service, pin its behavior with characterization tests, migrate leaf-first behind an unchanged contract, and keep exactly one seam where Promise meets Effect.
 - [Anatomy of a Real Effect Application](anatomy-of-a-real-effect-application) — compose domain schemas, errors, services, Layers, configuration, resources, observability, an entrypoint, shutdown, and tests into one application.

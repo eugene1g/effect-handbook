@@ -6,7 +6,7 @@
     "tag": "effect@4.2.1",
     "commit": "97bb35b0d030a3423dd7ddb3517adfe7a1e4592b",
     "publishedAt": "2026-12-06T19:50:15.679Z",
-    "auditedAt": "2026-12-07"
+    "auditedAt": "2026-12-12"
   },
   "tools": {
     "node": ">=26 <27",

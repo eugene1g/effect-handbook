@@ -1,20 +1,19 @@
 # AI & Language Models
 
-`effect/ai` provides a provider-agnostic AI toolkit. Business logic depends on `LanguageModel.LanguageModel` from context; a concrete provider (OpenAI, Anthropic, Amazon Bedrock, OpenRouter, or any OpenAI-compatible endpoint) is injected as a `Layer`. Schemas validate structured outputs and tool parameters, streaming is a `Stream`, errors are typed, and all calls are traced. Swapping providers requires changing a Layer, not application code. For fixed-answer judgments (a label, a rating on a scale, or a probability) there is a second, narrower service, [`DecisionModel`](#decisionmodel), with its own providers, and speech-to-text has its own service, [`TranscriptionModel`](#transcriptionmodel).
+Choose by the result the caller needs. Use [`LanguageModel`](#languagemodel) for text, structured output or tool calls; [`Chat`](#chat) to carry history between rounds; [`DecisionModel`](#decisionmodel) for named judgments over one input; [`EmbeddingModel`](#embeddingmodel) for vectors; and [`TranscriptionModel`](#transcriptionmodel) for speech. Inject a provider `Layer` at the application edge. The service interface is portable; support for particular schemas, tool combinations, media and finish reasons is not. Check the [provider contracts](#provider-packages) before switching.
 
 Model Context Protocol servers built from the same tools, and `McpClient` for consuming another server's tools as a `Toolkit`, are on [MCP Servers](mcp).
 
 > **Official companions:** The release-matched [AI examples](https://github.com/Effect-TS/effect/tree/effect%404.2.1/ai-docs/src/71_ai) cover language-model calls, tools, and stateful chat. The broader [AI documentation source tree](https://github.com/Effect-TS/effect/tree/effect%404.2.1/ai-docs/src) and [`LLMS.md`](https://github.com/Effect-TS/effect/blob/effect%404.2.1/LLMS.md) are the official executable corpus and coding-agent entry point.
 
-> **Note:** Every example below assumes a provider client Layer built from `Config`. Providers need an `HttpClient` — you choose which one (here `FetchHttpClient`):
+> **Note:** Providing a model can leave a provider client in the requirements. Supply that client and its transport separately. For example, OpenAI over `FetchHttpClient`:
 
 ```ts
 import { Config, Layer } from "effect"
 import { OpenAiClient } from "@effect/ai-openai"
 import { FetchHttpClient } from "effect/http"
 
-// Reads OPENAI_API_KEY from your ConfigProvider; the key is Redacted, so it
-// never leaks into logs. Provide an HttpClient for the provider to use.
+// Redacted hides the wrapper's value during inspection, not raw HTTP traffic.
 const OpenAiClientLayer = OpenAiClient.layerConfig({
   apiKey: Config.Redacted("OPENAI_API_KEY")
 }).pipe(Layer.provide(FetchHttpClient.layer))
@@ -62,15 +61,15 @@ const recommendRaise = Effect.fn("recommendRaise")(function*(reviewNotes: string
   return response.value // typeof RaiseRecommendation.Type, fully decoded
 })
 
-// Provide a concrete provider at the edge. `.model(...)` returns a Model
-// (a Layer) carrying the OpenAI client requirement — swap this one line to
-// switch providers, no business-logic changes.
+// The Model layer still needs OpenAiClient. Provide that client at the edge.
 const program = draftReviewSummary("…").pipe(
   Effect.provide(OpenAiLanguageModel.model("gpt-5.2"))
 )
 ```
 
-**An empty reply is a failure unless you allow it.** By default `generateObject` fails with a `StructuredOutputError` when the model returns no text. Pass `allowEmpty: true` when "nothing to extract" is a legitimate answer: empty or whitespace-only text then yields `Option.none()`, and valid output `Option.some(value)`; nonempty text that does not decode still fails. Only the literal `true` types `value` as `Option<A>` (`LanguageModel.ExtractObjectValue` computes it); a widened `boolean` types it as `A | Option<A>`. `Chat.generateObject` accepts the same option.
+**One call is one generation round.** Resolving a tool does not ask the model to read its result. A tool-only reply can run the handler, then fail `generateObject` with `AiError` / `StructuredOutputError` because there is no text to decode. For mandatory evidence, [retrieve first](../deep-dives/building-a-production-ai-capability#build-a-provider-neutral-service) or run a separate synthesis round with the results in history. Do not blindly retry a failed decode after a write.
+
+**An empty reply is a failure unless you allow it.** With `allowEmpty: true`, empty or whitespace-only text yields `Option.none()` and valid output `Option.some(value)`; nonempty invalid output still fails. Only the literal `true` types `value` as `Option<A>` (`LanguageModel.ExtractObjectValue`); a widened `boolean` gives `A | Option<A>`. `Chat.generateObject` accepts the same option. Inspect `finishReason` and `toolCalls`: `None` alone does not mean “nothing found.”
 
 ```ts
 import { Effect, Option, Schema } from "effect"
@@ -100,7 +99,7 @@ import { OpenAiLanguageModel } from "@effect/ai-openai"
 const summaryTokens = LanguageModel.streamText({
   prompt: "Draft talking points for a promotion case as a bulleted list."
 }).pipe(
-  // Each chunk is a Response part: text-start, text-delta, finish, tool-call…
+  // This text-only projection drops finish reasons, usage and tool events.
   Stream.filter((part): part is Response.TextDeltaPart => part.type === "text-delta"),
   Stream.map((part) => part.delta),
   Stream.provide(OpenAiLanguageModel.model("gpt-5.2"))
@@ -126,18 +125,20 @@ const draft = LanguageModel.generateText({ prompt: "Summarize this review cycle.
 
 ### Tool-call resolution: concurrency and manual dispatch
 
-When the `toolkit` you pass carries handlers, `generateText`, `generateObject`, and `streamText` resolve the model's tool calls **during the call**: parameters are decoded, handlers run, and the results come back in `response.toolResults`. Two options on every generation call govern that step.
+With a nonempty toolkit, `toolChoice` defaults to `"auto"` (without tools, `"none"`). `"required"`, `{ tool: name }` and `{ oneOf: names, mode? }` steer provider selection, not authorization. Automatic resolution runs eligible local handlers during generation. Inspect `response.toolResults` or streamed `tool-result` parts; the original call's parameters are typed `unknown`, not the handler's decoded input.
 
 | Option | Default | Rule |
 | --- | --- | --- |
 | `concurrency` | `"unbounded"` | **Set a number whenever a handler touches a rate-limited or stateful dependency**, because one model turn may request many tool calls and they all start at once by default. |
-| `disableToolCallResolution` | `false` | **Pass `true` when the application must run its own gates (authorization, approval, idempotency claim) before any handler executes.** The tools are still advertised to the model; no handler runs. |
+| `disableToolCallResolution` | `false` | Pass `true` to inspect **new local calls** before dispatch. It does not stop provider-executed tools or approval decisions already in the prompt. |
 
-With `disableToolCallResolution: true` under the default strict validation, user-tool `params` stay in their **JSON encoding**, typed as `Schema.Json` (a malformed call still fails with `InvalidOutputError`). Decode with `Schema.toCodecJson(tool.parametersSchema)` before passing arguments to typed authorization or policy code. No handler result is produced, and handler errors and handler services drop out of the call's error and requirement types. Dispatch a call yourself through the toolkit's `handle(name, jsonParams, toolCallId?, parseOptions?)`, which decodes the JSON parameters, runs the handler, and returns a `Stream` of `{ result, encodedResult, modelOutput, isFailure, failureOrigin, preliminary }` values: preliminary results first, then the final one (`modelOutput` is set only on a final success whose handler or tool supplied model-facing parts; see [Tool](#tool)). Pass the original JSON to `handle`, not the decoded domain value: a `Schema.Date` parameter, for example, travels as an ISO string, and an omitted optional parameter you construct yourself is `null` rather than `undefined`. The optional `SchemaAST.ParseOptions` tune the parameter decode; `{ onExcessProperty: "error" }` rejects arguments the schema does not declare. With `failureMode: "error"` a parameter failure fails the returned Effect and a handler failure fails the stream instead of producing a final value.
+**Check history first.** Pending approvals are resolved before contacting the provider, even with resolution disabled. Without the necessary toolkit they can fail with `ToolkitRequiredError`. Start a proposal-only request from a fresh prompt or trusted history without pending decisions. Never trust a client-supplied approval response.
+
+With disabled resolution and default strict validation, user-tool `params` stay in **JSON encoding** (`Schema.Json`). Malformed calls can still fail with `InvalidOutputError`. Decode with `Schema.toCodecJson(tool.parametersSchema)` before typed authorization. Pass the original JSON, not a decoded `Date` or other domain value, to `handle(name, jsonParams, toolCallId?, parseOptions?)`. Its fourth argument accepts `{ onExcessProperty: "error" }` to reject undeclared fields. `handle` decodes again and starts the handler; it does not enforce approvals. With `failureMode: "error"`, bad parameters fail the outer Effect and a handler failure fails the result stream.
 
 For an application-owned validation loop, combine `disableToolCallResolution: true` with `toolCallValidation: "deferred"`. Model-generated calls then carry `unknown` parameters and may name undeclared tools, even without a toolkit. Validate the name and decode/normalize the arguments before authorization or dispatch. Strict validation remains the default; provider-executed calls remain validated in deferred mode too. Anthropic, OpenAI, and OpenAI-compatible providers support this option. Deferring validation is not permission to execute arbitrary names or arguments.
 
-Every failure is tagged with the phase that produced it, a `Tool.FailureOrigin`: `"parameters"` (arguments did not decode), `"handler"` (the handler failed), or `"result"` (the handler's output failed to validate or encode). A returned failure carries it as `failureOrigin`; a raised one carries it as the `Toolkit.FailureOrigin` annotation on its `Cause`, read with `Context.get(Cause.annotations(cause), Toolkit.FailureOrigin)`. Use it to tell "the model sent bad arguments" from "the tool broke" without parsing messages.
+At the `handle` boundary, distinguish `Tool.FailureOrigin` phases `"parameters"`, `"handler"` and `"result"`. Check `failureOrigin` on a returned failure or `Context.get(Cause.annotations(cause), Toolkit.FailureOrigin)` on an annotated cause. This reference defaults to `"result"` when absent. It is not a universal classifier for provider errors, and automatic `tool-result` parts do not expose `failureOrigin`.
 
 ```ts
 import { Effect, Schema, Stream } from "effect"
@@ -170,6 +171,7 @@ const proposeAndSubmit = Effect.fn("proposeAndSubmit")(function*(notes: string) 
   })
 
   const requestIds: Array<string> = []
+  if (response.finishReason !== "tool-calls") return requestIds
   for (const call of response.toolCalls) {
     const params = yield* Schema.decodeUnknownEffect(
       Schema.toCodecJson(SubmitRaise.parametersSchema)
@@ -189,7 +191,7 @@ const proposeAndSubmit = Effect.fn("proposeAndSubmit")(function*(notes: string) 
 })
 ```
 
-> **Note:** When a response finishes with an incomplete reason (anything other than `"stop"`, `"tool-calls"`, or `"pause"` — for example `"length"`), automatic resolution does not start handlers. Each executable tool call instead receives a synthesized failed result of type `"execution-interrupted"` so the history stays well-formed for the next provider request.
+> **Incomplete generation is not rollback.** For non-streaming replies, a finish other than `"stop"`, `"tool-calls"` or `"pause"` prevents automatic dispatch of new executable calls; they get failed `"execution-interrupted"` results. Streams look ahead one provider chunk. An incomplete finish in that window prevents dispatch, but a later one can interrupt handlers already running. Completed results and emitted approval requests remain; unresolved executable calls get interrupted results. A missing finish is not itself a guard. Reconcile any possible writes.
 
 > **Note:** Calls to a [client-executed tool](#client-executed-tools) are never resolved, even with resolution enabled: they appear in `response.toolCalls` without a result, and `Chat.streamText` stops its step loop there so the application can answer them.
 
@@ -250,26 +252,35 @@ class AgentTurnLimit extends Schema.TaggedError<AgentTurnLimit>()("AgentTurnLimi
   turns: Schema.Int
 }) {}
 
+class AgentPaused extends Schema.TaggedError<AgentPaused>()("AgentPaused", {
+  reason: Schema.String
+}) {}
+
 const runHrbpAgent = <Tools extends Record<string, Tool.Any>>(
   question: string,
-  tools: Toolkit.Toolkit<Tools>,
-  maxTurns = 6
+  tools: Toolkit.Toolkit<Tools>
 ) =>
   Effect.gen(function*() {
+    const maxTurns = 6
     const session = yield* Chat.fromPrompt([
       { role: "system", content: "Use tools to ground every comp answer in real band data." },
       { role: "user", content: question }
     ])
     for (let turn = 1; turn <= maxTurns; turn++) {
       const response = yield* session.generateText({ prompt: [], toolkit: tools, concurrency: 4 })
-      // Tool calls were executed and their results added to history for us.
-      if (response.toolCalls.length === 0) return response.text // final answer
+      const { toolCalls, toolResults, finishReason } = response
+      if (finishReason === "stop" && toolCalls.length === 0 && response.text.trim().length > 0) return response.text
+      // Don't ask again while a human or a client still owes an answer.
+      if (finishReason !== "tool-calls" || toolCalls.length === 0 ||
+        !toolCalls.every((call) => toolResults.some((r) => r.id === call.id && !r.preliminary))) {
+        return yield* new AgentPaused({ reason: finishReason })
+      }
     }
     return yield* new AgentTurnLimit({ turns: maxTurns })
   })
 ```
 
-**Streaming multi-round turns.** `session.streamText` calls the model once by default. Its options (`Chat.StreamTextOptions`) add `maxSteps`: while a round ends with `finish` reason `"tool-calls"` and every call in it got a final result, the chat calls the model again with the updated history, up to `maxSteps` rounds in one stream. The loop also stops at a round that needs no tools, an incomplete finish, or a call left unanswered (a [client-executed tool](#client-executed-tools) or an approval request). Each round ends with its own `finish` part, so sum usage over every `finish` you see, and history records each round in order, including the partial output of an interrupted one.
+**Streaming multi-round turns.** `session.streamText` defaults to one step. With `maxSteps`, it continues only after a `"tool-calls"` finish with at least one call and a final result for every call. Failed results count; progress updates, approvals and unanswered [client calls](#client-executed-tools) do not. Reaching the limit ends the stream **without a turn-limit error**. Account for each round's `finish` before filtering to text; the last round can consist entirely of tool activity.
 
 ```ts
 import { Effect, Stream } from "effect"
@@ -287,11 +298,12 @@ const streamAgentAnswer = (question: string) =>
 
 **History rules.**
 
-- **`Chat` is in-process session state, not a store.** Its history `Ref` has no tenant, version, or concurrency control; wrap it, or use `Chat.makePersisted({ storeId })` / `Chat.layerPersisted` over a durable `BackingPersistence` layer (see [Persistence](../tooling/persistence)), when several requests or processes can touch one conversation. A stored history that no longer decodes fails with a typed `PersistenceError`, not a defect.
+- **One session serializes generation**, holding a permit until the stream scope closes. Separate instances, direct `Ref` edits and other processes do not share this lock. Serialize load → generate → save per tenant and conversation or use versioned writes. Non-streaming calls update history on success; stream release can retain partial output even on failure or interruption.
+- **Persistence is separate.** Use `Chat.makePersisted({ storeId })` / `Chat.layerPersisted` with [Persistence](../tooling/persistence). A lookup can fail with `ChatNotFoundError` or `PersistenceError`; explicit `save` exposes persistence failure. Automatic saves run in finalizers, even after a failed turn, and turn save failures into defects.
 - **Persisted chats depend on the backing key layout.** Persistence stores are isolated under `<storeId>:<key>` keys. Histories that `Chat.layerPersisted` wrote on a `KeyValueStore` backing (`Persistence.layerKvs` / `layerBackingKvs`) under the earlier `<storeId><key>` layout are **not read back** and are not migrated or removed automatically; on Redis only store ids containing `%` or `:` are affected. Copy old keys to the new layout before upgrading if chat history must survive — see [Persistence](../tooling/persistence#persistence).
 - **Exported history is a persisted format.** `exportJson` keeps text parts, provider options, and files generated by the model when a response is folded back into the prompt, so a rehydrated session replays the same context. `Prompt.FilePart` bytes and URLs are encoded as tagged `{ _tag: "Uint8Array", base64 }` and `{ _tag: "URL", href }` objects that decode back to their original types. Tool results inside that history hold the JSON encoding of the schema chosen by their `isFailure` flag (see [Tool](#tool)), so a `Schema.Date` result is stored as an ISO string; review stored histories when a tool's success or failure schema changes.
 - **Completed approvals stay in the response.** When a turn resolves a previously approved or denied tool call, the finished result is retained in that response — from `generateText`, and from `streamText` as parts emitted before the provider's output, including with `disableToolCallResolution: true` — so `Chat` records it and later turns do not execute the approved tool again. In history, those results go into a tool message placed **before** the assistant message of the turn that resolved them, so the call's result never follows the model's later answer.
-- **Keep incomplete turns out of later prompts.** If a turn fails, times out, or is interrupted mid-stream, persist that status and rebuild future context only from turns that reached a terminal `finish` part.
+- **Decide which turns are reusable.** Auto-save is not a completeness check. If you require a clean finish, persist status separately and rebuild from accepted turns. A provider failure after a tool write can leave stale approval history; guard the write with an application idempotency key.
 
 **Reach for it when** building a chatbot or agent that needs memory across turns, or needs save/restore of conversation state. For one-shot calls, plain `LanguageModel` is sufficient.
 
@@ -301,7 +313,7 @@ const streamAgentAnswer = (question: string) =>
 
 A single typed function the model can call. Bundles a name, a description (shown to the model), a `parameters` `Schema` the model fills in, and a `success` `Schema` for the handler's result. Parameters are validated on the way in; results on the way out. Both cross the boundary through the schema's **JSON codec** (`Schema.toCodecJson`): a `Schema.Date` parameter accepts the ISO string a model or MCP client sends, and a `Schema.Date` or `Schema.BigInt` result reaches the model, MCP clients, and `Chat.exportJson` as JSON. Provider-executed tools keep the provider's own payload.
 
-`Tool.make(name, { … })` defines user tools (handler required). `Tool.providerDefined` wraps server-side provider tools (web search, code interpreter — no handler needed). `failureMode: "error"` (default) routes handler failures to the effect's error channel; `"return"` feeds the error back to the model as a tool result. Annotate parameters with `.annotate({ description })` for better model guidance.
+`Tool.make` defaults to a server tool with `Tool.EmptyParams`, `Schema.Void` success, `Schema.Never` domain failure and `failureMode: "error"`. Declare execution-time services with `dependencies` or `.addDependency(...)`; they are separate from services captured when building the handler layer. `execution: "client"` needs no local handler. `Tool.providerDefined` describes a provider's built-in tool; it needs a handler only with `requiresHandler: true`.
 
 `toModelOutput: (result) => parts` sends text and file parts (`Prompt.ToolModelOutputPart`, for example a rendered chart image) to the model in place of the encoded result, while the application still receives the typed result; Anthropic, OpenAI Responses, and OpenRouter send native content items, while OpenAI-compatible APIs and Amazon Bedrock send text with a placeholder per file (`Prompt.toolModelOutputToText`). `Tool.make` and `Tool.dynamic` accept it. `McpServer` uses the same parts as the tool result's `content` (see [MCP Servers](mcp#mcpserver)). A tool whose parameters do not produce a JSON Schema object — `Schema.Struct({})`, say — fails with an `UnsupportedSchemaError` that names the tool; use `Tool.EmptyParams` instead.
 
@@ -340,20 +352,20 @@ const LookupCompBand = Tool.make("LookupCompBand", {
 
 ### Failure results and their wire format
 
-A tool call ends in one of four shapes, and the encoded form of each is a **persisted contract** once it lands in a `Chat` history or your own store.
+For local calls that produce a final result, these four shapes become a **persisted contract** in history. With `failureMode: "error"` (default), a handler's declared failure instead propagates in the error channel. With `"return"`, it can be included in the next prompt. Result encoding can still fail the stream with `AiError` / `ToolResultEncodingError` in either mode.
 
 | Outcome | `isFailure` | Value in `result` | Encoded with |
 | --- | --- | --- | --- |
 | Handler succeeded | `false` | the `success` type | JSON codec of the `success` schema |
 | Handler failed with the declared `failure` type (`failureMode: "return"`) | `true` | the `failure` type | JSON codec of `Tool.failureResultSchema(tool)` |
 | Framework or handler produced an `AiError` (`failureMode: "return"`) | `true` | `AiError.AiError` | JSON codec of `Tool.failureResultSchema(tool)` |
-| Call was denied by an approval response, or never ran because the response finished incomplete | `true` | `Tool.ExecutionFailure` — `{ type: "execution-denied" \| "execution-interrupted", reason }` | JSON codec of `Tool.failureResultSchema(tool)` |
+| Approval denied, or incomplete finish prevented or interrupted execution | `true` | `Tool.ExecutionFailure` — `{ type: "execution-denied" \| "execution-interrupted", reason }` | JSON codec of `Tool.failureResultSchema(tool)` |
 
 - **Declare `failure` when the model should see a domain error.** `Tool.make(name, { failure: BandNotFound, failureMode: "return" })` types the handler's error channel; `failureMode: "error"` keeps the same failure in the Effect error channel instead.
 - **`Tool.failureResultSchema(tool)` is `Schema.Union([AiError.AiError, tool.failureSchema, Tool.ExecutionFailure])`.** Use it, not the bare `failure` schema, when you decode stored failed results.
 - **The codec is selected by `isFailure`, never guessed from the value.** A tool with `success: Schema.Number` and `failure: Schema.NumberFromString` stores a failed `404` as `"404"`.
 - **`Tool.FailureResult` and `Tool.Result` include `Tool.ExecutionFailure` in both failure modes**, so an exhaustive narrowing of a failed result has one more case. (`Response.ToolResultPart(...)` is typed as a `Schema.Codec` rather than a `Schema.decodeTo`; this only matters if you wrote that type out.)
-- **`Schema.Void` encodes to `null`.** A tool without a `success` schema (or with `Schema.Void`) has `encodedResult: null`, not `undefined`.
+- **`Schema.Void` encodes to `null`.** This is the `Tool.make` default. `Tool.dynamic` instead defaults to JSON success. A raw JSON Schema supplied to `Tool.dynamic` advertises a shape but `handle` passes those arguments through without local validation. Validate them yourself or supply an Effect Schema.
 - **Parameter validation follows `failureMode` too.** A call whose arguments do not decode produces `ToolParameterValidationError` (`toolName` and `description` only — the rejected arguments are no longer attached as `toolParams`). Under `"error"` the generation fails with that `AiError`; under `"return"` the error goes back to the model as a failed tool result so it can correct the call. Either way the handler does not run.
 
 > **Note:** `Tool.dynamic(name, { parameters })` accepts a Schema **or** a raw JSON Schema for tools discovered at runtime (for example from an MCP server). After `tool.setParameters(schema)` the replacement schema is what gets advertised to the model. A tool annotated `.annotate(Tool.Strict, true)` needs an Effect Schema to be served over MCP: `McpServer.toolkit` / `registerToolkit` dies at registration on a strict dynamic tool whose parameters are raw JSON Schema, because the server could not enforce strictness on it. Annotate intent with `Tool.Title`, `Tool.Readonly`, `Tool.Destructive`, `Tool.Idempotent`, and `Tool.OpenWorld`; `McpServer` forwards them as MCP tool hints. `Tool.Destructive` defaults to `true`, but a `Tool.Readonly` tool without an explicit `Tool.Destructive` is listed with `destructiveHint: false`.
@@ -397,7 +409,7 @@ const ToolsLayer = Tools.toLayer({
 
 `effect/ai/Toolkit` — unstable
 
-A typed bundle of tools plus their handler implementations. `Toolkit.make(...tools)` groups any number of `Tool`s; `toolkit.toLayer(...)` produces a `Layer` satisfying every handler. The framework decodes parameters, invokes the right handler, validates the result, and feeds it back to the model automatically.
+`Toolkit.make(...tools)` groups definitions, not implementations. `toolkit.of` type-checks a handler record, `toHandlers` builds a Context, and `toLayer` supplies the required handlers. Pass a toolkit directly to generation to require its handlers from context, or `yield*` it first to capture them. A result is available to the application now and to the model only in a subsequent prompt.
 
 Handlers are plain Effects and can yield other services. `Toolkit.merge` combines toolkits. A handler is interrupted when its result stream closes, including early termination, and the stream waits for that interruption to finish: a defect raised by the handler's interrupt finalizers fails the stream instead of being discarded. Preliminary results are buffered without limit unless you provide `Toolkit.PreliminaryBuffer` (a number or `"unbounded"`). Under `failureMode: "error"`, a failing handler keeps every failure and its annotations in the cause.
 
@@ -405,7 +417,7 @@ Handlers are plain Effects and can yield other services. `Toolkit.merge` combine
 
 > **Migration:** Tool spans no longer carry the `tool` and `parameters` attributes. Rename dashboards and queries to `gen_ai.tool.name`, and opt in with `Toolkit.RecordToolArguments` if you relied on recorded parameters.
 
-Decoding tool calls needs the tools' parameter-schema services: `Response.AllParts`, `Response.Part`, and `Response.StreamPart` require them (exposed as `Tool.ParametersDecodingServices<T>`), including for toolkits with handlers. Called without a toolkit, they decode tool-call and tool-result parts for any tool name with `unknown` parameters and results. Provider-defined tools (e.g. `OpenAiTool.WebSearch`) can sit alongside user tools and run server-side, so they require no handler in `toLayer`.
+`Response.AllParts`, `Response.Part` and `Response.StreamPart` need the parameter and result schemas' decoding services, even for toolkits with handlers. Without a toolkit they decode calls and results for any name with `unknown` payloads. This is not a dispatch allow-list.
 
 ```ts
 import { Context, Effect, Layer, Schema } from "effect"
@@ -435,26 +447,28 @@ const CompToolkitLayer = CompToolkit.toLayer({
   })
 })
 
-// Wire it into a model call. Set toolChoice: "required" to force a tool call.
+// Expose the one-round response, which might contain a tool result but no text.
 class CompAssistant extends Context.Service<CompAssistant, {
-  answer: (q: string) => Effect.Effect<string, AiError.AiError>
+  firstRound: (q: string) => Effect.Effect<
+    LanguageModel.GenerateTextResponse<typeof CompToolkit.tools, "opaque">,
+    AiError.AiError
+  >
 }>()("app/CompAssistant") {
   static layer = Layer.effect(
     CompAssistant,
     Effect.gen(function*() {
       const toolkit = yield* CompToolkit // resolves handlers from context
       // Capture OpenAiClient while constructing this service, so callers of
-      // answer only see the declared AiError and no provider requirement.
+      // firstRound only see the declared AiError and no provider requirement.
       const model = yield* OpenAiLanguageModel.model("gpt-5.2").captureRequirements
       return CompAssistant.of({
-        answer: Effect.fn("answer")(function*(question: string) {
-          const response = yield* LanguageModel.generateText({
+        firstRound: Effect.fn("firstRound")(function*(question: string) {
+          return yield* LanguageModel.generateText({
             prompt: question,
             toolkit,
+            concurrency: 2,
             toolChoice: "auto"
           })
-          // Inspect what the model did: response.toolCalls / response.toolResults
-          return response.text
         }, Effect.provide(model))
       })
     })
@@ -462,7 +476,7 @@ class CompAssistant extends Context.Service<CompAssistant, {
 }
 ```
 
-Yielding a toolkit (`yield* CompToolkit`) resolves its handlers from context and returns a `Toolkit.WithHandler` with two members: `tools` and `handle(name, params, toolCallId?)`. `handle` takes the parameters' **JSON encoding**, typed `Schema.Json` — what a provider or a stored tool call actually holds, with `null` rather than `undefined` for an omitted optional parameter — decodes it with the parameter schema's JSON codec, and returns an Effect of a result `Stream`. That is the entry point for [manual dispatch](#tool-call-resolution-concurrency-and-manual-dispatch) and for tests that exercise one handler without a model.
+`yield* CompToolkit` gives you `Toolkit.WithHandler`. Running its `handle` Effect with JSON arguments starts a child fiber immediately after decoding, **not when you first pull the returned stream**. Run `handle` and drain that stream in the same Effect. For [manual dispatch](#tool-call-resolution-concurrency-and-manual-dispatch) and handler tests, use the final non-preliminary result, not the first progress update.
 
 **Reach for it when** exposing one or more tools to a model. Define tools with `Tool`, group here, implement handlers with `toLayer`, and pass the toolkit to `generateText` or `Chat`.
 
@@ -470,9 +484,9 @@ Yielding a toolkit (`yield* CompToolkit`) resolves its handlers from context and
 
 `effect/ai/Prompt` — unstable
 
-The provider-neutral representation of conversation input: an ordered list of `Message`s (system/user/assistant), each composed of typed `Part`s (text, file, reasoning, tool-call, tool-result).
+An ordered conversation: `system` instructions are strings; `user`, `assistant` and `tool` messages carry role-specific parts. Calls belong to the assistant; replies belong to a `tool` message and refer to the call by id.
 
-`RawInput` means you can pass a plain string, an array of message objects, or a real `Prompt` — `Prompt.make` normalizes all three. Combinators: `Prompt.empty`, `concat` (append), `setSystem` (replace system message), `fromMessages`, and `fromResponseParts` (convert a model response into prompt history).
+`Prompt.make` accepts a string (one user message), an iterable of messages or an existing `Prompt`. It decodes synchronously and can throw on invalid input; validate untrusted data before construction. `concat` appends, `setSystem` replaces **all** system messages with one leading instruction, and `fromResponseParts` turns model output into history. Start from `Prompt.empty` or `fromMessages` when assembling it yourself.
 
 ```ts
 import { Prompt } from "effect/ai"
@@ -530,9 +544,9 @@ A skill is guidance, not a grant: `allowed-tools` asks for tools to run without 
 
 `effect/ai/Response` — unstable
 
-The typed vocabulary of model output. A non-streaming call returns a `GenerateTextResponse` whose `content` is an array of `Part`s; streaming yields a sequence of `StreamPart`s. Convenience getters avoid manual part parsing.
+`GenerateTextResponse.content` is an array of `Part`s. `.text` concatenates text parts (empty string if absent), and `.reasoningText` can be `undefined`. `.finishReason` and `.usage` use the **first** `finish` part. No finish means `"unknown"` and unavailable counters, not a zero-cost success. Even a successful Effect can report `"length"` or `"content-filter"`.
 
-Output is a tagged stream of parts: `text-start` / `text-delta` / `text-end`, `reasoning-*`, `tool-call`, `tool-result`, and a terminal `finish` carrying finish reason and token `Usage`. Accessors: `.text`, `.reasoningText`, `.toolCalls`, `.toolResults`, `.finishReason`, and `.usage` (with nested `inputTokens`/`outputTokens` breakdowns). A tool-result part's `encodedResult` (and the `result` of a prompt tool-result part) holds the JSON encoding for locally handled tools and the provider's own payload for provider-executed ones.
+Streaming yields `StreamPart`s including `text-start` / `text-delta` / `text-end`, `reasoning-*`, `tool-call`, `tool-result`, `error` and `finish`. An `error` part is data, distinct from stream failure. Monitor both, plus the finish reason and `usage.inputTokens` / `outputTokens` per round. Correlate tool results by id rather than arrival order. `encodedResult` (the prompt tool result's `result`) holds JSON for local tools and the provider's own payload for provider-executed tools.
 
 ```ts
 import { Effect } from "effect"
@@ -562,7 +576,7 @@ const inspect = Effect.gen(function*() {
 
 `effect/ai/EmbeddingModel` — unstable
 
-A provider-agnostic service for turning text into vectors. `embed(input)` returns one embedding; `embedMany(inputs)` returns a batch with usage metadata. The single-input path is backed by a `RequestResolver`, so concurrent `embed` calls are automatically batched into one provider request.
+A provider-agnostic service for turning text into vectors. `embed(input)` returns one embedding; `embedMany(inputs)` requests a batch with usage metadata. The single-input path uses a `RequestResolver` so concurrent calls can share a request. Use `embedMany` when the whole batch is already known.
 
 Write against `EmbeddingModel.EmbeddingModel`; provide a provider Layer (e.g. `OpenAiEmbeddingModel.model("text-embedding-3-small", { dimensions: 1536 })`). Results preserve input order; `embedMany([])` short-circuits without calling the provider. The configured vector size is available via the `EmbeddingModel.Dimensions` service. Concurrent `embed` calls share one `embedMany` call only when the optional `batchKey(context)` passed to `EmbeddingModel.make` returns equal keys; the batch runs with the **first caller's context**, so context that `batchKey` does not return (per-call `FetchHttpClient.RequestInit`, say) is not isolated. The OpenAI providers key batches by configuration overrides and client transforms.
 
@@ -576,7 +590,7 @@ import { OpenAiEmbeddingModel } from "@effect/ai-openai"
 const embedJobDescriptions = Effect.gen(function*() {
   const model = yield* EmbeddingModel.EmbeddingModel
 
-  // Auto-batched: these two run concurrently but hit the provider once.
+  // Concurrent calls with matching batch keys can share one request.
   const [backend, frontend] = yield* Effect.all(
     [
       model.embed("Senior Backend Engineer — distributed systems, Go, on-call"),
@@ -611,7 +625,7 @@ const embedJobDescriptions = Effect.gen(function*() {
 
 `effect/ai/TranscriptionModel` — unstable
 
-A provider-neutral speech-to-text service with two operations, both failing only with `AiError`:
+The service has recording and live operations. Provider errors use `AiError`. Live streams also preserve the audio source's errors and requirements: a `Stream<Uint8Array, E, R>` contributes `E` and `R` to the output stream. The module adds a buffered reconnection helper:
 
 - **`transcribe({ audio, language? })`** turns a finished recording into `{ text, language?, duration?, segments?, usage, metadata }`. `audio` is `{ mediaType, fileName?, data }`, where `data` is base64, bytes, or a `URL`; a provider that cannot take the representation given fails with `InvalidUserInputError`. `segments` carry `start` / `end` as `Duration`s from the start of the audio, and `usage` (`TranscriptionUsage`) reports tokens, billed audio duration, or both — each `undefined` when the provider does not say.
 - **`transcribeLive({ audio, format, language? })`** sends a `Stream<Uint8Array>` of raw audio in `format` (`{ encoding: "pcm16" | "mulaw" | "alaw", sampleRate, channels }`; nothing resamples it) and returns a `Stream` of `SegmentUpdate`s. Each update carries the **whole current text** of segment `id`, not a delta: keep one entry per id and replace it, and stop expecting updates once `final` is `true`. The session lives as long as the stream; ending `audio` flushes the remaining finals, interrupting closes the session, and a dropped connection fails the stream. A model without live support fails with `InvalidUserInputError`.
@@ -654,13 +668,14 @@ const program = transcribeMeeting(new Uint8Array()).pipe(
 
 A decision definition is plain data: one input `Schema` plus named questions whose answers come from a closed set. `Decision.make({ input, decisions })` builds it; nothing calls a model until [`DecisionModel.decide`](#decisionmodel) answers every decision in the definition in **one** provider call.
 
-Three kinds of question:
+Four kinds of question:
 
 | Constructor | Asks | Answer |
 | --- | --- | --- |
 | `Decision.classify({ instructions, criteria })` | Which label fits; `criteria` maps each label to a description. | `{ label, probabilities, confidence? }` — `label` is the provider's pick and need not be the most probable label. |
-| `Decision.rate({ instructions, criteria })` | Where the input sits on an ordered scale; `criteria` lists levels lowest first. | `{ rating, label, probabilities, confidence? }` — `rating` is the probability-weighted position in `[0, levels - 1]` and can fall between two levels; `label` is the most probable level (the first one on a tie). |
+| `Decision.rate({ instructions, criteria })` | Where the input sits on an ordered scale; levels lowest first. | `{ rating, label, probabilities, confidence? }` — core range-checks the provider's `rating` in `[0, levels - 1]` rather than recomputing it. `label` is the most probable level (first on a tie). |
 | `Decision.probability({ instructions, criteria? })` | How likely a statement about the input holds; `criteria` (an optional `{ false, true }` pair of descriptions) documents both outcomes but can be omitted. | `{ probability }` — the probability of `true`. |
+| `Decision.locate({ image, instructions })` | Where a target lies in a required image field. | `{ box, confidence? }` — `left`, `top`, `right`, `bottom` are in `[0, 1]` with no crossed edges. A valid box does not prove presence. |
 
 Answer keys and label types are inferred from the definition. The constructors validate eagerly and **throw**: `classify` needs at least two labels, `rate` at least two distinct levels, and `make` at least one decision. Define them at module level so a malformed definition fails at startup, not mid-request. `criteria` on a `probability` decision is optional — code that inspects a definition at runtime should read it as `decision.criteria?.true`, not assume it is present.
 
@@ -724,7 +739,7 @@ The provider-neutral service that answers a `Decision` definition. `DecisionMode
 The reply is validated before your code sees it; the provider is not trusted to follow the contract:
 
 - every decision is answered with its own kind, and a classify label must be one of its criteria keys;
-- each distribution covers every label or level and sums to 1 within `1e-6`; `confidence` and `probability` lie in `[0, 1]`; a rating lies in `[0, levels - 1]`;
+- each distribution covers every label or level and sums to 1 within `1e-6` by default (see provider rounding below); `confidence` and `probability` lie in `[0, 1]`; a rating lies in `[0, levels - 1]`;
 - a violation fails with reason `InvalidOutputError`, and an input that cannot be encoded fails with `InvalidUserInputError` before any provider call.
 
 Validation proves shape, not calibration: whether a `0.3` means 30% depends on the provider. Choose thresholds from labeled historical cases, and treat them as application policy.
@@ -755,9 +770,10 @@ const RaiseRequestTriage = Decision.make({
   }
 })
 
-type Route = "hrbp-review" | "return-to-manager" | "auto-approve"
+type Route = "hrbp-review" | "return-to-manager" | "standard-review"
 
-// Both answers come from one provider call; the thresholds are HR policy.
+// Both answers come from one provider call. These example thresholds choose
+// a review queue; a model score never authorizes a pay change.
 const routeRaiseRequest = Effect.fn("routeRaiseRequest")(function*(
   request: typeof RaiseRequest.Type
 ) {
@@ -766,7 +782,7 @@ const routeRaiseRequest = Effect.fn("routeRaiseRequest")(function*(
     ? "hrbp-review"
     : answers.evidence.rating < 1.5
     ? "return-to-manager"
-    : "auto-approve"
+    : "standard-review"
   return route
 })
 
@@ -803,7 +819,9 @@ const routedInTest = routeRaiseRequest(request).pipe(Effect.provide(ScriptedDeci
 
 `DecisionModel.make({ decide, probabilityPrecision?, supportsImages?, supportsLocate? })` is also how to adapt an unsupported provider: `decide` receives `{ state, decisions, images? }` and returns answers tagged `"Classify"`, `"Rate"`, `"Probability"` (or `"Locate"` when `supportsLocate: true`), optional `probabilities`, refusal answers, and token `usage`; the service it builds implements both `decide` and `decideSettled`. Returned answers and their probability records have `null` prototypes, so compare fields rather than deep-equality against an object literal.
 
-A provider that rounds each probability to a fixed number of decimal places can return a distribution whose sum drifts slightly from 1. `probabilityPrecision` tells `make` how many decimal places the provider rounds to, so it accepts drift up to half a unit of the last place per label and rescales the distribution to sum to 1 instead of failing validation; a larger drift still fails with `InvalidOutputError`. The OpenRouter and TypeSafe providers both set `probabilityPrecision: 2`.
+A provider that rounds probabilities can return a distribution whose sum drifts slightly from 1. `probabilityPrecision` allows half a unit of the last place per label and rescales small drift to sum to 1. Greater drift still fails. OpenAI, OpenRouter and TypeSafe use two decimal places; Cloudflare uses four.
+
+For images, OpenAI, Cloudflare and TypeSafe accept inline data, not remote image URLs. Only TypeSafe supports `locate`; use PNG or JPEG. OpenRouter decisions take encoded state without images. These capabilities are independent of a provider's language-model media support.
 
 **DecisionModel or `generateObject`?**
 
@@ -814,7 +832,7 @@ A provider that rounds each probability to a fixed number of decimal places can 
 | Free-form fields, a rationale, nested data, a system prompt or conversation history, or tool calls | `LanguageModel.generateObject` / `generateText` |
 | A provider that has no decisions API | `LanguageModel.generateObject` with a `Schema.Literals` field |
 
-A `confidence` field in a `generateObject` schema is text the model wrote about itself; a `DecisionModel` answer is a range-checked probability, or a distribution the core checked for completeness and normalization. The trade is expressiveness: a decision has only its per-question `instructions` and `criteria`, no prompt, history, or tools.
+A `confidence` field in a `generateObject` schema is a model-generated claim. `DecisionModel` checks the structure of a distribution, probability or box, not its accuracy. One definition asks several questions about **one input**, not an automatic batch of independent records. To classify many records, call `decide` per record with bounded concurrency. Decisions do not carry conversation history or tools.
 
 **Reach for it when** routing, triage, or scoring must be a number your code can threshold and audit. Keep `LanguageModel` for anything that needs words, structure, or tools.
 
@@ -853,7 +871,7 @@ A service for counting tokens and truncating a `Prompt` to a token budget. `toke
 
 `Tokenizer.make({ tokenize })` builds the service from a single tokenizing function — wrap a real provider tokenizer (e.g. tiktoken) or a cheap word-splitter for tests. `truncate` is implemented on top of `tokenize` by default.
 
-**`truncate` keeps the newest messages.** It walks backward from the last message, re-tokenizes the whole retained suffix each time (so tokens the tokenizer charges *between* messages count against the budget), and stops at the first message that would overflow. It never splits a message, and it does not pin a leading system message — re-apply the system prompt with `Prompt.setSystem` after truncating when the persona must survive. Token counts from your tokenizer are an estimate for budgeting; the provider's reported `usage` is the reconciliation.
+**`truncate` keeps the newest messages.** It walks backward, re-tokenizing the whole candidate suffix each time, and stops at the first overflow. If even the newest message exceeds the budget, the result is empty. It does not pin the system message or keep a tool call paired with its result. Reserve space for required instructions, preserve complete tool exchanges and re-count after rebuilding the prompt. This estimates input; it does not cap provider output.
 
 ```ts
 import { Effect } from "effect"
@@ -889,7 +907,7 @@ const WordTokenizer = Tokenizer.make({
 
 A service that mints identifiers for AI artifacts, primarily tool-call IDs. Uses Effect's `Random` under the hood, so it is deterministic under a seeded test runtime.
 
-`IdGenerator.layer({ alphabet, prefix, separator, size })` produces IDs like `tool_A1B2C3D4`. The framework uses a sensible default; override to match a provider's expected ID format or to get reproducible IDs in tests via a custom `Service`.
+`LanguageModel.make` captures the generator at construction; provide it to the model layer, not just to a later call. The fallback emits `id_` plus 16 alphanumeric characters. `IdGenerator.layer({ alphabet, prefix, separator, size })` customizes generated ids, not ids already supplied by a provider. Use a separate server-issued key for business idempotency.
 
 ```ts
 import { Effect } from "effect"
@@ -919,7 +937,9 @@ const program = useIds.pipe(
 
 Helpers that write standardized GenAI attributes onto OpenTelemetry spans, following the current OTel GenAI semantic conventions (provider name, model, temperature, token usage, etc.). AI calls are already traced; this enriches those spans.
 
-`addGenAIAnnotations(span, { provider, operation, request, response, usage })` stamps the correct attribute keys (it mutates the span). The provider is written as `gen_ai.provider.name` from `provider: { name }`; the older `system` option, `gen_ai.system`, and `gen_ai.token.type` were removed in 4.0.2. Provide a `CurrentSpanTransformer` to automatically annotate every AI span with custom logic. Pairs with `@effect/opentelemetry` for export.
+`addGenAIAnnotations(span, { provider, operation, request, response, usage })` mutates the span. `provider: { name }` sets `gen_ai.provider.name` (not `gen_ai.system`). Export through `@effect/opentelemetry`. The helper records token counts, not prices.
+
+`LanguageModel` looks up `CurrentSpanTransformer` at call time, falling back to one captured at construction. For `streamText` it forwards parts incrementally but retains them for the transformer until finalization. Budget memory accordingly and select safe attributes rather than exporting raw prompts or responses.
 
 ```ts
 import { Effect } from "effect"
@@ -943,7 +963,7 @@ const annotated = Effect.gen(function*() {
 
 `effect/ai/AiError` — unstable
 
-The typed failure channel for all AI operations. Every provider call, tool invocation, and structured decode fails with an `AiError` carrying a structured `reason`, enabling LLM failures to be handled like any other Effect error.
+`AiError` classifies provider, protocol and model failures. Catch the outer `"AiError"` tag, then inspect `error.reason._tag`. It is not the only way a run can fail: tool handlers can propagate declared errors, live audio carries source failures, and a refusal can arrive in a successful response. Check the finish reason as well as the error channel.
 
 One umbrella error (`AiError`, tag `"AiError"`) wrapping a discriminated `reason`: `RateLimitError`, `QuotaExhaustedError`, `AuthenticationError`, `ContentPolicyError`, `InvalidRequestError`, `InternalProviderError`, `NetworkError`, `InvalidResponseError` (the provider's response or SSE stream did not decode), `InvalidOutputError`/`StructuredOutputError` (bad/unparseable model output), plus tool errors (`ToolNotFoundError`, `ToolParameterValidationError`, …). `AiError.AiErrorReason` is itself a `Schema`, so it can be embedded in domain error types.
 
@@ -959,17 +979,17 @@ class ReviewServiceError extends Schema.TaggedError<ReviewServiceError>()("Revie
 const draftSummary = LanguageModel.generateText({
   prompt: "Summarize this employee's review."
 }).pipe(
-  // Retry only transient rate-limit failures, and only a bounded number of
-  // times: `upTo` caps both the recurrence count and the total backoff window.
+  // `upTo` checks elapsed time at schedule steps. It does not cancel an
+  // in-flight call. Leave provider-specified delays to the caller here.
   Effect.retry({
-    while: (error) => error.reason._tag === "RateLimitError",
+    while: (error) => error.reason._tag === "RateLimitError" && error.retryAfter === undefined,
     schedule: Schedule.exponential("200 millis").pipe(
       Schedule.upTo({ times: 3, duration: "10 seconds" })
     )
   }),
   // One absolute deadline for the call and all of its retries.
   Effect.timeout("30 seconds"),
-  // Translate anything that still fails into our domain error.
+  // Only AiError becomes ReviewServiceError. TimeoutError remains in E.
   Effect.catchTag("AiError", (error) =>
     Effect.fail(new ReviewServiceError({ reason: error.reason }))
   )
@@ -989,8 +1009,8 @@ Every reason class has an `isRetryable` getter, and `AiError` forwards it (`erro
 
 - **Retry only before output or side effects exist.** Never retry after streamed text has reached the caller or after a mutating tool was dispatched; count every retry against the same token and time budget as the first attempt.
 - **A fallback model is a different capability, not a retry.** Re-validate tool, schema, and media support for it, and never use a fallback to get around a `ContentPolicyError`.
-- **`AuthenticationError` has an optional `description`.** On HTTP 401/403 the provider's own error text is passed through and appended to the kind-based hint, so logs say what was actually rejected. HTTP-derived reasons carry `AiError.HttpContext` — the optional `response` (`AiError.HttpResponseDetails`: status and headers) and `body` — but **no request**: AI errors and `Response.ResponseMetadataPart` never hold request headers or query parameters.
-- **`NetworkError` records `method` and `url`**, plus an optional `cause` holding the original `HttpClientError` unchanged and **not redacted**. `NetworkError.fromHttpClientError` sets it (all providers use it); `NetworkError.fromRequestError` does not. Log the `cause` as carefully as the request itself.
+- **Treat errors as sensitive.** `AuthenticationError.description` can include provider text. `AiError.HttpContext` can carry response status, headers and body. Removing the dedicated request field does not redact URLs, descriptions, metadata or causes.
+- **`NetworkError` records `method` and `url`.** `fromHttpClientError` also preserves the original error as an unredacted `cause`; `fromRequestError` does not. Prefer logging the reason tag and a correlation id over serializing the whole error.
 - **`InvalidResponseError` is not retryable**: a response that fails the provider's schema will fail again. Model-generated output that fails validation stays a retryable `InvalidOutputError`.
 
 > **Migration:** `AiError.HttpRequestDetails` and `Response.HttpRequestDetails` are removed, and `request` is gone from `AiError.HttpContext`, `NetworkError`, and `Response.ResponseMetadataPart`; read `error.reason.method` / `error.reason.url` on a `NetworkError`. Exhaustive matches on `AiErrorReason` need an `InvalidResponseError` case, and consumers of serialized errors must accept it.
@@ -1003,7 +1023,7 @@ Every reason class has an `isRetryable` getter, and `AiError` forwards it (`erro
 
 An optimization service for providers that support continuing from a prior response (e.g. OpenAI's Responses API `previousResponseId`). Records which prompt messages were sent with each response; a follow-up call can send only the new messages plus the prior response ID.
 
-`markParts(parts, responseId)` records what produced a response; `prepareUnsafe(prompt)` returns an `Option` of `{ previousResponseId, prompt }` — the untracked suffix after the last assistant turn — when the prefix is fully recognized. Provide it as a Layer; compatible providers use it transparently to shrink request payloads.
+`markParts(parts, responseId)` tracks message **objects**, not equal text. `prepareUnsafe(prompt)` returns `Some({ previousResponseId, prompt })` with the untracked suffix after the last assistant turn when it recognizes the prefix. Rebuilding messages from JSON can miss and clear the tracker. Scope it to one conversation and retain full history: after an incremental `InvalidRequestError`, `LanguageModel` can retry once with the full prompt (for streams, only before output starts).
 
 ```ts
 import { Effect } from "effect"
@@ -1042,7 +1062,7 @@ Schema rewriting is lossless where possible: tuples become numeric-key objects, 
 
 `effect/ai/OpenAiStructuredOutput` — unstable
 
-The OpenAI counterpart. `toCodecOpenAI(schema)` turns an Effect `Schema.Codec` into OpenAI's structured-output JSON Schema subset plus a decoding codec. The OpenAI provider uses it automatically for `generateObject` and for the parameters of strict tools (strict unless the tool sets `Tool.Strict` to `false` or the model config sets `strictJsonSchema: false`); non-strict tools are advertised with their standard JSON Schema, so records and optional properties keep their natural shape.
+`toCodecOpenAI(schema)` returns OpenAI's structured-output JSON Schema subset and a matching decoding codec. OpenAI uses it for `generateObject` and for strict tool parameters. Strictness is selected in order: explicit `Tool.Strict`, then model `strictJsonSchema`, then `true`. Non-strict tools advertise ordinary JSON Schema, so records and optional properties keep their natural shape. This provider setting is independent of [local tool resolution](#tool-call-resolution-concurrency-and-manual-dispatch).
 
 OpenAI-specific rewriting: `allOf` is flattened (OpenAI does not support it) and multiple regex filters are merged into one `pattern`. The same optional-property, optional record and tuple, and root-`$ref` rules as the Anthropic adapter apply. Unsupported schema kinds fail loudly at conversion. Use directly only to generate JSON Schema for a bespoke OpenAI call.
 
@@ -1062,6 +1082,7 @@ Authenticates provider calls without a long-lived API key: the workload's own id
 
 Each provider module has `make(options)`, whose transform goes in the client's `transformClient` option, and `layer(options)`, which replaces the current `HttpClient` with an authenticated one. Leave the client's `apiKey` unset either way.
 
+- **Expiry.** If `expires_in` is absent, the exchange needs `defaultExpiresIn` (the OpenAI adapter supplies one hour) or decoding fails. A nonpositive or nonfinite configured duration is a defect. Failed exchanges are not cached.
 - **Lifetime.** `identityToken` (an `Effect` of a `Redacted` string) runs again on every exchange, so a rotated token file is picked up. The access token is cached until 30 seconds before expiry or three quarters of its lifetime, whichever is later; concurrent requests share one exchange. There is no background refresh, the exchange is never retried, and a `401` drops only the token that request used, without replaying it. Anthropic accepts a token with a `jti` claim only once, so its `identityToken` must produce a fresh one each time.
 - **Failures** are `HttpClientError`s (`StatusCodeError`, `TransportError` for transport failures and redirects, `DecodeError` for a bad token response, `EncodeError` for a failing or empty identity token), which the provider clients map to `AiError`. The literal identity token is redacted from errors; keep secrets out of failures raised by `identityToken` itself.
 - **Scope the layer.** The transform adds the access token to every request regardless of URL, so provide `layer(...)` only to the provider client, never to the application's shared `HttpClient`. The exchange uses the `HttpClient` captured at construction, must not follow redirects (redirects fail the exchange), and must not log request bodies. A token URL that is not `https` (or `http` on `localhost`, `127.0.0.1`, `::1`) is a defect.
@@ -1096,7 +1117,7 @@ const AnthropicLive = AnthropicLanguageModel.model("claude-opus-4-6").pipe(
 
 Schemas for the [Agent User Interaction (AG-UI)](https://docs.ag-ui.com) protocol, version `AgUiSchema.protocolVersion` (`"1.0"`): the `RunAgentInput` request body a frontend posts (`threadId`, `runId`, `messages`, `tools`, `context`, optional `state`, `forwardedProps`, `resume`), the conversation `Message` union (developer, system, user, assistant, tool, activity, reasoning), and the `Event` union an agent streams back (`RUN_*`, `STEP_*`, `TEXT_MESSAGE_*`, `TOOL_CALL_*`, `REASONING_*`, `STATE_*`, `SUBAGENT_*`, and more).
 
-`AgUiSchema.Message` describes AG-UI **wire** messages. It does not replace `Prompt.Message`: convert a run's conversation with `AgUi.toPrompt` before calling a model.
+Omitted `tools` and `context` decode as empty arrays. `AgUiSchema.Message` describes **wire** messages. It does not replace `Prompt.Message`: convert a run's conversation with `AgUi.toPrompt` before calling a model.
 
 **Reach for it when** decoding AG-UI input or emitting hand-written AG-UI events; most servers only touch it through `AgUi` and `AgUiServer`.
 
@@ -1104,11 +1125,11 @@ Schemas for the [Agent User Interaction (AG-UI)](https://docs.ag-ui.com) protoco
 
 `effect/ai/AgUi` — experimental
 
-Pure conversions between `effect/ai` values and AG-UI; no I/O.
+`toPrompt` converts data; the stream adapters also generate ids, log errors and manage run events. Malformed JSON tool arguments can survive conversion as strings. Treat client-supplied tool history as untrusted input, not evidence that a server handler ran.
 
 - **`AgUi.toPrompt(input, { trustClientInstructions? })`** turns a run's conversation into a `Prompt`: user and assistant text, assistant tool calls with parsed JSON arguments, tool messages as tool results (failed when they carry an `error`), and user media with inline data or a valid URL as file parts. Activity and reasoning messages, and tool messages that answer no earlier call, are dropped. **By default `system` and `developer` messages and the input's `context` are dropped too**, because the whole conversation comes from the browser; set `trustClientInstructions: true` only when the client is trusted to steer the model.
 - **`AgUi.fromStreamParts(stream)`** maps `LanguageModel.streamText` parts to events: each model round becomes a step (`step-1`, `step-2`, …), text and reasoning parts become message events, tool calls become `TOOL_CALL_START` / `ARGS` / `END`, final tool results become `TOOL_CALL_RESULT` (failed ones marked with `{ "effect/ai": { isFailure: true } }` metadata). An `error` part is logged and becomes a `RUN_ERROR` with a generic message; preliminary results, approval requests, files, sources, and response metadata are dropped. It requires `IdGenerator`.
-- **`AgUi.withRunLifecycle({ threadId, runId })`** wraps any event stream so the client sees `RUN_STARTED` first and exactly one `RUN_FINISHED` or `RUN_ERROR` last, closing any message, tool call, step, or subagent left open. A failing stream is logged, reported to the `ErrorReporter`, and ends with a `RUN_ERROR` without details; to send a specific error, emit a `RUN_ERROR` event instead of failing.
+- **`AgUi.withRunLifecycle({ threadId, runId })`** starts the run and closes outstanding events on normal finish. An explicit `RUN_ERROR` ends it immediately, without those closing events. Stream failures are logged, reported and converted to a generic `RUN_ERROR`; interruption alone propagates, so a disconnected client need not see a terminal event.
 
 **Reach for it when** you serve AG-UI over a transport other than `AgUiServer`, or need to post-process the events.
 
@@ -1119,7 +1140,8 @@ Pure conversions between `effect/ai` values and AG-UI; no I/O.
 Serves AG-UI runs over HTTP: clients `POST` a JSON `RunAgentInput` and read the run as Server-Sent Events (`Cache-Control: no-cache`, a keepalive comment every 15 seconds). An invalid body is answered with `400` before the stream opens.
 
 - **`AgUiServer.layerHttp({ path, agent })`** or **`layerHttp({ path, run })`** mounts one run handler on the current `HttpRouter`; it also needs the services `HttpApiBuilder.layer` needs (`Etag.Generator`, `FileSystem`, `HttpPlatform`, `Path`), which platform HTTP server layers provide. `endpoint(name, path)` with `handler(run)` or `agentHandler(agent)` adds the same route to an existing `HttpApi`.
-- **`AgUiServer.agent({ toolkit, system?, maxSteps? })`** serves the current `LanguageModel`. The prompt is your `system` text followed by `AgUi.toPrompt(input)`; the run's frontend tools are offered as [client-executed tools](#client-executed-tools) next to your server toolkit, and a run whose tool names collide with a server tool gets `400`. Rounds follow [`Chat.streamText` with `maxSteps`](#chat) (one round by default). `RUN_FINISHED` reports usage summed over every round and lists unanswered frontend calls as `pendingToolCallIds`; the frontend answers them with tool messages in its next run. Server tool handlers can read the run's input from `AgUiServer.RunInput` by declaring it in `dependencies`.
+- **`AgUiServer.agent({ toolkit, system?, maxSteps? })`** creates a fresh chat per run, not a session store keyed by `threadId`. It prepends your system text to `AgUi.toPrompt(input)` and offers frontend tools as [client-executed tools](#client-executed-tools). A name collision with a server tool gets `400`. Declare `AgUiServer.RunInput` in server tool `dependencies` to read the input.
+- **Round limits are not concurrency limits.** [`Chat.streamText`](#chat) runs one round by default. `maxSteps` bounds rounds, not parallel tool work; limit shared resources in your handlers. `RUN_FINISHED.usage`, when present, is an array with one aggregate of reported counts. `outcome.pendingToolCallIds` lists unanswered frontend calls when present; answer them with tool messages in the next run.
 - A `run` stream is wrapped with `AgUi.withRunLifecycle`, and an event that cannot be encoded as JSON becomes a sanitized `RUN_ERROR`.
 
 Every field of the input — messages, tools, state, forwarded props — is client-controlled. Authenticate the route like any other HTTP endpoint, authorize inside server tool handlers, and bound `maxSteps`.
@@ -1162,7 +1184,7 @@ The modules above make a model call typed; they do not make it safe. These rules
 | --- | --- | --- |
 | Trust | **Treat user text, retrieved text, prior model output, tool arguments, and tool results as untrusted**; take actor, tenant, approval, idempotency key, and policy version only from trusted request context, never from model output. | Handler closes over trusted services; Schemas validate shape, not authority. |
 | Tool execution | **Bound tool concurrency and keep mutations behind your own gate.** | `concurrency`, `disableToolCallResolution`, `toolkit.handle`, `setNeedsApproval`. |
-| Loops | **Every agent loop has a turn limit and a typed exhaustion error.** | Bounded `for` loop around `Chat.generateText`. |
+| Loops | **Choose a turn limit and decide what exhaustion means.** | Use a bounded `Chat.generateText` loop for typed exhaustion; `Chat.streamText` ends normally at `maxSteps`. |
 | Budgets | **Every limit is finite and checked before dispatch**: estimate prompt tokens and reserve worst-case output before the call; treat returned `usage` as reconciliation. | `Tokenizer`, `response.usage`, `Effect.timeout`. |
 | Retries | **Classify by `reason`, bound the schedule, and stop once output or a side effect exists.** | `error.isRetryable`, `error.retryAfter`, `Schedule.upTo`. |
 | Structured output | **The local `Schema` decode is authoritative** even when the provider advertises strict JSON; never fall back to parsing prose. | `generateObject`, `StructuredOutputError`. |
@@ -1170,17 +1192,34 @@ The modules above make a model call typed; they do not make it safe. These rules
 | Media input | **Validate MIME type, size, count, and URI scheme before a file part leaves the process**; never let a prompt trigger an implicit URL fetch. | `Prompt` file parts. |
 | Telemetry | **Record model, provider, latency, finish reason, usage, and tool names; keep prompts, keys, and reasoning text out of spans and logs.** | `Telemetry`, `Model.ProviderName` / `ModelName`, `Config.Redacted`; leave `Toolkit.RecordToolArguments` off. |
 
-**Testing checklist.** Provide a scripted `LanguageModel` built with `LanguageModel.make` (it can record prompts and replay tool calls, failures, or a stream that never ends) and assert: a bounded multi-turn run succeeds; an unauthorized or unapproved call reaches **zero** handlers; a repeated call id produces one side effect; each budget fails at its exact edge; malformed tool arguments and unknown tool names fail closed; an interrupted stream leaves a recorded incomplete turn and runs its finalizers. Fakes prove policy, recorded HTTP fixtures prove adapter parsing, and a small separately authorized live suite proves only that the remote API still behaves as recorded.
+**Testing checklist.** Script `LanguageModel.make` to record prompts and replay tool calls, failures or a stream that never ends. Assert the second prompt contains the first tool result; unauthorized requests produce zero writes; repeating the same business operation with a **different** tool-call id still writes once; each budget fails at its edge; and interruption closes resources and records an incomplete turn. These are application guarantees to implement. Use HTTP fixtures for provider translation and a separately authorized live suite for current remote behavior.
 
 ## Provider packages
 
-Primitives live in `effect/ai`; concrete providers ship as satellite packages. Each exposes a `Client.layerConfig(...)` that reads its credentials from `Config` (requires an `HttpClient`) and one or more `.model(name)` constructors (each a `Model` Layer). Anthropic, OpenAI, and OpenRouter clients can also authenticate with [workload identity](#workloadidentity) instead of an API key. Every language-model provider produces the same `LanguageModel` service, and every decision provider the same `DecisionModel` service; switching providers is a one-line Layer change.
+For a language model, start with the provider's client and supply the model service from it. For example, `OpenAiClient.layerConfig(...)` reads `Config` and needs an `HttpClient`. Anthropic, OpenAI and OpenRouter also support [workload identity](#workloadidentity). Test the actual deployment's request translation, tool support and stream events.
 
-**Provider upgrade checks.** OpenAI treats unknown model names as reasoning models by default (fine-tunes follow their base model), selects the `developer` role, and merges explicit includes with automatic encrypted-reasoning includes. Set `reasoningModel: false` for a custom deployment that needs the `system` role and no automatic reasoning include. Responses streaming accepts a `[DONE]` sentinel; `find_in_page` web-search actions can omit both `url` and `pattern`, so do not assume either field exists. The regenerated `Generated` surface removes unreferenced Realtime WebSocket exports, renames multipart bodies to `*Multipart` / `*FormData`, and gives maps/free-form objects record types; recompile direct generated-client users rather than treating this patch upgrade as type-neutral. Anthropic fallback blocks survive in `metadata.anthropic.fallback`, with fallback model attribution in usage iterations. Cloudflare decisions support inline bytes, base64, and data URLs, but reject remote image URLs before dispatch. Truncation is reported as `finishReason: "length"` when OpenAI stops at `max_output_tokens` or Anthropic at `model_context_window_exceeded`. Every provider parses `Retry-After` as whole non-negative seconds or an HTTP date, so `retryAfter` is never negative or infinite. OpenAI-compatible and OpenRouter refusals finish with reason `"content-filter"` and carry the model's explanation as `refusal` in the finish part's provider metadata (`metadata["openai-compat"]` / `metadata.openrouter`). OpenAI Responses puts the explanation in `metadata.openai.refusal` of the text part (`text-end` when streaming; several refusals are joined by a blank line), and it is kept in prompts built from the response. Anthropic reports the refusal category and explanation in `metadata.anthropic.stopDetails` of the finish part (`null` when Anthropic sends none). A refusal is not an `AiError`, so check the finish reason and this metadata before trusting the text.
+To customize HTTP for one operation without rebuilding the client, wrap the operation in `OpenAiConfig.withClientTransform(transform)`. It replaces an existing scoped transform, so compose the functions yourself if you need both. Anthropic, Bedrock, OpenAI-compatible, OpenRouter and TypeSafe have corresponding provider config helpers.
+
+**What a successful response can mean:**
+
+| Signal | Where to check |
+| --- | --- |
+| Truncation | `finishReason: "length"` for OpenAI `max_output_tokens` or Anthropic `model_context_window_exceeded`. Do not accept this as a complete answer. |
+| OpenAI Responses refusal | `metadata.openai.refusal` on the text part (`text-end` when streaming). Several refusals join with a blank line; prompts built from the response preserve them. |
+| OpenAI-compatible or OpenRouter refusal | Check `"content-filter"` and the finish part's `metadata["openai-compat"].refusal` or `metadata.openrouter.refusal`. |
+| Anthropic refusal or fallback | Check finish `metadata.anthropic.stopDetails` (nullable) and `metadata.anthropic.fallback` on fallback blocks. Usage iterations can identify the fallback model. |
+
+These are language-model signals, not a guarantee that a refusal produces a successful Effect. Structured decoding can fail on refusal text and `DecisionModel.decide` fails on a refused decision. For rate-limit errors, `retryAfter` is optional: some clients parse whole nonnegative seconds or an HTTP date, but Bedrock's throttling mapping need not carry a delay.
+
+**OpenAI request defaults.** Unknown model names default to reasoning (fine-tunes follow their base name), using the `developer` role. In WebSocket mode or without item references the adapter adds encrypted reasoning to explicit includes for reasoning models. Set `reasoningModel: false` for a deployment that needs `system` instead. Responses streaming accepts `[DONE]`; web-search `find_in_page` can omit both `url` and `pattern`. When upgrading direct `Generated` users, check removed Realtime exports, multipart body names (`*Multipart` / `*FormData`) and record types for maps.
 
 - **pkg @effect/ai-openai** — OpenAI Responses API. `OpenAiClient.layerConfig`, `OpenAiLanguageModel.model("gpt-5.2")`, `OpenAiEmbeddingModel.model(name, { dimensions })`, provider-defined tools via `OpenAiTool` (e.g. `OpenAiTool.WebSearch`), and `OpenAiTelemetry`. A web search `search` action's `sources` can be URL sources (`{ type: "url", url }`) or API sources (`{ type: "api", name }`, such as `oai-weather`), so narrow each source on `type` before reading `url` or `name`; `action` itself is optional on a web-search call or result, and an incomplete call decodes as a failed tool result instead of failing to decode. A dynamic tool backed by raw JSON Schema keeps its tool-call parameters intact. Prompt caching can be steered explicitly: set `options: { openai: { promptCacheBreakpoint: { mode: "explicit" } } }` on a system message or a text part to mark the end of a reusable prefix (the provider documents this for GPT-5.6 or later and may reject it on earlier models). A `Chat` that generated an image with `generateText` can continue with further turns. In websocket mode, a turn that gets back `previous_response_not_found` is retried once with the full prompt, keeping the socket open if it is still open, and a failing `transformClient` (for example a workload-identity exchange) fails the turn with an `AiError` rather than a defect.
 
-- **pkg @effect/ai-anthropic** — Anthropic Messages API. `AnthropicClient.layerConfig`, `AnthropicLanguageModel.model("claude-opus-4-6")`, `AnthropicTool`, and `AnthropicTelemetry`. Structured output bridged automatically through `AnthropicStructuredOutput`. Multiple system instructions are preserved across a conversation; the optional `LanguageModel.supportsSystemMessagesInHistory` flag on the provider controls whether mid-conversation system messages are forwarded (Anthropic sets this to `true`). Cached tokens are included in `gen_ai.usage.input_tokens` and reported separately as `gen_ai.usage.cache_read.input_tokens` and `gen_ai.usage.cache_write.input_tokens`; the former per-response `cacheCreationInputTokens` and `cacheReadInputTokens` options were removed in 4.0.2. A malformed 4xx response from an Anthropic-compatible gateway is mapped to the matching `AiError` reason by HTTP status (including a 429's retry delay) instead of failing as `InvalidOutputError`; a direct `AnthropicClient.client.betaMessagesPost` call fails with `HttpClientError` rather than `SchemaError` for these responses. A message response that omits `usage.inference_geo` — as some Anthropic-compatible gateways do — still decodes. `output_config.effort` accepts `"low"` through `"xhigh"` and `"max"`. For a large catalog, annotate user tools with `.annotate(AnthropicTool.DeferLoading, true)` next to `AnthropicTool.ToolSearchRegex_20251119()` or `ToolSearchBM25_20251119()`, so a tool is loaded only when the model searches for it; Anthropic requires at least one non-deferred tool (normally the search tool), and the annotation has no effect on provider-defined tools. The `TextEditor_20250429` and `TextEditor_20250728` tools decode `insert` commands with `TextEditorInsertTextCommand` (`insert_text`); the earlier versions keep `TextEditorInsertCommand` (`new_str`). With native structured output, a `generateObject` turn that calls tools keeps its `"tool-calls"` finish reason. Base64 `text/*` data URLs in file parts are decoded into document text rather than sent as the literal URL.
+- **pkg @effect/ai-anthropic** — Messages API via `AnthropicClient.layerConfig`, `AnthropicLanguageModel.model("claude-opus-4-6")`, `AnthropicTool` and `AnthropicTelemetry`. The model's optional `supportsSystemMessagesInHistory` is an **Effect**, not a boolean. The effective `midConversationSystemMessages` setting depends on model and override; it defaults to false for `claude-opus-4-6`. Do not assume every model can take a new system instruction in the middle of history.
+
+  `AnthropicStructuredOutput` adapts schemas. With native structured output, tool turns retain the `"tool-calls"` finish reason. Base64 `text/*` data URLs become document text. `output_config.effort` accepts `"low"` through `"xhigh"` and `"max"`. Malformed 4xx responses from compatible gateways map by status, including a 429's retry delay (`HttpClientError` for direct `client.betaMessagesPost`). Missing `usage.inference_geo` is allowed. Cached tokens count toward `gen_ai.usage.input_tokens` and are also reported as `gen_ai.usage.cache_read.input_tokens` and `gen_ai.usage.cache_write.input_tokens`.
+
+  For large catalogs, annotate user tools with `.annotate(AnthropicTool.DeferLoading, true)` alongside `AnthropicTool.ToolSearchRegex_20251119()` or `ToolSearchBM25_20251119()`. Keep at least one non-deferred tool, normally search. The annotation does not apply to provider-defined tools. `TextEditor_20250429` and `TextEditor_20250728` use `TextEditorInsertTextCommand` (`insert_text`); earlier versions use `TextEditorInsertCommand` (`new_str`).
 
   > **Migration:** The generated client's `messageBatchesResults` and `betaMessageBatchesResults` return the raw JSON Lines bytes (`Uint8Array`) instead of failing on a successful response; `messageBatchesResultsStream` / `betaMessageBatchesResultsStream` stream them. Decode each line with `Generated.MessageBatchIndividualResponse` or `BetaMessageBatchIndividualResponse`.
 
@@ -1188,7 +1227,11 @@ Primitives live in `effect/ai`; concrete providers ship as satellite packages. E
 
 - **pkg @effect/ai-amazon-bedrock** — Amazon Bedrock Runtime through the Converse and ConverseStream APIs, with no runtime dependency beyond `effect`. `AmazonBedrockClient.layerConfig()` reads `AWS_REGION` (default `us-east-1`) and either `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (plus `AWS_SESSION_TOKEN` for temporary keys), signed with SigV4, or a Bedrock API key in `AWS_BEARER_TOKEN_BEDROCK`, sent as a bearer token; `AmazonBedrockClient.layer({ region, apiKey | credentials | accessKeyId + secretAccessKey })` takes them explicitly, in that order of precedence, and without any of them every request fails with an `AuthenticationError` of kind `MissingKey`. `credentials` is an Effect resolved before **every** request, where an AWS SDK provider chain plugs in; build the layer in `Layer.unwrap` around `Effect.cachedWithTTL` so it is not resolved per call. Besides an `HttpClient`, the client requires the `Digest` and `Mac` services of `effect/crypto` for signing (`Digest.layerWebCrypto` plus `Mac.layerWebCrypto`, which itself needs `SecureRandom.layerWebCrypto`, or one platform layer such as `NodeCrypto.layer`), even with an API key. `AmazonBedrockLanguageModel.model(modelId, config?)` or `.layer({ model, config })` provides `LanguageModel` with provider name `"amazon-bedrock"`; `AmazonBedrockLanguageModel.withConfigOverride` sets per-call Converse fields such as `inferenceConfig` and `additionalModelRequestFields` (extended thinking). `generateObject` uses a forced tool by default; set `structuredOutputs: true` in the config to use Converse's native `outputConfig.textFormat` on models that support it. Prompt caching is opted into per message or part with `options: { "amazon-bedrock": { cachePoint: { type: "default" } } }`; reasoning blocks round-trip with their signature, and image and document file parts are sent as bytes. Tool results honor `toModelOutput` (sent as text), and a result that is an array, number, boolean, or `null` is sent as JSON text, since Converse accepts only objects as JSON content. Bedrock exceptions map to `AiError` reasons, and a stream fails on an exception frame such as `throttlingException`. `AmazonBedrockClient`'s `client` member is the authenticated `HttpClient` for Bedrock Runtime operations the service does not model; `AmazonBedrockSchema` holds the Converse wire schemas.
 
-- **pkg @effect/ai-openrouter** — OpenRouter's unified gateway to many models. `OpenRouterClient.layerConfig` (supports `siteReferrer`/`siteTitle` for attribution) and `OpenRouterLanguageModel.model(name)` — one key, hundreds of models. Its model is typed and reported with provider name `"openrouter"` (it was `"openai"`; update explicit `AiModel.Model<"openai", ...>` annotations or provider comparisons). It also offers `OpenRouterDecisionModel.model(name)`, a [`DecisionModel`](#decisionmodel) over OpenRouter's alpha Decisions API; it requires full label and level distributions, and accepts only a string, object, or array as the encoded input (other JSON values fail with `InvalidUserInputError`). Streams that end before a tool call's parameters are complete (for example at the token limit) fail with `ToolParameterValidationError` instead of dropping the call, empty trailing call fragments are ignored, and a response with tool calls but no finish reason finishes with `"tool-calls"`. When OpenRouter names the serving provider on a streamed chunk, the `streamText` finish metadata keeps it. The regenerated `Generated` client follows the current OpenRouter specification: some intermediate schema exports are gone (derive their types from the request or response schema that contains them), and hand-built fixtures need newly required fields.
+  **Bedrock tool constraint:** by default the forced object tool is the **only** tool sent for `generateObject`. To retain other tools, use native structured output where supported, or retrieve evidence in a separate step. Converse also rejects tool calls or results in history without `toolConfig`; supply the originating toolkit with a choice other than `"none"`, or rebuild the prompt without tool blocks.
+
+- **pkg @effect/ai-openrouter** — `OpenRouterClient.layerConfig` supports `siteReferrer` and `siteTitle`. `OpenRouterLanguageModel.model(name)` uses provider name `"openrouter"`, not `"openai"`. Response schema strictness defaults to `true` with the OpenAI transformer and `null` otherwise. `OpenRouterDecisionModel.model(name)` takes string, object or array state and requires full label and level distributions.
+
+  Empty trailing tool fragments are ignored. When an active call's arguments fail JSON parsing at stream end, a truncated finish such as `"length"` gives `ToolParameterValidationError`, but a `"tool-calls"` finish can substitute `{}`. Keep required arguments in the tool schema and check authorization in the handler. Stream finish metadata retains the serving provider when reported. For generated-client migrations, derive removed intermediate types from their containing request or response schema and recheck fixture fields.
 
 - **pkg @effect/ai-typesafe** — A `DecisionModel`-only provider for TypeSafe's System One API; it has no `LanguageModel`. `TypeSafeClient.layerConfig()` reads `TYPESAFE_API_KEY` by default (pass `apiKey` / `apiUrl` Configs to override), and `TypeSafeDecisionModel.model("jev-latest")` provides the service; versioned identifiers such as `"jev-1.13.0"` also work. The client does not retry, and a rate-limit error carries the provider's retry delay when one is sent, so apply the [retry rules](#classifying-a-failure-before-retrying) yourself.
 
@@ -1201,7 +1244,7 @@ Primitives live in `effect/ai`; concrete providers ship as satellite packages. E
 - **pkg @effect/ai-cloudflare** — Cloudflare Workers AI decision provider. `CloudflareClient.layerConfig()` reads `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`; `CloudflareDecisionModel.layer({ model: "clef-flash" })` (or `"clef"` for the larger model) provides `DecisionModel`. No `LanguageModel` — decisions only. Limits: 64 questions per request, 2–255 classification choices, 2–10 rating levels. Rate-limit errors carry `Retry-After` when provided; the client validates answers and rescales small probability drift from four-decimal rounding. Set `gatewayId` (or `CLOUDFLARE_AI_GATEWAY_ID`) to route through Cloudflare AI Gateway via the `cf-aig-gateway-id` header.
 
 ```ts
-// Swapping providers is a one-line change at the edge — comp logic is untouched.
+// Choose a provider at the edge and test the actual model's capabilities.
 import { Config, Layer } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { AmazonBedrockClient, AmazonBedrockLanguageModel } from "@effect/ai-amazon-bedrock"

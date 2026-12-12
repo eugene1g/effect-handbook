@@ -1,8 +1,8 @@
 # Streaming Ingestion Without Accidental Buffering
 
-> Stable stream primitives come from `effect`; the NDJSON codec used here is the unstable `effect/encoding` surface and should be version-pinned.
+> Core streaming primitives come from `effect`. The NDJSON codec in `effect/encoding`, the HTTP client in `effect/http` and `Stream.limitBytes` are unstable APIs; pin the dependency.
 
-A streaming import is not constant-memory merely because its type is `Stream`. Constant-memory behavior comes from the whole pipeline: a pull-based source, incremental framing, bounded records, bounded concurrency, bounded batches, and a terminal consumer that does not collect the complete input.
+Suppose an employee import writes 250 rows at a time. Can one upload still fill the heap? Yes: it can contain a single enormous line, or the source can deliver a million short lines in one pull. And if row 251 is malformed, what has the store already written? That depends on *where* the failure occurs. We'll follow both questions from the byte source to the store.
 
 Examples are labelled **Runnable**, **Contextual**, or **Illustrative**. Each code block includes its external imports; contextual files also name their local imports. Use [Streaming & Channels](../concurrency/streaming-channels) for the operator catalog, [Schema](../data/schema) for boundary decoding, and [Platform & Runtime Hosts](../interfaces/platform-runtime-hosts) for filesystem and stdin sources.
 
@@ -11,29 +11,30 @@ Examples are labelled **Runnable**, **Contextual**, or **Illustrative**. Each co
 For an ingestion pipeline, approximate live memory as:
 
 ```text
-source chunks in flight
+source chunks in flight (including host buffers)
 + incomplete frame or line
-+ decoded records in flight
-+ current database batch
++ parsed and decoded records from the current pull
++ batches being assembled, queued, or written
 + retries and observability payloads retained by your code
 ```
 
-Pull-based back-pressure prevents the source from running arbitrarily far ahead, but operators can weaken that guarantee:
+**A pull is not a row.** The source is a `Stream<Uint8Array>`: one element is a byte array, one stream chunk is a non-empty array of those elements, and one pull delivers a chunk. The NDJSON decoder processes that whole chunk and can emit many records at once. `Stream.grouped(250)` caps the number of records passed to one write, not the size of the decoded chunk it draws from.
+
+Pull-based back-pressure limits how far a cooperative producer runs ahead, but audit every stage:
 
 - `Stream.runCollect` retains every output until completion.
 - `Stream.buffer({ capacity: "unbounded" })` explicitly removes a memory bound.
 - `Stream.callback` and `Stream.fromEventListener` buffer **without bound by default**; nothing in the pipeline's types shows it. Pass `bufferSize`.
-- `Stream.mapEffect(..., { concurrency: "unbounded" })` permits unbounded in-flight effects. A finite `concurrency: n` is itself a buffer of `n` inputs and results.
-- `Stream.grouped(n)` retains up to `n` decoded elements per batch; choose `n` deliberately.
+- `Stream.mapEffect(..., { concurrency: "unbounded" })` permits unbounded in-flight effects. With finite concurrency, budget for the inputs, pending results and working memory of each concurrent call, plus the current input chunk.
 - `Stream.buffer` and concurrent stages run *ahead of demand*: a `take` placed after them does not stop the reads that already started.
 - a framing decoder must retain an incomplete final record, so an unbounded record is still an unbounded allocation.
 - retrying a materialized batch keeps that batch alive and may repeat its external effects.
 
-The goal is bounded memory relative to documented maximum chunk, record, batch, and concurrency sizes—not a magical zero-buffer pipeline. Audit a pipeline stage by stage against the [Where buffering hides](../concurrency/streaming-channels#7-where-buffering-hides) inventory: every row has a default, and several defaults are unbounded or larger than you would choose (`groupByKey` buffers up to 4096 elements per key and never retires a key unless `idleTimeToLive` is set).
+The goal is a bound independent of total file length. A **per-line** limit (`maxLineBytes`) protects framing. A **total** limit (`Stream.limitBytes` with a failing fallback) rejects an oversized upload, but cannot prevent the source from allocating a large chunk first. Also bound the number of keys if you group by employee: `groupByKey` defaults to 4096 elements **per key**, with no idle expiry. See [Where buffering hides](../concurrency/streaming-channels#7-where-buffering-hides).
 
 ## Prove framing across arbitrary chunks
 
-Network and file chunks do not line up with UTF-8 code points or newlines. `Ndjson.decodeSchema` consumes byte chunks, carries incomplete text and lines across pulls, parses each completed line, and decodes it through a Schema.
+Network and file chunks need not line up with UTF-8 characters, JSON tokens or line endings. `Ndjson.decodeSchema` finds CR and LF in the bytes, retains a partial line across pulls, then decodes each line as strict UTF-8 and parses JSON. Schema validation follows parsing.
 
 **Runnable — Node 26+:**
 
@@ -47,28 +48,23 @@ class EmployeeRow extends Schema.Class<EmployeeRow>("EmployeeRow")({
 }) {}
 
 const encoder = new TextEncoder()
-const bytes = encoder.encode(
-  '{"employeeId":"e-1","salary":95000}\n' +
-  '{"employeeId":"e-2","salary":105000}\n'
-)
+const first = encoder.encode('{"employeeId":"é-1","salary":95000}\r')
+const second = encoder.encode('\n{"employeeId":"e-2","salary":105000}')
+const split = first.indexOf(0xc3) + 1 // inside the two-byte é
 
-// Deliberately split in the middle of JSON tokens. The decoder, not the
-// source, owns framing.
-const source = Stream.make(
-  bytes.slice(0, 11),
-  bytes.slice(11, 43),
-  bytes.slice(43)
-)
+// Three distinct pulls: split a character, split CRLF, then end without LF.
+const source = Stream.fromArrays([first.slice(0, split)], [first.slice(split)], [second])
 
 const program = source.pipe(
   Stream.pipeThroughChannel(Ndjson.decodeSchema(EmployeeRow)()),
   Stream.runCollect
 )
 
-console.log(await Effect.runPromise(program))
+console.log((await Effect.runPromise(program)).map((row) => row.employeeId))
+// ["é-1", "e-2"]
 ```
 
-`runCollect` is appropriate in this tiny framing probe because the input is intentionally bounded. It is not the production sink.
+`Stream.make(a, b, c)` would put all three byte arrays in **one** pull. `fromArrays` makes the decoder carry state between pulls. `runCollect` is appropriate here because the input is intentionally tiny. It is not the production sink.
 
 ## Put decoding at the boundary
 
@@ -99,7 +95,7 @@ export class ImportStoreError extends Schema.TaggedError<ImportStoreError>()(
 ) {}
 ```
 
-The NDJSON channel contributes `NdjsonError` for framing/JSON failures and `SchemaError` for values that parse as JSON but violate `EmployeeRow`. Keep that distinction if operations need separate malformed-file and bad-record reporting.
+`EmployeeId` brands a string; it does not reject an empty string. Add a check if the file format forbids empty IDs. `salary` must be positive and finite, and `level` an integer from 1 through 10. The channel adds `NdjsonError` for line length, UTF-8 or JSON failures and `SchemaError` for parsed values that violate `EmployeeRow`. Source errors remain distinct.
 
 ## Batch only at the storage boundary
 
@@ -107,6 +103,7 @@ Batching is useful when the destination has a bulk API. Keep records as individu
 
 **Contextual — `src/employee-import.ts`:**
 
+<!-- effect-example id=streaming.batched-ingestion check=contextual -->
 ```ts
 import { Context, Effect, Stream } from "effect"
 import { Ndjson } from "effect/encoding"
@@ -133,13 +130,11 @@ export const ingestEmployees = <SourceError, SourceRequirements>(
 
   return yield* source.pipe(
     Stream.pipeThroughChannel(
-      Ndjson.decodeSchema(EmployeeRow)({ ignoreEmptyLines: true })
+      Ndjson.decodeSchema(EmployeeRow)({ ignoreEmptyLines: true, maxLineBytes: 16 * 1024 })
     ),
-    // At most 250 decoded records are retained for this batch. The final batch
-    // may be smaller.
+    // At most 250 rows per call. A final partial batch can precede a failure.
     Stream.grouped(250),
-    // Default concurrency is sequential: one transaction and one retained
-    // batch at this stage.
+    // Sequential by default: await one upsert before starting the next.
     Stream.mapEffect((batch) =>
       store.upsert(batch).pipe(
         Effect.as({ batches: 1, rows: batch.length } as const)
@@ -156,7 +151,9 @@ export const ingestEmployees = <SourceError, SourceRequirements>(
 })
 ```
 
-The terminal fold retains only two counters. `Stream.runDrain` would be simpler if no summary were required; `Stream.runForEach` is appropriate for one-record writes. Do not collect merely to compute a count.
+The 16 KiB limit is an example file contract, measured in bytes **excluding** the terminator. A longer line fails with `NdjsonError` (`reason: "LineTooLarge"`) before the rest of the line is needed. At most `250 × 16,384 = 4,096,000` bytes of line payload contribute to a write. That is **not** a heap or SQL request size limit: JavaScript objects, decoded chunks and the database driver have their own costs.
+
+The fold retains two counters and returns them only on success. It counts rows submitted in successful calls, not distinct employees or affected database rows. `Stream.runDrain` would be simpler without a summary; `Stream.runForEach` can also run `upsert` directly on each batch. The store, not `mapEffect`, supplies any transaction.
 
 If bulk writes benefit from overlap, set an explicit finite concurrency and confirm that the database pool, transaction semantics, ordering requirements, and retained batch memory all support it.
 
@@ -176,11 +173,11 @@ declare const writeBatch: (
 ) => import("effect").Effect.Effect<void>
 ```
 
-`unordered: true` improves completion throughput only when output order is irrelevant. It does not make database writes commute.
+With concurrency 2, a later write may commit first **even with ordered output**. `unordered: true` lets a finished result through without waiting for its predecessor. Neither mode makes two updates to the same employee commute.
 
 ### Batch by size or time when the source is live
 
-`Stream.grouped(250)` is right for a file: the stream ends, so the last partial batch flushes. On a queue-, socket-, or PubSub-backed source it is wrong: a partial batch waits for the 250th record indefinitely, holding its records in memory and making downstream latency unbounded. `Stream.groupedWithin(n, duration)` flushes on whichever limit is reached first.
+`Stream.grouped(250)` suits a finite file: the last partial batch flushes at the end. On a quiet live feed that batch could wait forever. `Stream.groupedWithin(n, duration)` starts a timer when the batch receives its first input and flushes on size, time or normal completion. It does not emit empty batches during idle time. The timer controls accumulation, not time waiting for demand or for a database commit.
 
 **Illustrative:**
 
@@ -189,11 +186,11 @@ import { Stream } from "effect"
 
 declare const hrisChangeFeed: Stream.Stream<{ readonly employeeId: string }>
 
-// Write at most 250 rows per batch, and never hold a row longer than 2 seconds.
+// Close the batch at 250 rows or after 2 seconds of accumulation.
 const changeBatches = hrisChangeFeed.pipe(Stream.groupedWithin(250, "2 seconds"))
 ```
 
-**A buffer is not a batcher.** `Stream.buffer({ capacity: 250 })` and `Sink.forEachArray` look like batching and are not: a buffer sets flow-control depth, and `forEachArray` receives whatever chunk was pulled — single elements after any `mapEffect` stage. Only `grouped`, `groupedWithin`, `rechunk`, or a [transduced Sink](../concurrency/streaming-channels#adapting-leftovers-and-repeatable-batching) (for batches bounded by bytes instead of count) define the batch the destination sees.
+**A buffer is not a batcher.** `Stream.buffer({ capacity: 250 })` sets queue depth. `Sink.forEachArray` receives whatever chunk was pulled — a singleton immediately after `mapEffect`. Use `grouped` or `groupedWithin` for arrays as elements, `rechunk` for an array-consuming sink, or a [transduced Sink](../concurrency/streaming-channels#adapting-leftovers-and-repeatable-batching) for a cost threshold. A fold that checks cost after adding the row can overshoot by one row.
 
 Official guide: [Stream operations](https://effect.website/docs/v4/stream/operations) (see its grouping section).
 
@@ -229,10 +226,11 @@ program.pipe(
 )
 ```
 
-`FileSystem.stream` is lazy and scoped by the stream run. The platform implementation closes its handle when the stream completes, fails, or is interrupted. It reads sequentially from the current position, so the same source works on a pipe, FIFO, or `/dev/stdin` as on a regular file.
+`FileSystem.stream` opens the file lazily and releases it when the run ends, including failure, interruption and early stop. Here one pull returns one `Uint8Array` of at most 64 KiB. The Node adapter can fall back to sequential reads on non-seekable sources such as a FIFO. Don't assume those sources can be rewound on retry.
 
 **Contextual — HTTP response source:**
 
+<!-- effect-example id=streaming.http-source check=contextual -->
 ```ts
 import { Effect } from "effect"
 import {
@@ -243,18 +241,18 @@ import { ingestEmployees } from "./employee-import.ts"
 
 export const importFromUrl = (url: string) => Effect.gen(function*() {
   const client = yield* HttpClient.HttpClient
-  const response = yield* client.get(url).pipe(
+  const response = yield* HttpClient.withScope(client).get(url).pipe(
     Effect.flatMap(HttpClientResponse.filterStatusOk)
   )
   return yield* ingestEmployees(response.stream)
-})
+}).pipe(Effect.scoped)
 ```
 
-Do not call a full-body decoder such as `arrayBuffer`, `text`, `json`, or `schemaBodyJson` before constructing the stream. Those APIs intentionally materialize the body.
+Scope the request **and** consumption together. If `filterStatusOk` rejects the response, no one even starts pulling `response.stream`; `HttpClient.withScope` still aborts the open body on scope closure. The transport controls input chunk sizes. Avoid `arrayBuffer`, `text`, `json`, or `schemaBodyJson`: they materialize the body.
 
 ### When you write the source adapter yourself
 
-`FileSystem.stream` and `response.stream` already own their handles. A hand-written adapter — a vendor SDK cursor, a database export, a message subscription — must make the same promise: **the handle is acquired inside the stream and released by the stream**, on completion, failure, interruption, and early stop alike.
+For a vendor SDK cursor, database export or message subscription, **acquire inside the stream and register the release with the same scope**. It must cover completion, failure, interruption and early stop alike.
 
 **Illustrative — self-contained adapter.** `openVendorExport` stands in for the vendor SDK; the error mirrors `ImportSourceError` from `src/import-domain.ts`.
 
@@ -293,19 +291,28 @@ export const vendorExportBytes = (
   )
 ```
 
-`Stream.unwrap` removes the `Scope` requirement and keeps the scope open for as long as the returned stream is being pulled. Two ways to get this wrong: opening the export *before* building the stream and closing it "after the import" leaks on the first decode failure, and a reader that downloads the whole export and then calls `Stream.fromIterable` is an all-at-once read wearing a stream's type. The scope-placement pitfall of `Stream.scoped` is covered in [Owning resources inside a stream](../concurrency/streaming-channels#6-owning-resources-inside-a-stream).
+`Stream.unwrap` provides the acquisition effect's `Scope` from the stream run. The reader must itself be incremental: downloading the whole export and calling `Stream.fromIterable` merely hides an all-at-once read. If `nextChunk` wraps a Promise, also connect cancellation to the SDK so an interrupted read stops doing work. See [Owning resources inside a stream](../concurrency/streaming-channels#6-owning-resources-inside-a-stream) for scope placement.
 
 ## Treat failure policy as part of the import contract
 
-There are three common policies, and they are not interchangeable:
+The example fails the import on the first error. **Failure does not mean zero writes.** Assume all upserts succeed, rows 1–250 are valid, and row 251 is bad:
 
-1. **Fail fast.** The first malformed record or failed batch fails the stream. This is the simplest choice for replace-all imports and transactional staging tables.
-2. **Record and continue.** Convert a per-record validation failure into a typed dead-letter record, persist it, and continue. This requires framing JSON separately from Schema decoding so one bad decoded value can be handled without terminating the codec channel: decode each framed value inside `Stream.mapEffect` and turn its `SchemaError` into data there, or split the stream with `Stream.partition` and drain the rejected branch into the dead-letter store (both branches must be consumed concurrently inside one `Effect.scoped`).
-3. **Quarantine the file.** Abort the import, preserve source identity and offset information, and move the entire object to a review path.
+| Input | What reaches the store | Why |
+|---|---|---|
+| All 251 lines terminated in one pull; the last is invalid JSON | 250 rows, then `NdjsonError` | The byte decoder emits the parsed prefix before reporting the bad line. |
+| All 251 lines terminated in one pull; the last is valid JSON with `level: 11` | No rows, then `SchemaError` | The schema step validates the **whole parsed chunk** together. That chunk produces no output. |
+| Same bytes except no terminator after row 251 | 250 rows, then `SchemaError` | The decoder waits for EOF to parse the last line, so it is validated separately. |
+| Rows 1–250 in one pull, invalid level in the next | 250 rows, then `SchemaError` | The first chunk has already passed validation. |
 
-The capstone uses fail-fast semantics. `Ndjson.decodeSchema` fails the channel on the first invalid line; catching the error after the channel cannot recover the remaining lines because the decoder has terminated. If partial acceptance is a requirement, design it explicitly rather than adding a broad `Stream.catch` at the end.
+Even a **partial** batch may be written: if `grouped(250)` has received 20 rows and the next pull fails, it emits those 20 before propagating the failure. `groupedWithin` behaves differently: an upstream failure fails the current aggregation without flushing it. Neither is a transaction boundary.
 
-This is the general rule for every stream recovery operator: a failure is terminal for the failed region, and `Stream.catch`, `catchTag`, or `catchCause` can only *append a different stream* after the elements already delivered — rows written before the failure stay written. The operator table, including `Stream.timeout` ending a stalled source **silently** rather than failing, is in [Handling stream failures](../concurrency/streaming-channels#5-handling-stream-failures).
+Choose the policy before choosing a recovery operator:
+
+1. **Fail the import.** For all-or-nothing visibility, write to a staging table and publish it only after successful completion.
+2. **Record and continue.** Replace `Ndjson.decodeSchema` with `Ndjson.decode({ maxLineBytes: 16 * 1024, ignoreEmptyLines: true })`, then `Stream.mapEffect((value) => Effect.result(Schema.decodeUnknownEffect(EmployeeRow)(value)))`. Each `SchemaError` is now data. Persist the rejected records and pass successes on to batching. If you split with `Stream.partition`, drain both branches concurrently in one scope. Invalid JSON or UTF-8 still terminates `Ndjson.decode`; continuing past those requires separate bounded line framing and per-line parsing.
+3. **Quarantine the file.** Abort, retain source identity and position, and move the entire object to a review path. Quarantine does not undo earlier commits.
+
+`Stream.catch`, `catchTag` and `catchCause` replace the failed region, not the bad row. They cannot resume a terminated decoder. See [Handling stream failures](../concurrency/streaming-channels#5-handling-stream-failures).
 
 Official guide: [Error handling in streams](https://effect.website/docs/v4/stream/error-handling) (its "timeoutFail"-style headings are stale names; the current API is `Stream.timeoutOrElse`).
 
@@ -314,9 +321,10 @@ Official guide: [Error handling in streams](https://effect.website/docs/v4/strea
 A back-pressured stream provides flow control, not exactly-once persistence.
 
 - If a batch commits and the process dies before its completion is checkpointed, rerunning the import can write it again.
-- `Stream.retry(schedule)` takes an ordinary `Schedule` and recreates and reruns its upstream region, re-acquiring the source. Placing it around a database write can duplicate already committed effects. The schedule resets as soon as the restarted stream emits one element, so a long-lived feed gets a fresh backoff budget after each successful reconnect instead of exhausting `upTo({ times: 5 })` over its lifetime.
+- To retry one transient write, put `Effect.retry` on the idempotent `upsert` inside `mapEffect`. `Stream.retry(schedule)` instead reruns the whole upstream region. It resets the schedule after the first successful pull of a new attempt, so a source that emits one row and fails every time can retry indefinitely even with `Schedule.upTo({ times: 5 })`.
+- **Restart at a record boundary.** If a connection fails after `1` and its replacement supplies `2\n`, retrying raw bytes before decoding can yield the valid but wrong number `12`. Recreate the source *and* decoder together from a known offset, or replay from the beginning with deduplication. A previously consumed HTTP body is not a new request.
 - Give each row or batch a stable source identity and use an upsert, unique constraint, idempotency key, or transactional staging table.
-- Keep checkpoint advancement in the same transaction as the destination write when both live in one database.
+- Keep checkpoint advancement in the same transaction as the destination write when both live in one database. With parallel writes, advance only over a contiguous committed prefix: batch 2 finishing before batch 1 does not make it safe to resume at batch 3.
 - For a durable background job, move the file/import identity through `PersistedQueue` or a `Workflow`; streaming itself does not survive process restart.
 
 Continue with [The Durability and Distribution Ladder](./durability-and-distribution-ladder) when an import must resume after deployment or machine failure.
@@ -325,15 +333,17 @@ Continue with [The Durability and Distribution Ladder](./durability-and-distribu
 
 `Stream.fromQueue` respects the Queue's capacity and strategy. A bounded Queue with the suspending strategy pushes back on Effect producers. Browser callbacks and third-party event emitters may not be able to suspend; the adapter must choose whether to buffer, drop, slide, pause the source, or fail.
 
-`Stream.callback(register, { bufferSize, strategy })` is where that choice is written down — and **omitting the options chooses an unbounded buffer**. A synchronous listener can only call `Queue.offerUnsafe`, which never waits: on a full buffer it returns `false` under `"suspend"` and `"dropping"` (the new value is lost) and evicts the oldest value under `"sliding"`. So `"suspend"` protects nothing for a callback source; pick `"dropping"` or `"sliding"` as a stated loss policy and count the losses, or move the producer into an Effect that awaits `Queue.offer` on a bounded queue. The same queue ends the stream (`Queue.endUnsafe`) and fails it (`Queue.failCauseUnsafe`); an adapter that never does either leaves the import hanging when the socket closes. See [Creating streams](../concurrency/streaming-channels#1-creating-streams) for the full adapter and [Queue](../concurrency/concurrency-coordination#queue) for overload semantics.
+`Stream.callback(register, { bufferSize, strategy })` defaults to **unbounded** buffering. A synchronous listener using `Queue.offerUnsafe` cannot wait. On a full positive-capacity queue, `"suspend"` and `"dropping"` return `false` and lose the new value. `"sliding"` evicts the oldest and returns `true`, so counting rejections misses those losses. End the queue on normal close (`Queue.endUnsafe`) or fail it on error (`Queue.failCauseUnsafe`); otherwise a consumer can wait forever. See [Creating streams](../concurrency/streaming-channels#1-creating-streams) and [Queue](../concurrency/concurrency-coordination#queue).
 
-`Stream.buffer({ capacity: n })` decouples producer and consumer by up to `n` elements. The default finite strategy is `"suspend"`; `"dropping"` and `"sliding"` intentionally lose values. `Stream.bufferArray` buffers pulled chunks instead of individual elements and preserves chunking. Neither is a free performance switch: measure throughput and memory with realistic record sizes. A buffer also reads ahead of demand — behind `Stream.buffer({ capacity: 64 })` a consumer that takes one element has already caused dozens of source reads — so put `take` and other demand limits *upstream* of buffers.
+**Never drop or slide arbitrary byte fragments of a file.** Losing part of a line may produce different, still-valid JSON. Pause the producer, await `Queue.offer` from an Effect producer, or fail and restart the import. Forking a waiting offer per callback just moves the backlog into fibers.
+
+`Stream.buffer({ capacity: n })` queues up to `n` elements, not counting the producer's current pull or the consumer's chunk. `Stream.bufferArray` counts chunks and preserves their boundaries. The default finite strategy is `"suspend"`. Both read ahead, so put demand limits such as `take` *upstream* of buffers when reads are expensive.
 
 Official guide: [Stream operations](https://effect.website/docs/v4/stream/operations) (see its buffering section).
 
 ## A bounded runtime probe
 
-This test verifies chunk-boundary independence, batching, and the final summary without using a file or database.
+This test splits two records across three byte arrays in a single pull. It checks the final partial batch and summary without a file or database. To exercise the batch limit, send 501 valid rows and expect write sizes `[250, 250, 1]`.
 
 **Contextual — `test/employee-import.test.ts`:**
 
@@ -373,15 +383,15 @@ it.effect("decodes split records and writes one bounded batch", () =>
 
 ### Prove laziness, prefix-sensitivity, and cleanup
 
-The test above proves framing and batching. It does not prove that the pipeline is *incremental*, and it would still pass if the source were read completely before the first write. Three cheap, deterministic proofs close that gap, and each rejects one plausible wrong implementation:
+The test above would still pass if the source were read completely before the first write. To test the importer itself, offer 250 complete newline-terminated records, then block the next pull on a `Deferred` that only `upsert` can complete. A collect-first implementation cannot reach that write. For the source adapter in isolation, test three separate properties:
 
 | Proof | Assertion | Wrong implementation it rejects |
 |---|---|---|
 | Laziness | building the pipeline performs **zero** reads | a source that starts reading when it is constructed |
-| Prefix-sensitivity | requesting `n` elements performs exactly `n` reads | collect-then-slice, or a buffer placed before the demand limit |
+| Prefix-sensitivity | requesting `n` rows from a one-row-per-read source through `map` performs exactly `n` reads | collect-then-slice, or unexpected read-ahead |
 | Cleanup | the release counter is exactly `1` after early stop, after a mid-stream failure, and after interruption | a demand-correct pipeline that lost its finalizer |
 
-Use a probe source that emits **one element per read** (`Stream.unfold`), because demand is satisfied per chunk: over `Stream.fromIterable` or a 64 KiB file chunk, `take(2)` legitimately reads a whole chunk, and the assertion has to be "at most one chunk past the prefix". Acquire the probe's resource *inside* the stream so the release counter observes every exit path. Assert the counters, not just the values — the values are identical in the correct and the leaking implementation.
+Use `Stream.unfold` to make one read equal one row. In a real decoder, one read can supply many rows, and one row may need many reads. In `fs.stream(...).pipe(Stream.take(2))` you asked for two **byte arrays**, not two rows. Put `take(2)` after decoding for a two-row preview, and assert read counts only against a known source and operator chain.
 
 **Runnable — `@effect/vitest`, self-contained (`test/stream-demand.test.ts`):**
 
@@ -466,7 +476,7 @@ it.effect("releases the source when the consumer is interrupted", () =>
   }))
 ```
 
-The interruption test synchronizes on a `Deferred` handshake instead of a sleep: the fiber is interrupted only after the first write has provably started. When the stage under test is an ordered `mapEffect`, assert the exact output order; with `unordered: true`, compare as a set, because completion order is not part of the contract.
+The interruption test synchronizes on a `Deferred` handshake instead of a sleep: the fiber is interrupted only after the first write has started. For ordered `mapEffect`, assert the exact output order. With `unordered: true`, compare sorted IDs including duplicates; a set would hide repeated writes.
 
 For load tests, track peak resident memory, destination latency, queue depth, batch duration, retry count, and records per second. A fast happy-path benchmark can hide a catastrophic retry or oversized-record path.
 
@@ -477,7 +487,7 @@ A production ingestion feature should have these explicit pieces:
 - a source adapter that acquires its handle inside the stream and closes it on completion, failure, interruption, and early stop;
 - a wire codec that handles arbitrary chunk boundaries;
 - a Schema that turns `unknown` into domain values;
-- a documented maximum input and record size;
+- enforced limits on source chunks, individual lines and, for uploads, total input bytes;
 - a finite batch size (plus a time bound when the source is live) and finite concurrency;
 - an explicit `bufferSize` and loss policy on every callback or event-listener source;
 - a destination method with idempotent or transactional semantics;
@@ -491,7 +501,7 @@ A production ingestion feature should have these explicit pieces:
 - Never use `runCollect` on an unbounded or externally sized source.
 - Avoid `"unbounded"` buffers and concurrency in ingestion paths — including the implicit one: `Stream.callback` without `bufferSize`.
 - Limit demand, not the result: `Stream.take(n)` before the runner, and upstream of buffers and concurrent stages.
-- Bound record size as well as source chunk and batch size.
+- Set `maxLineBytes` on the NDJSON byte decoder; bound source chunk size and batch size separately.
 - Keep decoding incremental; do not materialize an HTTP or file body first.
 - Put `grouped(n)` next to the bulk-write boundary; use `groupedWithin(n, duration)` when the source never ends. A buffer's capacity is not a batch size.
 - Acquire source handles inside the stream (`Stream.unwrap` over `Effect.acquireRelease`), never before it.
@@ -499,7 +509,7 @@ A production ingestion feature should have these explicit pieces:
 - Make external writes idempotent before adding retry.
 - Keep checkpoint and destination updates atomic where possible.
 - Observe lag, in-flight work, failures, throughput, and retained memory.
-- Remember that `Stream.timeout` ends a stalled source silently; use `Stream.timeoutOrElse` with a failing fallback when silence is an error.
+- `Stream.timeout` turns a stalled pull into normal completion, potentially flushing a partial batch as if the file were complete. Use `Stream.timeoutOrElse` with a failing fallback when silence is an error.
 - Verify cleanup by interrupting an active source in tests, and assert the release counter rather than the emitted values.
 
 For the lower-level mechanics behind codecs, continue with [Streaming & Channels](../concurrency/streaming-channels). For deterministic tests around delays and interruption, continue with [Testing an Effect Application](./testing-an-effect-application).

@@ -1,42 +1,51 @@
 # Cheat Sheet & Index
 
-This page is the short retrieval layer for the handbook: one representative service, then a task-to-module map. Use search or the sidebar for the complete module treatment.
+Start with [one complete example](#the-house-style-distilled), [compare alternatives](#when-several-primitives-look-right) or [look up a task](#what-to-reach-for-when).
 
 ## The house style, distilled
+
+An interactive preview must distinguish “0% is allowed” from “the raise was rejected.” Keep rejection typed until the display decides what to show.
 
 ```ts
 import { Context, Effect, Layer, Schema } from "effect"
 
-// 1. Errors are tagged schema classes.
 class BandViolation extends Schema.TaggedError<BandViolation>()("BandViolation", {
-  reason: Schema.String
+  maximum: Schema.Finite
 }) {}
 
-// 2. Services are classes; the implementation is a static Layer.
-class CompService extends Context.Service<CompService, {
-  readonly applyRaise: (employeeId: string, pct: number) => Effect.Effect<number, BandViolation>
-}>()("comp/CompService") {
-  static layer = Layer.effect(CompService, Effect.gen(function*() {
-    return CompService.of({
-      applyRaise: Effect.fn("CompService.applyRaise")(function*(employeeId, pct) {
-        if (pct > 0.2) return yield* new BandViolation({ reason: "raise exceeds band max" })
-        return pct
-      })
-    })
-  }))
-}
+class RaisePolicy extends Context.Service<RaisePolicy, {
+  readonly check: (percent: number) => Effect.Effect<number, BandViolation>
+}>()("comp/RaisePolicy") {}
 
-// 3. Compose with gen; handle errors by tag; run at the edge.
-const program = Effect.gen(function*() {
-  const comp = yield* CompService
-  return yield* comp.applyRaise("emp_42", 0.08)
-}).pipe(
-  Effect.catchTag("BandViolation", (e) => Effect.logError(e.reason).pipe(Effect.as(0))),
-  Effect.provide(CompService.layer)
+// A ready policy needs no constructor effect or cleanup.
+const maximum = 20
+const policy = Layer.succeed(RaisePolicy, {
+  check: Effect.fn("RaisePolicy.check")(function*(percent) {
+    if (!Number.isFinite(percent) || percent < 0 || percent > maximum) {
+      return yield* new BandViolation({ maximum })
+    }
+    return percent
+  })
+})
+
+// This operation knows the contract, not the implementation.
+const preview = Effect.fn("preview")(function*(percent: number) {
+  const rules = yield* RaisePolicy
+  return yield* rules.check(percent)
+})
+
+// The display owns the wording. The host provides the policy and runs it.
+const display = preview(25).pipe(
+  Effect.match({
+    onFailure: (error) => `Enter a raise between 0% and ${error.maximum}%`,
+    onSuccess: (percent) => `Proposed raise: ${percent}%`
+  }),
+  Effect.provide(policy)
 )
+const message = await Effect.runPromise(display) // "Enter a raise between 0% and 20%"
 ```
 
-> **Note:** **Four habits** the codebase enforces: use `Effect.gen`/`Effect.fn` (never `async/await` or `try/catch` inside them); use `Clock`/`DateTime` (never `Date.now`); write callbacks as lambdas — `Effect.forEach(ids, (id) => loadBand(id))`, not `Effect.forEach(ids, loadBand)`, because `forEach` also passes the index and point-free passing can erase overloads and generics; and reach for an existing module before hand-rolling — there's almost certainly one for your problem.
+Change the input to `preview(0)` and `message` becomes `Proposed raise: 0%`. Before `match` and `provide`, `preview` returns `Effect<number, BandViolation, RaisePolicy>`. The first step handles the typed failure; the second supplies the dependency. Use a service when the policy can vary. For a single fixed rule, a plain function returning `Result` is enough.
 
 ## Start here
 
@@ -52,7 +61,7 @@ const program = Effect.gen(function*() {
 
 ## When several primitives look right
 
-The companion [Choosing Effect Primitives](choosing-effect-primitives) page is the contrastive layer: it compares error channels, required services, ownership, backpressure, durability, distribution, and the situations where each plausible choice is wrong.
+Follow a row to see when to choose each tool and what it won't do.
 
 | Decision | Detailed comparison |
 | --- | --- |
@@ -66,6 +75,7 @@ The companion [Choosing Effect Primitives](choosing-effect-primitives) page is t
 | Which fork, by who owns the fiber | [Fork by owner](choosing-effect-primitives#fork-by-owner) |
 | Which bracket, by how long the resource lives | [Resource lifetime and bracket](choosing-effect-primitives#resource-lifetime-and-bracket) |
 | One cell, effectful update, live changes, or atomic multi-value state | [`Ref` vs `SynchronizedRef` vs `SubscriptionRef` vs transactions](choosing-effect-primitives#ref-vs-synchronizedref-vs-subscriptionref-vs-transactions) |
+| An existing framework, a component draft, shared preference or remote answer | [Who owns UI state?](choosing-effect-primitives#who-owns-ui-state) |
 | One result, a gate, worker handoff, or broadcast | [`Deferred` vs `Latch` vs `Queue` vs `PubSub`](choosing-effect-primitives#deferred-vs-latch-vs-queue-vs-pubsub) |
 | Wait, shed, keep the latest, or grow without bound | [Overload semantics at a glance](choosing-effect-primitives#overload-semantics-at-a-glance) |
 | Local parallelism, a shared permit budget, or reusable objects | [Per-call concurrency vs `Semaphore` vs `Pool`](choosing-effect-primitives#per-call-concurrency-vs-semaphore-vs-pool) |
@@ -87,7 +97,7 @@ The companion [Choosing Effect Primitives](choosing-effect-primitives) page is t
 | You want to… | Reach for |
 | --- | --- |
 | Run async/fallible code with typed errors | [`Effect`](../foundations/core-runtime-execution#effect) (`tryPromise`, `callback`, `gen`, `fn`) |
-| Wrap a Promise or callback API so that a timeout really cancels it | [Cancellable adapters](../foundations/core-runtime-execution#8-cancellable-adapters-for-promises-and-callbacks): forward the `signal` |
+| Cancel foreign work, not just the wait | [Forward `signal` when supported and await cleanup if needed](../foundations/core-runtime-execution#8-cancellable-adapters-for-promises-and-callbacks) |
 | Branch or loop (there is no `Effect.if`, `unless`, or `loop`) | [plain `if` / `for` in `Effect.gen`, `Effect.when`](../foundations/core-runtime-execution#9-branching-and-looping) |
 | Run an effect from a host, keeping cancellation distinct | [`runPromiseExit` with `{ signal }`](../foundations/core-runtime-execution#11-running-effects-at-an-owned-edge) |
 | Call Effect from Express, Hono, a UI, or a plugin API | [`ManagedRuntime`](../foundations/fibers-scopes-runtimes#managedruntime), the [ManagedRuntime recipe](../recipes/managed-runtime-integration), and its [production-shaped bridge](../recipes/managed-runtime-integration#a-production-shaped-bridge) |
@@ -103,11 +113,11 @@ The companion [Choosing Effect Primitives](choosing-effect-primitives) page is t
 | Decide whether an outcome is a result, a typed failure, or a defect | [Designing the error model](../foundations/errors-option-result#designing-the-error-model) |
 | Recover from some failures and leave the rest typed | [`catchTag`, `catchIf`, `catchFilter`, `catchReason`](../foundations/errors-option-result#selective-recovery-beyond-one-tag) |
 | Translate an error, or fail an unacceptable success | [`mapError`, `filterOrFail`](../foundations/errors-option-result#transforming-the-error-channel) |
-| Turn every outcome into one response | [`Effect.match` / `matchEffect`](../foundations/errors-option-result#folding-both-channels-at-a-boundary) |
+| Turn success or typed failure into a response | [`Effect.match` / `matchEffect`](../foundations/errors-option-result#folding-both-channels-at-a-boundary) |
 | Collect every validation problem | [`Effect.validate`, `Effect.partition`, `mode: "result"`](../foundations/errors-option-result#accumulating-errors-instead-of-failing-fast) |
 | Map an error union to statuses or policies exhaustively | [`Match.exhaustive` / `tagsExhaustive`](../foundations/errors-option-result#classifying-an-error-union) |
-| Keep a defect that sits beside a typed failure | [a guarded `catchCause`](../foundations/fibers-scopes-runtimes#recovering-from-a-mixed-cause) |
-| Move between `Option`, `Result`, and `Effect` (they are not yieldable) | [`Effect.fromOption`, `Effect.fromResult`](../foundations/errors-option-result#moving-between-option-result-and-effect) |
+| Preserve a second failure or interruption next to a typed failure | [Guard `catchCause`](../foundations/fibers-scopes-runtimes#recovering-from-a-mixed-cause); [observe cancellation from another fiber](../foundations/errors-option-result#recovery-and-mixed-causes) |
+| Use `Option` or `Result` inside `Effect.gen` | [`Effect.fromOption`, `Effect.fromResult`](../foundations/errors-option-result#moving-between-option-result-and-effect) |
 | Decide what a failed cleanup means | [When cleanup can fail](../foundations/core-runtime-execution#10-when-cleanup-can-fail) |
 | Undo partial in-process work | [exit-aware finalizers](../deep-dives/failure-retry-fallback-and-interruption#roll-back-partial-work-with-exit-aware-finalizers) |
 | Combine retry with a timeout | [Where the timeout sits relative to retry](../deep-dives/failure-retry-fallback-and-interruption#where-the-timeout-sits-relative-to-retry) |
@@ -118,7 +128,7 @@ The companion [Choosing Effect Primitives](choosing-effect-primitives) page is t
 | You want to… | Reach for |
 | --- | --- |
 | Inject a dependency | [`Context.Service` + `Layer`](../foundations/services-context-layers) and the [service recipe](../recipes/service-and-layers) |
-| Shape a service contract (`R = never`, no throws, domain verbs) | [Designing a service contract](../foundations/services-context-layers#designing-a-service-contract) |
+| Decide which dependencies to capture and which stay in method `R` | [Designing a service contract](../foundations/services-context-layers#designing-a-service-contract): capture the pool, not the current caller or borrow scope |
 | Provide one fake in a test without building a Layer | [`Effect.provideService`](../foundations/services-context-layers#providing-one-value-or-building-a-graph) |
 | Know whether a pool is shared or rebuilt | [What is shared, and what is rebuilt](../foundations/services-context-layers#what-is-shared-and-what-is-rebuilt) |
 | Own a connection or client for the application's lifetime | [Resourceful services](../foundations/services-context-layers#resourceful-services) |
@@ -137,7 +147,7 @@ The companion [Choosing Effect Primitives](choosing-effect-primitives) page is t
 | You want to… | Reach for |
 | --- | --- |
 | Fork work with the right owner | [Choosing a fork by its owner](../foundations/fibers-scopes-runtimes#choosing-a-fork-by-its-owner) |
-| Make sure a forked listener is registered before you publish | [`{ startImmediately: true }`](../foundations/fibers-scopes-runtimes#when-a-forked-fiber-starts) |
+| Register a listener before publishing | [Subscribe first or wait for a `Deferred`](../foundations/fibers-scopes-runtimes#when-a-forked-fiber-starts); `startImmediately` only starts the synchronous prefix |
 | Coordinate fibers | [`Deferred`, `Latch`, `Fiber`, `FiberHandle`/`Map`/`Set`](../foundations/fibers-scopes-runtimes#fiber) |
 | List every long-lived thing with its owner, bound, and release | [the ownership ledger](../deep-dives/owning-lifetimes-startup-readiness-and-shutdown#write-the-ownership-ledger-first) |
 | Start up all-or-nothing; separate liveness, readiness, and draining | [Owning Lifetimes — Startup, Readiness, and Shutdown](../deep-dives/owning-lifetimes-startup-readiness-and-shutdown) |
@@ -151,18 +161,18 @@ The companion [Choosing Effect Primitives](choosing-effect-primitives) page is t
 | Cap concurrency | [`Semaphore`, `PartitionedSemaphore`](../concurrency/concurrency-coordination#semaphore), or the `{ concurrency }` option |
 | Hand work to workers with backpressure | [`Queue`](../concurrency/concurrency-coordination#queue), with [roles in signatures](../concurrency/concurrency-coordination#put-queue-roles-in-function-signatures) and an explicit [lifecycle](../concurrency/concurrency-coordination#queue-lifecycle-who-ends-it-and-what-a-failure-does) |
 | Fan events out to every subscriber | [`PubSub`](../concurrency/concurrency-coordination#pubsub) and its [delivery semantics](../concurrency/concurrency-coordination#delivery-semantics-queue-or-pubsub) |
-| Shed load deliberately and count it | [Make loss observable](../concurrency/concurrency-coordination#make-loss-observable) |
+| Bound a callback source and handle rejected offers | [Push sources](../deep-dives/streaming-ingestion-without-accidental-buffering#back-pressure-across-push-sources) and [what `true` means on a full buffer](choosing-effect-primitives#overload-semantics-at-a-glance) |
 | Share expensive connections | [`Pool`](../concurrency/concurrency-coordination#pool) |
 | Hold shared state | [`Ref` / `SynchronizedRef`; reactive → `SubscriptionRef`](../concurrency/state-mutable-references), always as [one transition per call](../concurrency/state-mutable-references#one-transition-one-call) |
 | Mutate several pieces of state atomically | [STM: `TxRef` and friends](../concurrency/software-transactional-memory), run with `Effect.tx` |
 | Process a sequence or stream over time | [`Stream` + `Sink` + `Channel`](../concurrency/streaming-channels) |
 | Merge, zip, partition, or broadcast streams | [Combining and splitting streams](../concurrency/streaming-channels#4-combining-and-splitting-streams) |
-| Recover, retry, or time out a stream | [Handling stream failures](../concurrency/streaming-channels#5-handling-stream-failures) |
+| Reconnect mid-record without splicing bytes | [Restart source and decoder together](../concurrency/streaming-channels#5-handling-stream-failures) and [deduplicate replayed rows](../deep-dives/streaming-ingestion-without-accidental-buffering#delivery-and-transaction-semantics) |
 | Keep a file or cursor open exactly as long as a stream is consumed | [`Stream.unwrap` over a scoped acquisition](../concurrency/streaming-channels#6-owning-resources-inside-a-stream) |
 | Find every place a pipeline buffers | [Where buffering hides](../concurrency/streaming-channels#7-where-buffering-hides) |
 | Batch by size or time | [`Stream.grouped` / `groupedWithin`](../concurrency/streaming-channels#2-transforming-streams), [`Stream.transduce`](../concurrency/streaming-channels#adapting-leftovers-and-repeatable-batching) |
 | Frame bytes on a socket or file | [`Ndjson`](../concurrency/streaming-channels#ndjson), [`Sse`](../concurrency/streaming-channels#sse), [`SchemaBinary`](../concurrency/streaming-channels#schemabinary) |
-| Import a large file without buffering it | [Streaming Ingestion Without Accidental Buffering](../deep-dives/streaming-ingestion-without-accidental-buffering) |
+| Import a large file with bounded memory | [Streaming Ingestion](../deep-dives/streaming-ingestion-without-accidental-buffering), [NDJSON line limits and per-row validation](../concurrency/streaming-channels#ndjson) |
 
 ### Time and scheduling
 
@@ -209,7 +219,7 @@ The companion [Choosing Effect Primitives](choosing-effect-primitives) page is t
 | Work with status codes and media types | [`HttpStatus`](../interfaces/http-server#httpstatus), [`Mime`](../interfaces/http-server#mime) |
 | Typed client⇄server calls | [the RPC modules](../interfaces/rpc), [contract evolution](../interfaces/rpc#evolving-a-contract), and [operational defaults](../interfaces/rpc#operational-defaults) |
 | Talk to a database | [the SQL modules](../interfaces/sql) (`SqlClient`, `SqlModel`) and [where SQL belongs](../interfaces/sql#where-sql-belongs-in-an-application) |
-| Write state and an external effect atomically | [the outbox](../interfaces/sql#external-effects-after-commit-outbox) and [Recipe: A Transactional Write with an Outbox](../recipes/transactional-write-with-outbox) |
+| Commit state and the intent to send together | [The outbox](../interfaces/sql#external-effects-after-commit-outbox) and [transactional write recipe](../recipes/transactional-write-with-outbox); delivery can repeat |
 | Give a repository one stable error | [Normalizing errors at a repository boundary](../interfaces/sql#normalizing-errors-at-a-repository-boundary) |
 | Run migrations and operate pools in production | [Operating migrations](../interfaces/sql#operating-migrations), [Operating SQL in production](../interfaces/sql#operating-sql-in-production) |
 | Upgrade `@effect/sql-pg` | [Upgrading to the native client](../interfaces/sql#native-client-behavior-codecs-json-and-listen) |
@@ -239,12 +249,29 @@ The companion [Choosing Effect Primitives](choosing-effect-primitives) page is t
 | You want to… | Reach for |
 | --- | --- |
 | Persist across restarts | [`KeyValueStore`, `PersistedQueue`, `PersistedCache`](../tooling/persistence), after reading [what each guarantees](../tooling/persistence#what-each-primitive-guarantees) |
-| Process durable jobs at least once | [`PersistedQueue`](../tooling/persistence#persistedqueue) (retry policy lives on `make`) and its [failure windows](../tooling/persistence#failure-windows-and-honest-guarantees) |
+| Retry jobs on a later take and handle dead letters | [`PersistedQueue`](../tooling/persistence#persistedqueue) with its own store and [failure windows](../tooling/persistence#failure-windows-and-honest-guarantees) |
 | Run a durable, resumable process | [`Workflow`](../systems/workflows-durable-execution), with [replay and versioning rules](../systems/workflows-durable-execution#replay-versioning-and-rollout) |
+| Preserve a short wait through a worker restart | [`DurableClock.sleep` with `inMemoryThreshold: 0`](../systems/workflows-durable-execution#durableclock) on a persistent engine |
+| Store clustered Workflow progress | [`ClusterWorkflowEngine.layer`](../systems/cluster-sharding#clusterworkflowengine) with `Sharding` and durable `MessageStorage`, not `Persistence` |
 | Distribute stateful entities | [the cluster modules](../systems/cluster-sharding), their [transport options](../systems/cluster-sharding#transport-options) and [capacity limits](../systems/cluster-sharding#capacity-limits-and-their-defaults) |
 | Event-source / local-first sync | [the event-log modules](../systems/event-log-event-sourcing) |
 | Decide how much durability the problem needs | [The Durability and Distribution Ladder](../deep-dives/durability-and-distribution-ladder) |
-| Reactive UI state | [`Atom` + framework bindings](../systems/reactivity-atom), or the [deep dive](../deep-dives/reactivity-from-atoms-to-mastery) |
+
+### UI state and remote data
+
+| You want to… | Reach for |
+| --- | --- |
+| Add reactive state to a React, Solid or Vue app | [Atom framework bindings](../systems/reactivity-atom#framework-bindings) |
+| Build the view and own its lifetime in Effect | [Experimental `effect/ui`](../systems/ui#choosing-effect-ui) and [Component](../systems/ui#component) |
+| Share a preference across two branches | [A provider above both readers](../deep-dives/effect-ui-shared-state-and-remote-data#share-a-preference-without-a-global-variable) |
+| Share one read between views without mixing accounts | [Query](../systems/ui#query) and [a keyed client and cache](../deep-dives/effect-ui-shared-state-and-remote-data#two-readers-one-rpc-per-account) |
+| Save an edit without overwriting an intervening change | [Keep the starting revision](../deep-dives/effect-ui-shared-state-and-remote-data#save-the-revision-you-edited) and [separate Command success from refetch](../systems/ui#what-a-mutation-changes) |
+| Test account switches and failed saves | [Play on TestHost](../systems/ui#testing-components) and [UI review checks](review-checklists#ui-state-and-remote-data) |
+
+### AI and MCP
+
+| You want to… | Reach for |
+| --- | --- |
 | Call an LLM (provider-agnostic) | [`LanguageModel` + an `@effect/ai-*` provider](../systems/ai-language-models), under the [production rules](../systems/ai-language-models#production-rules-for-model-calls) |
 | Gate tool calls behind approval, or bound their concurrency | [Tool-call resolution](../systems/ai-language-models#tool-call-resolution-concurrency-and-manual-dispatch) |
 | Expose tools over MCP | [`McpServer`](../systems/mcp#mcpserver) |
@@ -263,7 +290,7 @@ The companion [Choosing Effect Primitives](choosing-effect-primitives) page is t
 | Capture `Effect.log*` records or spans in a test | [a test Logger](../deep-dives/testing-an-effect-application#capture-effect-log-records-with-a-test-logger), [structural span tests](../deep-dives/testing-an-effect-application#test-spans-structurally) |
 | Audit a green suite for false greens | [When green means nothing](../deep-dives/testing-an-effect-application#when-green-means-nothing) |
 | Catch floating Effects and removed APIs in the editor and CI | [`@effect/tsgo`](../tooling/testing-dev-tooling#effect-language-service-effect-tsgo) and [diagnostics setup](../foundations/getting-started#effect-diagnostics-in-the-editor-and-in-ci) |
-| Build a command-line app | [the CLI modules](../tooling/cli-framework) (PascalCase constructors; boolean flags need `Flag.withDefault(false)`), and [testing a command](../tooling/cli-framework#testing-a-command) |
+| Build a command-line app | [The CLI modules](../tooling/cli-framework) and [testing a command](../tooling/cli-framework#testing-a-command). Boolean flags are required unless defaulted, optional or backed by a fallback. |
 
 ## Recipes and deep dives by task
 
@@ -279,8 +306,9 @@ The companion [Choosing Effect Primitives](choosing-effect-primitives) page is t
 | A database write plus an external effect | [Transactional Write with an Outbox](../recipes/transactional-write-with-outbox) | [The Durability and Distribution Ladder](../deep-dives/durability-and-distribution-ladder) |
 | Large imports and live feeds | — | [Streaming Ingestion Without Accidental Buffering](../deep-dives/streaming-ingestion-without-accidental-buffering) |
 | A test strategy for a whole service | — | [Testing an Effect Application](../deep-dives/testing-an-effect-application) |
-| Reactive UI state | — | [Reactivity — From Atoms to Mastery](../deep-dives/reactivity-from-atoms-to-mastery) |
+| Framework-owned UI state | — | [Reactivity — From Atoms to Mastery](../deep-dives/reactivity-from-atoms-to-mastery) |
+| Effect-owned UI, account switching and edit conflicts | — | [Effect UI: Shared State and Remote Data](../deep-dives/effect-ui-shared-state-and-remote-data) |
 | An LLM feature with tools and budgets | — | [Building a Production AI Capability](../deep-dives/building-a-production-ai-capability) |
 | An MCP server other agents can call, with auth and approvals | [`McpServer`](../systems/mcp#mcpserver) | [Exposing an Effect Application over MCP](../deep-dives/exposing-an-effect-application-over-mcp) |
 
-> **Tip:** Most of what you import from `"effect"` is `@stability stable` and covered by semver. Exceptions such as `Arbitrary`, `FileSystem`, `Path`, `ExecutionPlan`, `LayerMap`, `Graph`, and `ByteSize`, plus advanced `Schema` APIs, carry explicit stability labels. Most subsystem APIs under `"effect/<area>"` are unstable and may change in minor releases; GraphQL, host/DNS resolution, and UDP APIs are experimental and may change in patches. See [Stability and support](../#stability-and-support) for the distinctions. Pin exact versions, read the changelog, and keep each unstable or experimental import [behind one app-owned capability](../interfaces/platform-runtime-hosts#keep-platform-and-unstable-imports-behind-a-capability).
+> **Tip:** Check [stability per API](../#stability-and-support), not by import path. Unstable APIs can change in minor releases. Experimental APIs such as `effect/ui`, GraphQL and host/DNS resolution can change in patches. Pin matching versions and keep integrations [behind app-owned capabilities](../interfaces/platform-runtime-hosts#keep-platform-and-unstable-imports-behind-a-capability).

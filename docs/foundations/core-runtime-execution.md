@@ -1,6 +1,6 @@
 # Core Runtime & Execution
 
-`Effect` is not a running program — it's a description. The runtime spins up **fibers** to execute descriptions, **scopes** bound resource lifetimes, and a finished computation returns an **Exit** carrying a full **Cause**. Build a value of type `Effect<A, E, R>` by composing combinators; nothing runs until you execute it. Running forks a root fiber that may fork children, await deferreds, race siblings, or open scopes. When it finishes it produces an `Exit<A, E>` — either `Success<A>` or `Failure` holding a `Cause<E>` recording everything that went wrong (typed errors, defects, interruptions).
+An **Effect** describes work. A **fiber** runs it. A **scope** owns resources used by that work. When a fiber finishes, its **Exit** is either a success carrying the value or a failure carrying a **Cause**. The cause can contain more than one reason: a request can fail and its cleanup can crash too.
 
 **This page covers building and combining Effects.** How they run — `Exit` and `Cause`, fibers and their handles, `Scope`, the scheduler and clock, `Deferred`, `Latch`, and `ManagedRuntime` — is on [Fibers, Scopes & Runtimes](fibers-scopes-runtimes).
 
@@ -14,7 +14,7 @@
 
 `Effect<A, E, R>` is a lazy, immutable description of a computation that yields an `A`, may fail with typed `E`, and requires services `R`. Think of it as program-as-data: you assemble a recipe and the runtime executes it. That indirection enables typed errors, dependency injection, retries, interruption, and tracing as ordinary composition.
 
-**Read the three slots honestly.** `A` is what success returns, `E` lists the failures the program *chose to model*, and `R` lists what must still be provided. **`E = never` means "no modeled failure is left", not "cannot go wrong"**: defects (a throw inside `Effect.sync`, a bug in a finalizer) and interruption exist for every effect and travel in the [Cause](fibers-scopes-runtimes#cause), never in `E`. The types make the operational questions visible — what fails, what it needs, who can cancel it — but they do not prove that a timeout value or a retry rule is the right policy. When a channel has to be named, extract it from the inferred type: `Effect.Success<typeof program>`, `Effect.Error<typeof program>`, `Effect.Services<typeof program>`.
+**Read the three slots.** `A` is what success returns, `E` lists the failures the program *chose to model*, and `R` lists what must still be provided. **`E = never` means "no modeled failure is left", not "cannot go wrong"**: defects (a throw inside `Effect.sync`, a bug in a finalizer) and interruption travel in the [Cause](fibers-scopes-runtimes#cause), not in `E`. The type doesn't say whether the work is synchronous, safe to retry, or cancellable at the source. When a channel has to be named, extract it from the inferred type: `Effect.Success<typeof program>`, `Effect.Error<typeof program>`, `Effect.Services<typeof program>`.
 
 **The ownership habit.** For anything that runs or holds a resource, ask three questions: *who closes it, what bounds it, and what runs when it loses?* The answers are a `Scope` owner ([section 6](#6-interruption-resource-safety)), a fork owner ([Fiber](fibers-scopes-runtimes#fiber)), a `{ concurrency }` bound ([section 4](#4-concurrency)), and a finalizer.
 
@@ -32,7 +32,7 @@ Pull values, sync code, promises, nullables, and callback APIs into the Effect w
 | Synchronous code that can throw (`JSON.parse`, `new URL`) | `Effect.try({ try, catch })` | the typed error `catch` returns; the bare-thunk form `Effect.try(() => ...)` yields `Cause.UnknownError` |
 | A Promise that is not expected to reject | `Effect.promise((signal) => ...)` | a **defect** |
 | A Promise that can reject (`fetch`, SDK calls) | `Effect.tryPromise({ try: (signal) => ..., catch })` | the typed error `catch` returns (`Cause.UnknownError` for the bare-thunk form); a synchronous throw while creating the Promise goes through the same `catch` |
-| A one-shot callback API | `Effect.callback<A, E>((resume, signal) => ...)` | whatever you pass to `resume`; only the first `resume` call counts |
+| A one-shot callback API | `Effect.callback<A, E>((resume, signal) => ...)` | a registration throw is a defect; report expected failures with `resume(Effect.fail(error))` |
 | "Building the next effect is itself work" — recursion, a mutable read, branches of different effect types | `Effect.suspend(() => effect)` | a **defect** if the thunk throws |
 | An `Option`, `Result`, or nullable value | `Effect.fromOption`, `Effect.fromResult`, `Effect.fromNullishOr` | not applicable |
 
@@ -55,7 +55,7 @@ class InvalidBandFile extends Schema.TaggedError<InvalidBandFile>()("InvalidBand
 }) {}
 
 const fromValue = Effect.succeed({ cycle: "2026-MERIT" })          // already have it
-const fromSync = Effect.sync(() => crypto.randomUUID())            // side effect that cannot throw
+const fromSync = Effect.sync(() => crypto.randomUUID())            // a throw would be a defect
 const fromEnv = Effect.fromNullishOr(process.env.HRIS_BASE_URL)   // -> fails NoSuchElementError if unset
 
 // Synchronous code that can throw: the throw becomes a typed failure.
@@ -65,15 +65,19 @@ const parseBandFile = (text: string) =>
     catch: (cause) => new InvalidBandFile({ cause })
   })
 
-// Promise that can reject. The Promise is created inside the thunk (so nothing starts
-// until the effect runs) and the supplied signal is forwarded, so a timeout, a lost
-// race, or a shutdown aborts the HTTP request instead of abandoning it.
-const fetchEmployee = Effect.fn("fetchEmployee")((id: string) =>
-  Effect.tryPromise({
-    try: (signal) => fetch(`/hris/employees/${id}`, { signal }).then((r) => r.json()),
-    catch: (cause) => new HrisUnavailable({ endpoint: `/hris/employees/${id}`, cause })
+// Fetch the raw file; parsing is a separate decision. Keep the body read in the
+// same abortable operation as the request. HTTP errors do not reject fetch().
+const fetchBandFile = Effect.fn("fetchBandFile")(function*(endpoint: string) {
+  const { ok, status, text } = yield* Effect.tryPromise({
+    try: async (signal) => {
+      const response = await fetch(endpoint, { signal })
+      return { ok: response.ok, status: response.status, text: await response.text() }
+    },
+    catch: (cause) => new HrisUnavailable({ endpoint, cause })
   })
-)
+  if (!ok) return yield* new HrisUnavailable({ endpoint, cause: `HTTP ${status}` })
+  return yield* parseBandFile(text)
+})
 
 // Callback-style async: resume once, return a finalizer for interruption.
 // e.g. a payroll webhook that fires once the nightly run settles.
@@ -103,7 +107,7 @@ const vestedAfter = (quarters: number): Effect.Effect<number> =>
 
 ### 2. Sequencing with gen & fn
 
-Generators are the imperative-looking glue. Use `Effect.gen` inline; use `Effect.fn("name")` for functions that return an effect — it adds a tracing span and clean stack traces. Always `return yield*` a terminal effect so TypeScript knows the function stops there.
+Use `Effect.gen` inline; use `Effect.fn("name")` for reusable functions when a tracing span and readable stack traces help. `yield*` runs the step and returns its success value, or stops the generator on failure. Use `return yield*` for a terminal step: `return effect` alone would return the description **as a value**.
 
 ```ts
 import { Effect, Schema } from "effect"
@@ -129,7 +133,9 @@ export const drawDownBudget = Effect.fn("drawDownBudget")(
 
 > **Tip:** **gen vs. fn vs. fnUntraced.** Use `Effect.gen` for one-off inline composition. Use `Effect.fn("name")` for any function called from elsewhere — the span name is valuable in traces. Drop to `Effect.fnUntraced` only on genuinely hot paths where per-call span overhead shows up in a profile. In between, `Effect.fn("name", { captureStackTrace: false })` (or `Effect.fn({ captureStackTrace: false })` for the unnamed form) skips capturing the call-site stack on every call — the costly part on a hot path — while keeping the definition location and, for a named function, the span. Like `Effect.fn`, `Effect.fnUntraced` (and `fnUntracedEager`) accepts `{ self }` before the generator body to bind `this` for a method defined as a class field.
 
-**Pipeline combinators have different jobs.** Each is dual, so `Effect.map(self, f)`, `pipe(self, Effect.map(f))`, and `self.pipe(Effect.map(f))` are the same thing. Use a pipeline when every step can be named inline, and switch to `Effect.gen` once several intermediate values are needed — the execution model is identical.
+`Effect.fnUntracedEager` is **not** a drop-in performance switch: it starts stepping the generator when the function is called. Likewise, `mapEager` and `flatMapEager` can call your function immediately on an already available success. Keep side effects out of eager callbacks.
+
+**Pipeline combinators have different jobs.** `Effect.map(self, f)`, `pipe(self, Effect.map(f))`, and `self.pipe(Effect.map(f))` are the same operation. Use a pipeline when each step needs only the previous result, and switch to `Effect.gen` once several intermediate values are needed.
 
 | Combinator | Give it | Success value afterwards | Typical mistake |
 | --- | --- | --- | --- |
@@ -171,8 +177,9 @@ Official guides: [Using Generators](https://effect.website/docs/v4/getting-start
 
 ### 3. Error handling
 
-Errors live in the typed `E` channel. Recover with `Effect.catch`, narrow by tag with `catchTag`/`catchTags`, or reach for the cause with `catchCause`/`catchDefect`. Convert a failure into a value with `Effect.result`.
+`Effect.catchTag` recovers one named failure; `catchTags` assigns different policies to several. A handler can also fail. Here a missing employee means “skip”, but a band violation must still reach the reviewer. A final `Effect.catch(() => Effect.succeed(0))` would silently turn that violation into a zero raise.
 
+<!-- effect-example id=effect.catch-tags-result check=contextual -->
 ```ts
 import { Effect } from "effect"
 import type { EmployeeNotFound, BandViolation } from "./errors.ts"
@@ -181,25 +188,22 @@ declare const proposeRaise: (
   employeeId: string
 ) => Effect.Effect<number, EmployeeNotFound | BandViolation>
 
-const recommendation = proposeRaise("emp_142").pipe(
-  // Catch several tags at once, each handler narrowed to its error type.
+const recommendation: Effect.Effect<number | "skip", BandViolation> = proposeRaise("emp_142").pipe(
   Effect.catchTags({
-    EmployeeNotFound: () => Effect.succeed(0),       // no employee, no raise
-    BandViolation: (e) => Effect.fail(e)             // re-raise: a comp analyst must review
-  }),
-  // Final safety net for anything still in the error channel.
-  Effect.catch(() => Effect.succeed(0))
+    EmployeeNotFound: () => Effect.succeed("skip" as const),
+    BandViolation: (error) => Effect.logInfo("review required").pipe(Effect.andThen(Effect.fail(error)))
+  })
 )
 
 // `Effect.result` moves the failure into a value so you can branch on it.
 // Result.Success carries the value in `.success` (not `.value`).
 const inspected = Effect.gen(function*() {
-  const result = yield* Effect.result(proposeRaise("emp_999"))
-  return result._tag === "Success" ? result.success : -1
+  const result = yield* Effect.result(recommendation)
+  return result._tag === "Success" ? result.success : result.failure._tag
 })
 ```
 
-**Tagged reasons.** When one error wraps several distinct causes, model the cause as a `reason` field typed as a `Schema.Union` of tagged errors. Recover at the reason level without unpacking the parent: `Effect.catchReason` handles one reason tag (with an optional catch-all), `Effect.catchReasons` handles several at once, and `Effect.unwrapReason` lifts the reasons into the error channel so `catchTag`/`catchTags` apply.
+**Tagged reasons.** When an error has a `reason` field typed as a `Schema.Union` of tagged errors, `Effect.catchReason` handles one reason tag and `Effect.catchReasons` handles several. Their optional fallback covers **other reasons on the same parent**, not unrelated errors. `Effect.unwrapReason` lifts the reasons into the error channel so `catchTag`/`catchTags` apply.
 
 ```ts
 import { Effect, Schema } from "effect"
@@ -242,13 +246,13 @@ const unwrapped = fetchRoster.pipe(
 )
 ```
 
-This section is a summary. The full recovery toolkit — accumulation, folding with `Effect.match`, `mapError`, fallbacks, `ignore` versus `ignoreCause`, and when an outcome is a result rather than a failure — lives in [Errors, Option & Result](../foundations/errors-option-result#effect-error-handling). One fact belongs here because it is about the runtime's `Cause`: typed handlers such as `Effect.catch`, `catchTag`, and `orDie` act on the *first* typed failure they find and replace the **whole** cause with the handler's result, so a defect or interruption recorded next to that failure is dropped — see [recovering from a mixed Cause](fibers-scopes-runtimes#recovering-from-a-mixed-cause).
+**A defect blocks typed recovery.** If a `Cause` contains a `Die`, `Effect.catch`, `catchTag`, `result` and `retry` do not handle a domain error beside it. They propagate it as a defect too. Without a defect, they consider the *first* `Fail`; a matching handler replaces the whole outcome, even if there is an `Interrupt` reason beside it. That is different from cancelling a running fiber, which can skip handlers entirely. See [recovery and mixed causes](errors-option-result#recovery-and-mixed-causes) and the [full recovery toolkit](errors-option-result#effect-error-handling).
 
 Official guide: [Expected Errors](https://effect.website/docs/v4/error-management/expected-errors) (it defines errors with `Data.TaggedError`; the handbook's house style is `Schema.TaggedError`, and both are valid constructors).
 
 ### 4. Concurrency
 
-Most combinators take a `{ concurrency }` option. `"unbounded"` runs everything at once; a number caps in-flight work; the default is sequential. `Types.Concurrency` is exactly `number | "unbounded"`; there is no `"inherit"` mode.
+`Effect.forEach` and `Effect.all` are sequential by default. Set `concurrency` to a positive integer to cap in-flight work, or `"unbounded"` to remove that cap. `Types.Concurrency` is exactly `number | "unbounded"`; there is no `"inherit"` mode. A cap is not a rate limit: ten slots can start many more than ten requests per second.
 
 ```ts
 import { Effect } from "effect"
@@ -259,25 +263,25 @@ declare const loadCompBand: (id: string) => Effect.Effect<{ mid: number }>
 // Sequential (default): one at a time.
 const serial = Effect.forEach(employeeIds, loadCompBand)
 
-// Bounded: at most 10 in flight — kind to the HRIS rate limit.
+// Bounded: at most 10 active lookups in this traversal.
 const bounded = Effect.forEach(employeeIds, loadCompBand, { concurrency: 10 })
 
-// Unbounded: all at once.
+// Unbounded: no concurrency cap.
 const all = Effect.forEach(employeeIds, loadCompBand, { concurrency: "unbounded" })
 
-// Fire-and-collect a heterogeneous bundle; first failure interrupts the rest.
+// Collect both results in input order.
 const bundle = Effect.all([loadCompBand("emp_1"), loadCompBand("emp_2")], { concurrency: 2 })
 ```
 
-**The `Effect.all` contract.** Do not read it as `Promise.all` (eager and unbounded) or as `Promise.allSettled` (accumulating): it is lazy, sequential unless told otherwise, and fail-fast unless told otherwise.
+**The `Effect.all` contract.** `Promise.all(ids.map(fetchOne))` receives already-started Promises. `Effect.all(ids.map(loadCompBand))` receives descriptions: `map` still runs immediately, but a well-behaved `loadCompBand` starts no work until evaluation. The default is sequential and fail-fast.
 
 | Facet | Contract |
 | --- | --- |
 | Shape | A tuple returns a tuple, an iterable returns an array, and a record of effects returns a record with the same keys. Positions and keys follow the *input*, even when a later member finishes first. Prefer the record form for unrelated inputs — there is no positional destructuring to get wrong. |
-| Default mode | **Fail-fast, no partial results.** Sequentially, members after the first failure never start; concurrently, the first failure interrupts the siblings still running. The resulting `Cause` holds that first failure only. |
-| `{ mode: "result" }` | Runs every member and returns a `Result` per slot, so the combined effect has `E = never`. The only modes are `"default"` and `"result"`. |
-| `{ discard: true }` | Side effects only: the result is `void` and no collection is built. |
-| Accumulating over a collection | `Effect.partition(items, f)` never fails and returns `[successes, failures]`; `Effect.validate(items, f)` fails with a non-empty array of *every* error. Both are covered in [Errors, Option & Result](../foundations/errors-option-result#effect-error-handling). |
+| Default mode | **Fail-fast, no partial results.** Sequentially, later members never start. Concurrently, the first failure interrupts and awaits active siblings. Their non-interruption reasons can join the `Cause`: a sibling's dying finalizer can turn a typed batch failure into defects. |
+| `{ mode: "result" }` | Collects typed failures as a `Result` per slot (`E = never`). Defects and interruption can still stop the batch. The only modes are `"default"` and `"result"`. |
+| `{ discard: true }` | Side effects only: the result is `void`. This does not make a concurrent traversal streaming; it still materializes the input. |
+| Accumulating over a collection | `Effect.partition(items, f)` returns `[successes, failures]` with `E = never`; `Effect.validate(items, f)` fails with a non-empty array of all typed errors. See [Errors, Option & Result](errors-option-result#accumulating-errors-instead-of-failing-fast). |
 
 ```ts
 import { Effect } from "effect"
@@ -289,7 +293,7 @@ declare const loadBudget: Effect.Effect<number, "BudgetMissing">
 const inputs = Effect.all({ band: loadBand, budget: loadBudget }, { concurrency: 2 })
 // Effect<{ band: { readonly mid: number }; budget: number }, "BandMissing" | "BudgetMissing">
 
-// Run every slot and keep each outcome; this effect cannot fail.
+// Keep each typed outcome; a defect still fails the batch.
 const outcomes = Effect.all([loadBand, loadBudget], { mode: "result" })
 // Effect<[Result<{ readonly mid: number }, "BandMissing">, Result<number, "BudgetMissing">]>
 
@@ -331,7 +335,9 @@ const guarded = livePayBand.pipe(
 | `Effect.race(a, b)` / `Effect.raceAll([...])` | the first **success** — an early failure does not end the race | fails with one flat `Cause` holding every contender's failure reasons | interrupted, and the race result is delivered only after their finalizers finish |
 | `Effect.raceFirst(a, b)` / `Effect.raceAllFirst([...])` | the first **completion**, success or failure | not applicable — the first failure already won | same as above |
 
-`race` is `raceAll` with two members, and `raceFirst` is `raceAllFirst` with two. Because losers are *interrupted*, a branch that owns a resource must be interruptible and finalizer-backed, and a slow loser finalizer delays the winner's result. The interruption is sent in the same step that settles the race, before the racing fiber resumes, so a loser suspended in an interruptible wait cannot complete afterwards and have its result thrown away: `Effect.timeoutOption(Queue.take(queue), "1 second")` either returns the item or leaves it in the queue. Interruption reaches every loser even if the race settles (or is itself interrupted) while some contenders are still starting — none are left running unsupervised. Every race function accepts `{ onWinner }`, a purely observational callback receiving `{ fiber, index, parentFiber }` — useful for a "which replica answered" metric. Wrap each side in `Effect.result` when you want the first *settled* outcome as a value.
+`race` is `raceAll` with two members, and `raceFirst` is `raceAllFirst` with two. Supply at least one contender: an empty race waits indefinitely. A synchronous winner can settle the race before later contenders start. The optional `onWinner` callback receives `{ fiber, index, parentFiber }`; keep it synchronous and non-throwing.
+
+**Waiting for cleanup is not collecting its outcome.** The race requests interruption as it settles, then waits for the started losers. A slow finalizer delays the winner, but a losing branch's defect is not added to a successful result. In fact `race` can succeed even after another contender died. If any first failure must end the race, use `raceFirst`; for the first completion as data, race `Effect.exit` values. `Effect.result` alone captures only typed failures.
 
 **Timeout semantics.** All three operators are built on `raceFirst` against a sleep, so they interrupt the source when the deadline passes and wait for that interruption — including the source's finalizers — before continuing. `Effect.timeoutOrElse` evaluates its fallback only after the source has finished interrupting, in the caller's fiber, so the fallback never overlaps the source's cleanup. A source failure that happens before the deadline is preserved as-is by all three, and `Effect.timeoutOption` maps *only* the timeout to `Option.none()` — typed failures stay in `E`, so it is not a failure suppressor. There is no `timeoutFail` / `timeoutFailCause` / `timeoutTo`: to surface a domain error, fail from `orElse` (reserve `Effect.die` there for invariant violations).
 
@@ -365,7 +371,7 @@ Official guides: [Timing Out](https://effect.website/docs/v4/error-management/ti
 
 ### 6. Interruption & resource safety
 
-Interruption is cooperative and first-class. `Effect.uninterruptible` protects a critical section; `uninterruptibleMask` provides a `restore` to re-open windows inside it. `Effect.acquireRelease` guarantees cleanup runs on *any* exit — success, failure, or interruption. `ensuring` attaches an unconditional finalizer.
+Interruption requests that a fiber stop. `Effect.uninterruptible` defers external interruption across a critical section; `uninterruptibleMask` gives you a `restore` that reinstates the caller's **previous** interruptibility, not necessarily `true`. `Effect.acquireRelease` registers cleanup on successful acquisition; the scope runs it on close, whether the work succeeded, failed, died or was interrupted.
 
 ```ts
 import { Effect } from "effect"
@@ -386,7 +392,7 @@ const readHeadcount = Effect.gen(function*() {
 }).pipe(Effect.scoped)
 ```
 
-**What `try` / `finally` cannot do.** `finally` protects only code that runs after `try` was entered, so setup between "acquire" and `try` leaks; a throwing cleanup replaces the original error; and nothing runs at all when the caller simply abandons the Promise. Effect's brackets close all three gaps, and they also run on interruption.
+**Why not `try` / `finally`?** A JavaScript `finally` in an async function runs when control leaves the `try` block, not when a caller stops awaiting it. A failed `yield*` in an Effect generator need not resume the generator at all. Use an Effect finalizer so the runtime can run cleanup on interruption and combine any cleanup failure with the original cause. Dropping a `runPromise` result still does **not** request interruption; pass a signal or own the fiber.
 
 **Choose the bracket by the lifetime's shape, then name the owner.**
 
@@ -394,6 +400,7 @@ const readHeadcount = Effect.gen(function*() {
 | --- | --- | --- | --- |
 | Exactly one operation; the handle must not escape | `Effect.acquireUseRelease(acquire, use, release)` | the bracket, as soon as `use` ends | yes — `release` receives `use`'s `Exit` and may fail |
 | Acquire now, use across several later steps | `Effect.acquireRelease(acquire, release)`, which adds `Scope` to `R` | whoever discharges `Scope`: `Effect.scoped`, a Layer build, or a manually closed scope | no — the release effect's error type is `never` |
+| JavaScript `Disposable` / `AsyncDisposable` | `Effect.acquireDisposable(acquire)` | the owning scope calls `[Symbol.asyncDispose]()` if present, otherwise `[Symbol.dispose]()` | no — a throw or rejection is a defect |
 | The whole application (pool, client, exporter) | `Layer.effect(Service, ...)` whose build uses `acquireRelease` | the layer's scope: `Layer.launch` under `runMain`, `ManagedRuntime.dispose()`, or the test layer's teardown | no |
 | Cleanup around existing work, no resource value | `Effect.ensuring(finalizer)` | runs when the wrapped effect ends | no |
 | Cleanup that depends on the outcome | `Effect.onExit`, `Effect.onError`, `Effect.onInterrupt` | runs when the wrapped effect ends | `onExit` and `onInterrupt` yes; `onError` no |
@@ -406,11 +413,11 @@ const readHeadcount = Effect.gen(function*() {
 | `Effect.ensuring(fin)` | every outcome | nothing — it cannot tell how the work ended |
 | `Effect.onExit((exit) => ...)` | every outcome | the full `Exit<A, E>` |
 | `Effect.onError((cause) => ...)` | typed failure, defect, or interruption | the `Cause<E>` |
-| `Effect.onInterrupt((ids) => ...)` | interruption only | the `ReadonlySet<number>` of interrupting fiber ids |
+| `Effect.onInterrupt((ids) => ...)` | any cause containing an interruption, even beside a defect | `ReadonlySet<number>` of known interrupting fiber ids; can be empty |
 | `Effect.addFinalizer((exit) => ...)`, or the `release` of `acquireRelease` | the owning scope closing | the `Exit` that closed the scope |
 
 ```ts
-import { Effect, Exit } from "effect"
+import { Cause, Effect, Exit } from "effect"
 
 declare const openLedgerTx: Effect.Effect<{
   readonly post: (entry: string) => Effect.Effect<void, "LedgerDown">
@@ -418,7 +425,7 @@ declare const openLedgerTx: Effect.Effect<{
   readonly rollback: Effect.Effect<void>
 }>
 
-// One operation; the handle cannot escape; release sees how `use` ended.
+// One operation; do not return the handle. Release sees how `use` ended.
 const postRaise = Effect.acquireUseRelease(
   openLedgerTx,
   (tx) => tx.post("raise:emp_142:8500"),
@@ -428,21 +435,25 @@ const postRaise = Effect.acquireUseRelease(
 declare const settlePayroll: Effect.Effect<number, "LedgerDown">
 
 const audited = settlePayroll.pipe(
-  Effect.onInterrupt(() => Effect.logWarning("payroll run cancelled")),               // interruption only
-  Effect.onError((cause) => Effect.logError("payroll run did not complete", cause)),  // anything but success
-  Effect.onExit((exit) => Effect.logInfo(`payroll run finished: ${exit._tag}`)),      // always, with the Exit
-  Effect.ensuring(Effect.logDebug("run lock released"))                               // always, outcome unknown
+  Effect.onInterrupt(() => Effect.logInfo("payroll run interrupted")), // includes mixed causes
+  Effect.onError((cause) => Cause.hasInterruptsOnly(cause)
+    ? Effect.void
+    : Effect.logError("payroll run failed", cause)),
+  Effect.onExit((exit) => Effect.logInfo(`payroll run finished: ${exit._tag}`)),
+  Effect.ensuring(Effect.logDebug("leaving payroll run"))
 )
 ```
 
 Facts that decide correctness:
 
 - **Finalizers of a scope run in reverse registration order**, so a dependent resource closes while the thing it depends on is still alive (`Scope.make("parallel")` opts into concurrent finalization).
-- **The acquire step is uninterruptible by default** (`{ interruptible: true }` opts out), so a resource is never half-acquired without its finalizer registered. Finalizers also run uninterruptibly: an unbounded finalizer is an unbounded shutdown.
+- **Acquisition and finalizer registration are protected together.** `acquireRelease` with `{ interruptible: true }` restores the caller's interruptibility during acquisition. Use it only if the acquisition itself cleans up on cancellation. Finalizers run uninterruptibly by default: an unbounded finalizer can block shutdown.
 - **Release is registered only after `acquire` succeeds.** If one acquire effect allocates two things and fails on the second, nothing releases the first. Give each allocation its own `acquireRelease` (the earlier one then unwinds when the later one fails) or make the acquire effect roll back its own partial work. The same applies inside a `Layer.effect` build.
 - **`Effect.acquireUseRelease` releases even when `use` throws synchronously** before returning an effect; the throw becomes a defect.
 - **Cleanup attached with `Effect.tap` or `Effect.andThen` is success-only.** It passes every happy-path test and leaks on failure and interruption.
-- **Compare interrupted exits with `Exit.hasInterrupts(exit)`**, not structural equality — the cause carries a fiber id. `Effect.interrupt` is how a fiber cancels itself.
+- **Distinguish interruption from clean cancellation.** `Exit.hasInterrupts(exit)` also matches an interrupted fiber whose cleanup died. To suppress only routine cancellation, test `Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)`.
+
+**An interruption reason is not a cancellation request.** `Effect.interrupt` fails with an `Interrupt` reason, which `Effect.exit` can capture. `Fiber.interrupt` requests cancellation of a running fiber. While the fiber is interruptible, it skips ordinary recovery handlers, even `catchCause`, and runs registered finalizers. Use `onInterrupt` for cleanup, not `tapCause`. Observe the final `Exit` *from another fiber* with `Fiber.await`.
 
 ```ts
 import { Effect } from "effect"
@@ -470,7 +481,9 @@ Official guide: [Resource Management: Introduction](https://effect.website/docs/
 
 ### 7. Sequential folds and context control
 
-`Effect.reduce(iterable, () => zero, step)` is the effectful, strictly sequential fold: the lazy seed is rebuilt on every run, the step receives its zero-based index, and the first failure stops later steps. For context, `provideContext` satisfies part of an environment while retaining unrelated outer services; `setContext` replaces the wrapped effect's **entire** environment with an already-complete `Context`. `updateServiceScoped(Service, f, { reset? })` temporarily updates a service until scope close and can merge the original, updated, and then-current values while restoring it.
+`Effect.reduce(iterable, () => zero, step)` is the effectful, strictly sequential fold: the lazy seed is rebuilt on every run, the step receives its zero-based index, and the first failure stops later steps.
+
+`provideContext` satisfies part of an environment while retaining unrelated outer services; `setContext` replaces the wrapped effect's **entire** environment. `updateServiceScoped(Service, f, { reset? })` changes a service on the current fiber. At scope close the default restores the original only if the current value still equals the installed value by `===`. Supply `reset(original, updated, current)` to merge a later update instead.
 
 Two small accessors round this out: `Effect.withFiberSucceed((fiber) => value)` computes a value from the current fiber without building an effect (the effectful sibling is `Effect.withFiber`), and `Effect.head(effect)` takes the first element of an effect's iterable result, failing with `Cause.NoSuchElementError` when it is empty.
 
@@ -478,9 +491,9 @@ Two small accessors round this out: `Effect.withFiberSucceed((fiber) => value)` 
 
 Interruption stops the *fiber*. The socket, query, timer, or child process behind an adapter keeps running — and keeps holding its connection or quota — unless the adapter tells the foreign API to stop. Deadlines, races, and structured shutdown are only as good as the leaf adapters, so the chain must be unbroken: host signal → root fiber interruption → the adapter's `AbortSignal` → foreign cancel → finalizers.
 
-- **Create the Promise inside the thunk and forward the `signal`.** `Effect.tryPromise` and `Effect.promise` hand the thunk an `AbortSignal` that is aborted when the fiber is interrupted (timeout, lost race, scope close, shutdown). The `AbortController` is allocated only when the thunk declares the parameter, so an adapter written as `() => fetch(url)` costs nothing and cancels nothing.
-- **For callback APIs, pass the `signal` or return a cleanup effect.** `Effect.callback`'s register function receives `(resume, signal)`; for APIs without abort support, return an `Effect<void>` that detaches the listener or clears the timer.
-- **Keep cancellation as cancellation.** Interrupting a `tryPromise` produces an interrupt-only `Cause`. The `catch` mapper may still be invoked for the resulting `AbortError`, but its value is discarded — so keep `catch` a pure mapping with no logging or metrics. Hand-written adapters must preserve this: an abort is never a `RequestFailed`, never a retry trigger, and never logged as a fault by default.
+- **Create the Promise inside the thunk and forward the `signal`.** `Effect.tryPromise` and `Effect.promise` allocate a controller only if the thunk's `length` is nonzero. Declare `(signal) => ...` without a default or rest parameter. With `fetch`, read the body in the same thunk: once the Promise resolves at headers, that adapter no longer owns an outstanding read.
+- **For callback APIs, pass the `signal` or return a cleanup effect.** Declare both parameters `(resume, signal)` to get a signal. The returned cleanup handles interruption, not normal completion; use a one-shot listener or detach it on completion too. `Effect.effectify` wraps Node-style error-first callbacks but does not install cancellation for you.
+- **Keep cancellation as cancellation.** If interruption wins, the adapter aborts its signal and ignores the late rejection, so the `tryPromise` error mapper does not run for that rejection. An independent abort by the SDK while the fiber is still awaiting it is an ordinary rejection. Do not classify every `AbortError` as proof the caller left.
 - **Let `Effect.timeout` own the deadline.** A second wall-clock timer inside the adapter (`setTimeout`, `AbortSignal.timeout`) cannot be driven by `TestClock` and races the outer deadline.
 - **If the adapter accepts an external signal, check `signal.aborted` first** and refuse before starting transport work.
 - **A foreign Promise is a trust boundary.** Whatever it rejects with is `unknown`. Mapping all of it to one domain error makes a `TypeError` inside the adapter indistinguishable from an expected outage, and a retry policy will then happily retry a bug. Recognize the failures the contract allows and `Effect.die` the rest.
@@ -579,7 +592,7 @@ Official guide: [Control Flow Operators](https://effect.website/docs/v4/code-sty
 
 ### 10. When cleanup can fail
 
-The finalizer of `Effect.acquireRelease`, `Effect.ensuring`, `Effect.onError`, and `Effect.addFinalizer` must have error type `never`. **Finalizers are infallible by type, so a fallible `close()` forces you to decide what a failed teardown means** — before it compiles.
+`Effect.acquireRelease`, `Effect.ensuring`, `Effect.onError` and `Effect.addFinalizer` require cleanup with `E = never`. That does not prevent defects. **Decide what a failed `close()` means before choosing the bracket.**
 
 | Policy | Shape | Choose when |
 | --- | --- | --- |
@@ -588,7 +601,7 @@ The finalizer of `Effect.acquireRelease`, `Effect.ensuring`, `Effect.onError`, a
 | Escalate to a defect | `close.pipe(Effect.orDie)` | a failed close is a bug, or leaves state you cannot reason about |
 | Report to the caller | `Effect.acquireUseRelease` or `Effect.onExit`, whose cleanup may fail in `E` | the caller must see it — a commit or flush whose failure means lost data |
 
-Whatever you choose, **the original outcome is not overwritten.** When `use` fails and the release fails too, both reasons are present in the resulting `Cause`. This is not "last error wins", so tests should assert through `Effect.exit` and inspect `cause.reasons` rather than expect one error to replace the other. A finalizer that **dies** next to a typed failure also takes precedence: the typed failure is recorded as a defect too (`[Die(error), Die(defect)]`), so the caller's `catchTag` no longer handles it — which is why "escalate to a defect" is a real decision, not a tidy-up ([Recovery and mixed causes](errors-option-result#recovery-and-mixed-causes)). Remember that `Effect.ignore` absorbs typed failures only; use `Effect.ignoreCause` to absorb defects as well.
+A failed release can turn a successful `use` into a failure. If **both** fail, the bracket combines their causes rather than keeping only the last failure. A dying finalizer takes precedence over a typed failure: the runtime records `[Die(error), Die(defect)]`, so `catchTag` no longer handles it. Test through `Effect.exit` and inspect `cause.reasons` (see [Recovery and mixed causes](errors-option-result#recovery-and-mixed-causes)). `Effect.ignore` absorbs typed failures, not defects.
 
 ```ts
 import { Effect } from "effect"
@@ -597,7 +610,7 @@ declare const openExporter: Effect.Effect<{
   readonly flush: Effect.Effect<void, "ExporterUnreachable">
 }>
 
-// Bounded, best-effort exporter shutdown: never fails, never hangs.
+// Best effort: bound an interruptible flush and log typed failures, including timeout.
 const exporter = Effect.acquireRelease(openExporter, (handle) =>
   handle.flush.pipe(
     Effect.timeout("5 seconds"),
@@ -606,7 +619,7 @@ const exporter = Effect.acquireRelease(openExporter, (handle) =>
 )
 ```
 
-Keep finalizers small, reliable, and time-bounded: they run uninterruptibly, so an unbounded finalizer is an unbounded shutdown.
+`timeout` is not a hard shutdown limit: it waits for the losing fiber's own cleanup. A synchronous block or a nested uninterruptible wait can still delay shutdown.
 
 ### 11. Running effects at an owned edge
 
@@ -614,7 +627,7 @@ Nothing runs until a runner is called. **Choose the runner by the outcome contra
 
 | Runner | Returns | Failure surfaces as | Choose when |
 | --- | --- | --- | --- |
-| `Effect.runSync` | `A` | a `throw` of the squashed cause (the typed error value itself, or the defect); throws `Cause.AsyncFiberError` at the first async boundary | the effect is known to finish synchronously. The types cannot tell you that, so this is a deliberate edge case, not a default. |
+| `Effect.runSync` | `A` | throws the squashed cause, or `Cause.AsyncFiberError` if the fiber cannot finish synchronously | the effect is known to finish synchronously. The types cannot tell you that, so this is a deliberate edge case, not a default. |
 | `Effect.runSyncExit` | `Exit<A, E>` | never throws; async work shows up as a defect holding `AsyncFiberError` | a synchronous edge that wants the outcome as data |
 | `Effect.runPromise` | `Promise<A>` | a rejection with the squashed cause — the `Fail` / `Die` / `Interrupt` distinction is lost | a JavaScript edge that wants value-or-rejection |
 | `Effect.runPromiseExit` | `Promise<Exit<A, E>>` | always resolves | an adapter, reporter, or test that must keep typed failure, defect, and interruption apart. Prefer it whenever the host can represent the outcome. |
@@ -623,7 +636,9 @@ Nothing runs until a runner is called. **Choose the runner by the outcome contra
 | Platform `runMain` | `void` | a logged error and a process exit code — see [Runtime](fibers-scopes-runtimes#runtime) | the process entry point |
 | `ManagedRuntime` | the same family as methods | same as above | a host that calls in repeatedly — see [ManagedRuntime](fibers-scopes-runtimes#managedruntime) |
 
-Every runner except `runSync` / `runSyncExit` accepts `RunOptions`: `signal` (aborting it interrupts the fiber), `scheduler`, `uninterruptible`, and `onFiberStart`. Each also has a curried `*With(context)` twin — `Effect.runPromiseWith(context)(effect)`, `runForkWith`, `runSyncWith`, and so on — for a host that already holds a `Context<R>` (captured with `Effect.context<R>()` inside a Layer, or assembled with `Context.make`) and wants to run effects requiring exactly `R` without paying for a `ManagedRuntime`.
+`Effect.runFork`, `runPromise`, `runPromiseExit` and `runCallback` accept `RunOptions`: `signal`, `scheduler`, `uninterruptible` and `onFiberStart`. The runtime checks the signal and installs the hook only if work remains after the initial synchronous evaluation. Check an already-aborted request *before* running it. `runSync` is not a safe test for synchrony either: an `AsyncFiberError` holds the unfinished fiber; throwing it does not cancel that fiber.
+
+Each `Effect.run*` function also has a curried `*With(context)` twin — `Effect.runPromiseWith(context)(effect)`, `runForkWith`, `runSyncWith`, and so on — for a host that already owns a `Context<R>` covering the effect's requirements. Keep the context's resources alive until the run finishes.
 
 **Run at *owned* edges, not "once".** A server, a test runner, and a plugin host each legitimately run many effects. The rule is that reusable code — services, domain functions, libraries — never calls a runner.
 
@@ -633,14 +648,14 @@ Every runner except `runSync` / `runSyncExit` accepts `RunOptions`: `signal` (ab
 - bare runners start from an empty context, so `inner` loses the surrounding services and references — the provided `Clock` (and therefore `TestClock`), loggers, the current span — and its `R` must already be fully provided;
 - its typed failure is flattened into a rejection, which `Effect.promise` then reports as a defect.
 
-The fix is almost always to return the effect and let the caller compose it. If a nested runner is genuinely unavoidable (a third-party callback insists on a Promise), forward the adapter's signal so interruption still crosses the gap, and carry the `Exit` across so the failure keeps its type. A second variant of the same mistake is calling a runner while *building* a description (`Effect.runSync(parse(x)); return workflow`), which makes construction non-inert.
+Return the Effect and let the caller compose it. If a third-party callback insists on a Promise, forward the adapter's signal and carry the `Exit` back so the failure keeps its type. This still does **not** inherit the outer context or wait for the nested root's cleanup on interruption. If ordering matters, use an [adapter that awaits teardown](#8-cancellable-adapters-for-promises-and-callbacks).
 
 ```ts
 import { Cause, Effect, Exit } from "effect"
 
 declare const recomputeBudget: Effect.Effect<number, "LedgerDown">
 
-// A host edge that keeps the three outcomes apart. The runner looks at `signal` only
+// A host edge that distinguishes clean cancellation. The runner looks at `signal` only
 // after the fiber's first synchronous run, so check an already-aborted signal yourself.
 const onRecomputeRequest = async (signal: AbortSignal): Promise<string> => {
   if (signal.aborted) return "client went away"
@@ -700,7 +715,9 @@ console.log(events) // ["AttemptStart:0", "AttemptFailure:0", "AttemptStart:0", 
 
 The retry schedule sleeps between attempts, so the program is asynchronous: run it with `Effect.runPromise` (or inside a larger program). `Effect.runSync` would throw an `AsyncFiberError` instead of returning.
 
-`attempts` is per step; `ExecutionPlan.CurrentMetadata` exposes the cumulative 1-based attempt and 0-based step index inside the computation. The optional `onEvent` observer receives strictly ordered `AttemptStart` / `AttemptSuccess` / `AttemptFailure` events: `attempt` is cumulative, `stepAttempt` resets for each step, and failures carry the full `Cause`. Every start is paired with one terminal event, including interruption; observer failure cannot change the computation's outcome. `ExecutionPlan.merge` concatenates independently defined plans, while `plan.captureRequirements` captures services needed to build its layers and schedules.
+`attempts` counts **total calls per step**, not retries. Without `attempts` or a schedule a step gets one call. The first step starts immediately. Each later step applies **its own** schedule and `while` to the preceding error before its first call. A primary predicate rejecting an error does not by itself stop fallback: guard the backup too. A defect or pure interruption stops the plan. For streams, `preventFallbackOnPartialStream: true` prevents restarting after output has escaped.
+
+`ExecutionPlan.CurrentMetadata` exposes the cumulative 1-based attempt and 0-based step index. `onEvent` receives `AttemptStart` then `AttemptSuccess` or `AttemptFailure`, including on interruption. `stepAttempt` resets per step; failures carry the full `Cause`. The observer's returned Effect must have `E = never` and is awaited inline, so keep it short. `ExecutionPlan.merge` concatenates plans; `plan.captureRequirements` captures services for layers, predicates and schedules.
 
 **Reach for it when** one operation should retry or fail over across interchangeable service implementations — regional endpoints, model providers, replicas, or storage tiers — without putting fallback branching inside the operation itself.
 
@@ -708,7 +725,7 @@ The retry schedule sleeps between attempts, so the program is asynchronous: run 
 
 `effect/Effectable` — stable
 
-The low-level toolkit for making custom values behave like effects — so they can be `yield*`-ed inside `Effect.gen` and evaluated by the runtime. It exposes three entry points: `Effectable.Class<A, E, R>` (abstract base class), `Effectable.Mixin(Base)` (insert the Effect prototype into an *existing* class hierarchy), and `Effectable.Prototype` (class-free builder). With `Class` and `Mixin` you implement one abstract method, `asEffect()`, returning the `Effect` your value stands for. The runtime calls it **on the instance for each execution**, so it sees current receiver state and the services provided at that point. This explains why non-Effect types (e.g. a `Context.Service` key) are still yieldable.
+Make custom values into Effects that can be `yield*`-ed inside `Effect.gen`. Use `Effectable.Class<A, E, R>` for a new base class, `Effectable.Mixin(Base)` to keep an existing class hierarchy, or `Effectable.Prototype` for a class-free builder. With `Class` and `Mixin` you implement `asEffect()` to return the Effect your value stands for. The runtime calls it **on the instance for each execution**, so it sees current receiver state and the services provided at that point.
 
 ```ts
 import { Clock, Effect, Effectable } from "effect"

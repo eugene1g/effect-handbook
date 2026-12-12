@@ -3,7 +3,7 @@ flowchart TB
   PUSH["Push source<br/>Stream.callback, a Queue, a PubSub<br/>produces on its own schedule"]
   QB["Buffer between push and pull<br/>capacity and overflow strategy<br/>(Stream.callback defaults to unbounded)"]
   OPS["Operators<br/>map, mapEffect({ concurrency }), grouped, buffer({ capacity })"]
-  SINK["Sink or run*<br/>pulls the next element: this is the demand"]
+  SINK["Sink or run*<br/>pulls the next chunk: this is the demand"]
   PUSH --> QB --> OPS
   PULL --> OPS
   OPS --> SINK
